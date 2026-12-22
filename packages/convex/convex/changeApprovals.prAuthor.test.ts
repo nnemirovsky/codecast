@@ -3,7 +3,8 @@
 // codecast accounts can carry one id or one login. Ana (id 100) renamed her account to "ana-now", and a stranger
 // (id 200) took "ana".
 import { describe, expect, test } from "bun:test";
-import { approvalCardRefusal } from "./lib/changeApprovalRows";
+import { approvalCardRefusal, settleCardApproval } from "./lib/changeApprovalRows";
+import { UNLINKED_REFUSAL } from "./lib/prAuthorRule";
 import { countedWithoutRun } from "./lib/automaticReviewHold";
 import { makeFakeDb } from "./testDb";
 
@@ -48,6 +49,18 @@ describe("who the author is", () => {
   test("a user with the row's login and no stored id counts as the author", async () => {
     const old = { _id: "u_old", name: "Old", github_username: "ana" };
     expect(await approve(world({ login: "ana", id: "200" }, [old, BO]), "u_old")).toStartWith(REFUSED);
+  });
+
+  test("a user with a login that is not the row's and no stored id is refused: codecast cannot tell, and says what to do", async () => {
+    // Ana renamed, a webhook updated the row's login, and her account never stored the id.
+    const unlinked = { _id: "u_old", name: "Old", github_username: "ana" };
+    expect(await approve(world({ login: "ana-now", id: "100" }, [unlinked, BO]), "u_old")).toBe(UNLINKED_REFUSAL);
+    expect(UNLINKED_REFUSAL).toContain("Sign in with GitHub again");
+  });
+
+  test("a user with no GitHub login at all is not refused", async () => {
+    const plain = { _id: "u_plain", name: "Plain" };
+    expect(await approve(world({ login: "ana-now", id: "100" }, [plain, BO]), "u_plain")).toBeNull();
   });
 
   test("a row without an id goes by the login, as before", async () => {
@@ -102,5 +115,50 @@ describe("the approvals that count with no run behind the pull request", () => {
 
   test("the former owner of the login's approval counts on the stranger's pull request", async () => {
     expect(await counted(world({ login: "ana", id: "200" }, [ANA, BO]))).toEqual(["a1", "a2"]);
+  });
+
+  test("an approval from an account with a login and no stored id does not count", async () => {
+    const unlinked = { _id: "u_ana", name: "Old", github_username: "ana-old" };
+    expect(await counted(world({ login: "ana-now", id: "100" }, [unlinked, BO]))).toEqual(["a2"]);
+  });
+});
+
+// A card's answer is recorded (settleApprovalCard) and may release the hold the pull request is under (mayClearHold).
+describe("the answers a card records", () => {
+  const card = (userId: string, over: Record<string, any> = {}) => ({
+    _id: "d1", approval_card: true, options: [{ label: "Approve merge" }, { label: "Revise" }], conversation_id: "c1", asked_user_ids: [userId],
+    approval: { repository: REPO, pr_number: 7, judged_key: "k1", files: [], reason: "held", held: true, asked: [userId], ...over },
+  });
+  const settle = async (db: any, userId: string, over?: Record<string, any>) => {
+    await settleCardApproval({ db, scheduler: { runAfter: async () => {} } }, card(userId, over) as any, { status: "answered", answer_index: 0 }, { kind: "user", user_id: userId as any }, 10);
+    return db._tables.change_approvals.map((a: any) => a.user_id);
+  };
+  const held = (row: Row) => {
+    const db = world(row, [ANA, BO]);
+    db._tables.change_approvals = [];
+    db._tables.pull_requests[0].approval = { head_sha: "h", state: "pending", description: "d", held: true };
+    return db;
+  };
+
+  test("the author's approval of a held pull request is not recorded, a stranger's is", async () => {
+    expect(await settle(held({ login: "ana-now", id: "100" }), "u_ana")).toEqual([]);
+    expect(await settle(held({ login: "ana-now", id: "100" }), "u_bo")).toEqual(["u_bo"]);
+  });
+
+  test("an account that cannot be told from the author records nothing", async () => {
+    const db = held({ login: "ana-now", id: "100" });
+    db._tables.users.push({ _id: "u_old", name: "Old", github_username: "ana-old" });
+    expect(await settle(db, "u_old")).toEqual([]);
+  });
+
+  test("a person who is not the author releases the hold, the author's own answer never does", async () => {
+    // A run's card posted while the pull request was held: it records the author's answer, but the hold stays.
+    const run = { run_id: "run1", reason: "mechanism" };
+    const byAuthor = held({ login: "ana-now", id: "100" });
+    expect(await settle(byAuthor, "u_ana", run)).toEqual(["u_ana"]);
+    expect(byAuthor._tables.pull_requests[0].approval.held).toBe(true);
+    const byBo = held({ login: "ana-now", id: "100" });
+    expect(await settle(byBo, "u_bo", run)).toEqual(["u_bo"]);
+    expect(byBo._tables.pull_requests[0].approval.held).toBeUndefined();
   });
 });

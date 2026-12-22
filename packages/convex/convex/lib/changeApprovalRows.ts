@@ -9,6 +9,7 @@ import { normalizeRepository, repositoryOwner } from "@codecast/shared/contracts
 import { optionIsShip, shipOption } from "./taskVerdicts";
 import { emitNotification } from "../notificationRouter";
 import { mayBeJudged } from "./judgedDiff";
+import { authorBarOf, UNLINKED_REFUSAL, type AuthorBar } from "./prAuthorRule";
 
 export type ApprovalGate = {
   installation_id: number;
@@ -262,23 +263,20 @@ export async function settleCardApproval(
 }
 
 /**
- * Whether this codecast user opened the pull request on GitHub (a bot account included): the rule that an author never
- * approves their own change asks it of the person answering, never of one account resolved from the author. The row's
- * stored GitHub id decides when it has one: the user whose own id equals it is the author, whatever login they carry
- * (after a rename), and a user with the row's login but another id is not (the login now belongs to someone else). A
- * user who has no stored id cannot be told apart by it, so on the row's login they count as the author: the answer
- * fails closed. A row without an id, from before it was stored, goes by the login alone. Several accounts can carry one
- * id or login, and each of them is the author. An author no account matches bars no one.
+ * How the rule that an author never approves their own change (lib/prAuthorRule) bars this codecast user on the pull
+ * request, or null when it does not: the person answering is judged, never one account resolved from the author. An
+ * author no account matches, and a pull request codecast holds no row for, bar no one.
  */
-export async function isPrAuthor(ctx: { db: any }, repository: string, prNumber: number, userId: Id<"users"> | undefined): Promise<boolean> {
-  if (!userId) return false;
+export async function prAuthorBar(ctx: { db: any }, repository: string, prNumber: number, userId: Id<"users"> | undefined): Promise<AuthorBar | null> {
+  if (!userId) return null;
   const pr: any = await ctx.db.query("pull_requests").withIndex("by_repository_number", (q: any) => q.eq("repository", normalizeRepository(repository)).eq("number", prNumber)).first();
-  if (!pr?.author_github_username) return false;
-  const user: any = await ctx.db.get(userId);
-  if (!user) return false;
-  const hasId = (id: unknown) => id !== undefined && id !== null && id !== "";
-  if (hasId(pr.author_github_id) && hasId(user.github_id)) return String(user.github_id) === String(pr.author_github_id);
-  return typeof user.github_username === "string" && user.github_username.toLowerCase() === String(pr.author_github_username).toLowerCase();
+  if (!pr?.author_github_username) return null;
+  return authorBarOf({ login: pr.author_github_username, id: pr.author_github_id }, await ctx.db.get(userId));
+}
+
+/** Whether the user's approval of the pull request is barred, as its author or as an account that cannot be told from them. */
+export async function isPrAuthor(ctx: { db: any }, repository: string, prNumber: number, userId: Id<"users"> | undefined): Promise<boolean> {
+  return (await prAuthorBar(ctx, repository, prNumber, userId)) !== null;
 }
 
 /**
@@ -322,10 +320,12 @@ export async function approvalCardRefusal(
   if (!asked.includes(String(by.user_id))) return `Only ${who} answers this approval card: it asks them, not you.`;
   const approving = verdict?.status === "answered" && shipOption(row.options[verdict.answer_index ?? -1]);
   const barred = !row.approval.run_id || row.approval.reason === "held";
-  if (approving && barred && row.approval.pr_number !== undefined && await isPrAuthor(ctx, row.approval.repository, row.approval.pr_number, by.user_id)) {
+  const bar = approving && barred && row.approval.pr_number !== undefined ? await prAuthorBar(ctx, row.approval.repository, row.approval.pr_number, by.user_id) : null;
+  if (bar === "author") {
     const others = names.length > 1 ? `; ${who} can, besides you` : "";
     return `You opened this pull request, so your approval of it does not count${others}.`;
   }
+  if (bar === "unlinked") return UNLINKED_REFUSAL;
   return null;
 }
 
