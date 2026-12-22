@@ -31,7 +31,11 @@ export function applyTriggerEdit(draft: { agentTasks: Record<string, any>; forei
   if (fields.cc_account !== undefined) t.cc_account = fields.cc_account || undefined;
   if (fields.claude_profile !== undefined) t.claude_profile = fields.claude_profile || undefined;
   if (fields.project_path !== undefined) t.project_path = fields.project_path || undefined;
-  if (fields.schedule_type === "recurring" && fields.interval_ms) {
+  // The cadence it already has, stated again, keeps the next run (the server's scheduleRestated).
+  const restated = fields.run_at === undefined && fields.schedule_type === t.schedule_type && (fields.schedule_type === "once" || (fields.schedule_type === "recurring" && fields.interval_ms === t.interval_ms));
+  if (restated) {
+    // unchanged
+  } else if (fields.schedule_type === "recurring" && fields.interval_ms) {
     t.schedule_type = "recurring";
     t.interval_ms = fields.interval_ms;
     t.run_at = fields.run_at ?? Date.now() + fields.interval_ms;

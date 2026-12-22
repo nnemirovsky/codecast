@@ -38,18 +38,18 @@ export interface AccountMachine { device_id: string; label: string; profiles: Ar
 
 const machineName = (m: { label: string; display_name?: string | null }) => m.display_name || m.label;
 
-/** The union of the names the machines report, each with the machines of the same kind that lack it. */
-function union(perMachine: Array<{ machine: string; names: Array<{ name: string; label?: string }> }>): PinChoice[] {
+/** The union of the names the machines report, each with the machines of the same kind that lack it. A machine is its
+ *  device, not its label: two machines that carry one label are two machines. */
+function union(perMachine: Array<{ id: string; machine: string; names: Array<{ name: string; label?: string }> }>): PinChoice[] {
   const seen = new Map<string, { label: string; has: Set<string> }>();
   for (const m of perMachine) {
     for (const n of m.names) {
       const hit = seen.get(n.name) ?? { label: n.label ?? n.name, has: new Set<string>() };
-      hit.has.add(m.machine);
+      hit.has.add(m.id);
       seen.set(n.name, hit);
     }
   }
-  const all = perMachine.map((m) => m.machine);
-  return [...seen].map(([name, hit]) => ({ name, label: hit.label, missingOn: all.filter((m) => !hit.has.has(m)), reported: true })).sort((a, b) => a.label.localeCompare(b.label));
+  return [...seen].map(([name, hit]) => ({ name, label: hit.label, missingOn: perMachine.filter((m) => !hit.has.has(m.id)).map((m) => m.machine), reported: true })).sort((a, b) => a.label.localeCompare(b.label));
 }
 
 function withHeld(choices: PinChoice[], held: string | undefined): PinChoice[] {
@@ -59,10 +59,10 @@ function withHeld(choices: PinChoice[], held: string | undefined): PinChoice[] {
 /** The accounts and profiles to offer. A saved account a team pool copied onto a machine is not the viewer's own to
  *  name, so it is left out (it carries `pool_share_id`). */
 export function pinChoices(input: { accounts: readonly AccountMachine[]; machines: readonly PinMachine[]; held: TriggerPin }): { accounts: PinChoice[]; profiles: PinChoice[] } {
-  const accounts = union(input.accounts.map((m) => ({ machine: m.label, names: m.profiles.filter((p) => !p.pool_share_id).map((p) => ({ name: p.name })) })));
+  const accounts = union(input.accounts.map((m) => ({ id: m.device_id, machine: m.label, names: m.profiles.filter((p) => !p.pool_share_id).map((p) => ({ name: p.name })) })));
   const profiles = union(input.machines.filter((m) => launchableClaudeProfiles(m).length > 0).map((m) => {
     const launchable = new Set(launchableClaudeProfiles(m).map((p) => p.id));
-    return { machine: machineName(m), names: claudeProfilesWithLooks(m).filter((p) => launchable.has(p.id)).map((p) => ({ name: p.id, label: p.name })) };
+    return { id: m.device_id, machine: machineName(m), names: claudeProfilesWithLooks(m).filter((p) => launchable.has(p.id)).map((p) => ({ name: p.id, label: p.name })) };
   }));
   return { accounts: withHeld(accounts, input.held.cc_account), profiles: withHeld(profiles, input.held.claude_profile) };
 }

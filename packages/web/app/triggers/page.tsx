@@ -33,9 +33,9 @@ import { SegmentedToggle } from "../../components/SegmentedToggle";
 import { useInboxStore, useTrackedStore, filterInboxScopeFromState, type TriggerEdit } from "../../store/inboxStore";
 import { runValuesOf, triggerFormFields } from "./triggerFormFields";
 import { formRefusal, pinFieldsForSave, pinOf, readOnlyOffered, type TriggerPin } from "./triggerFormCheck";
-import { agentTakesPin } from "../../lib/triggerPicks";
+import { agentTakesPin, triggerAgentOptions } from "../../lib/triggerPicks";
 import { deriveInitial, parseDuration, type SchedKind } from "./triggerSchedule";
-import { AgentRow, FormRow, RunsOnRow } from "./TriggerFormRows";
+import { AgentRow, DefinitionRow, FormRow, RunsOnRow } from "./TriggerFormRows";
 import { gestureToast, gestureToastOnceSaved } from "../../store/undoStack";
 import { isRefusedDispatchError } from "../../store/mutativeMiddleware";
 import { isTriggerEditable } from "../../lib/triggerEditable";
@@ -150,6 +150,11 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   // only (webCreate starts its home conversation).
   const hostedRoutine = (editTask ?? seedTask)?.hosted_home === true;
   const source = editTask ?? seedTask;
+  // The definition the trigger runs as and what it sets: its name reaches the viewer only when they can read it. A read-only
+  // definition makes the run read-only whatever the trigger's own mode says.
+  const definitionName: string | undefined = hostedRoutine ? undefined : source?.agent_definition || undefined;
+  const definition: { name: string; mode?: string } | undefined = definitionName ? source?.definition : undefined;
+  const definitionReadOnly = definition?.mode === "propose";
   const pinBefore = pinOf(source); // names reach only the trigger's owner: a teammate's row says "pinned" and no more
   // The pick starts from the pin the trigger holds (a copy of the viewer's own starts from its pin too) and is one choice:
   // the machine's login, an account or a profile. An agent that takes no pin sends none, and an edit takes off the one it had.
@@ -162,6 +167,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   // What the server refused is that agent, mode and pin together: a change to any of them takes its sentence away, and it returns with the choice.
   const choice = JSON.stringify([agent, mode, pin.cc_account ?? "", pin.claude_profile ?? ""]);
   const serverReason = refusedBy?.choice === choice ? refusedBy.reason : "";
+  const droppedPin = showsPicker ? undefined : triggerPinLabel(picked); // what the save takes off an agent that holds no pin
   const pinLost = !isEdit && showsPicker && !holdsPin && seedTask?.pinned === true; // a teammate's trigger arrives with no names
   const refusal = hostedRoutine ? null : formRefusal(init, { agent, mode }, { before: pinBefore, after: pin }, { isEdit, storedAgent: editTask?.agent_type });
   // A mail example only once mail is connected (lane.ts firstAsks' rule).
@@ -208,7 +214,11 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
     setRefusedBy(null);
     try {
       const args: TriggerEdit & Record<string, any> = triggerFormFields(init, { prompt, title, mode, agent, project }, { isEdit, hosted: hostedRoutine });
-      if (kind === "on") {
+      // An edit that leaves the cadence as it was sends none, so the next run keeps its time (the server's rule too).
+      const scheduleKept = isEdit && kind === init.kind && (kind === "on" ? eventKey === init.eventKey : duration === init.duration);
+      if (scheduleKept) {
+        // nothing about when it runs was touched
+      } else if (kind === "on") {
         args.schedule_type = "event";
         // Keeps a --source or --repo the trigger was armed with; the form
         // offers only the event, and saving must not widen it.
@@ -222,6 +232,11 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.run_at = kind === "in" ? Date.now() + parsed! : Date.now();
       }
       if (!hostedRoutine) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
+      // A copy keeps the definition, and with it the read-only it sets. A trigger that named no agent keeps following its definition's.
+      if (!isEdit && definitionName) {
+        args.agent_definition = definitionName;
+        if (!source.agent_type && agent === init.agent) delete args.agent_type;
+      }
       if (isEdit) {
         // Through the store: the edit paints at once and is one undo.
         const state = useInboxStore.getState();
@@ -262,7 +277,12 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
     </div>
   );
   // Beside the agent, for a client that can hold it (or a run that already is read-only, to turn off).
-  const readOnlyBox = !readOnlyOffered(agent, mode) ? <span className="text-meta text-sol-text-dim">{t("read-only: claude only")}</span> : (
+  const readOnlyBox = definitionReadOnly ? (
+    <label className="inline-flex items-center gap-1.5 py-1 text-xs text-sol-text-muted select-none cursor-not-allowed" title={t("The definition sets this, and only it can change it")}>
+      <input type="checkbox" checked disabled readOnly className="accent-sol-cyan" />
+      {t("read-only: set by the definition {name}", { name: definition!.name })}
+    </label>
+  ) : !readOnlyOffered(agent, mode) ? <span className="text-meta text-sol-text-dim">{t("read-only: claude only")}</span> : (
     <label className={`inline-flex items-center gap-1.5 py-1 text-xs text-sol-text-muted select-none ${runLocked ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`} title={runLocked ? LOCKED_TITLE : undefined}>
       <input
         type="checkbox"
@@ -345,6 +365,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
       </FormRow>
       {hostedRoutine && <FormRow label="Then">{hostedModeChoice}</FormRow>}
       {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent}>{readOnlyBox}</AgentRow>}
+      {definitionName && <DefinitionRow name={definitionName} found={!!definition} />}
       {!hostedRoutine && (
         <RunsOnRow
           takesPin={showsPicker}
@@ -353,7 +374,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
           label={triggerPinLabel(pinBefore)}
           hidden={isEdit && !triggerPinLabel(pinBefore) && source?.pinned === true}
           none={pinLost}
-          dropped={!showsPicker && !!triggerPinLabel(picked)}
+          dropped={droppedPin ? t("{agent} runs on the machine's own login: {pin} comes off", { agent: triggerAgentOptions().find((o) => o.id === agent)?.label ?? agent, pin: droppedPin }) : undefined}
           locked={runLocked}
           onPick={setPicked}
         />

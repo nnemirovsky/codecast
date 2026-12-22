@@ -27,6 +27,20 @@ test("accounts and profiles are the union of the machines, each with the machine
   expect(out.profiles.map((c) => [c.name, c.missingOn])).toEqual([["go", []], ["kimi", ["b"]]]);
 });
 
+test("two machines that carry one label are two machines, and each one that lacks a name is named", () => {
+  const out = pinChoices({
+    accounts: [
+      { device_id: "a", label: "Mac", profiles: [{ name: "work" }] },
+      { device_id: "b", label: "Mac", profiles: [] },
+    ],
+    machines: [],
+    held: {},
+  });
+  expect(out.accounts.map((c) => [c.name, c.missingOn])).toEqual([["work", ["Mac"]]]);
+  const both = pinChoices({ accounts: [{ device_id: "a", label: "Mac", profiles: [{ name: "x" }] }, { device_id: "b", label: "Mac", profiles: [{ name: "y" }] }], machines: [], held: {} });
+  expect(both.accounts.map((c) => [c.name, c.missingOn])).toEqual([["x", ["Mac"]], ["y", ["Mac"]]]);
+});
+
 test("a pin the trigger holds stays a choice when no machine reports it, and is marked", () => {
   const out = pinChoices({ accounts: [], machines: [], held: { cc_account: "old" } });
   expect(out.accounts).toEqual([{ name: "old", label: "old", missingOn: [], reported: false }]);

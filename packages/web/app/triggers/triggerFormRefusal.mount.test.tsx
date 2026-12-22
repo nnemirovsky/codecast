@@ -164,6 +164,22 @@ test("what the server refused goes away when the agent, read-only or the pin cha
   expect(byPin.alert()).toBeNull();
 });
 
+test("a refusal of a picked pin goes when the pin changes and comes back when the refused pick comes back", async () => {
+  const f = await mount({ editTask: audited });
+  answer(async () => { throw new Error(REFUSAL); });
+  await f.pickRunsOn("");
+  await f.click(f.save());
+  await act(async () => { await until(() => f.alert() !== null); });
+  expect(f.alert()).toContain('the definition "auditor" is read-only');
+  await f.pickRunsOn("account:work");
+  expect(f.alert()).toBeNull();
+  await f.pickRunsOn("");
+  expect(f.alert()).toContain('the definition "auditor" is read-only');
+  // The text of the prompt was never part of it.
+  await f.typeInto(f.prompt(), "Sweep twice");
+  expect(f.alert()).toContain('the definition "auditor" is read-only');
+});
+
 test("an edit the server has to judge says Saved with the same Undo as any other, once it is accepted and not before", async () => {
   setUndoNotifier(CODECAST_UNDO_NOTIFIER);
   const shown = () => (toast.getHistory() as Array<{ id: string | number; title?: unknown; action?: any }>);

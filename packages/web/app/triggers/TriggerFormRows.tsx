@@ -33,6 +33,17 @@ export function AgentRow({ agent, locked, onChange, children }: { agent: string;
   );
 }
 
+/** The definition a trigger runs as, by name. One that no longer exists is said so: the run would fail on it. */
+export function DefinitionRow({ name, found }: { name: string; found: boolean }) {
+  const t = useT();
+  return (
+    <FormRow label={t("Runs as")}>
+      <span className="min-w-0 break-words py-2 text-meta font-mono text-sol-text-muted">{name}</span>
+      {!found && <span className="text-meta text-sol-red">{t("no longer exists")}</span>}
+    </FormRow>
+  );
+}
+
 /** Who pays for the runs. The viewer's own trigger offers the machine's login, an account or a profile in one control.
  *  Another person's trigger shows only that it is pinned (`label` is the pin its owner reads, `hidden` one that is not the
  *  viewer's to read). An agent that takes no pin has no row, unless the trigger had one: then the row says it comes off with
@@ -44,7 +55,8 @@ export function RunsOnRow({ takesPin, pin, held, label, hidden, none, dropped, l
   label?: string;
   hidden?: boolean;
   none?: boolean;
-  dropped?: boolean;
+  /** What comes off with the save, in words, for an agent that takes no pin. */
+  dropped?: string;
   locked: boolean;
   onPick: (pin: TriggerPin) => void;
 }) {
@@ -57,7 +69,7 @@ export function RunsOnRow({ takesPin, pin, held, label, hidden, none, dropped, l
       </FormRow>
     );
   }
-  const text = takesPin ? (label ?? (hidden ? t("Pinned by its owner") : undefined)) : dropped ? t("This machine's login, the account or profile comes off") : undefined;
+  const text = takesPin ? (label ?? (hidden ? t("Pinned by its owner") : undefined)) : dropped;
   if (!text) return null;
   return (
     <FormRow label={t("Runs on")}>
