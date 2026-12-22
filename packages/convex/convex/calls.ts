@@ -1,8 +1,8 @@
 // Huddles control plane. Convex owns everything except media: rooms (leased
 // call_members rows), ringing (call_invites), authorization (callRooms.ts) and
-// LiveKit access-token minting. Media itself flows browser ↔ LiveKit; if the
-// LIVEKIT_* env vars are absent every query here still answers and the UI
+// LiveKit access-token minting. Media itself flows browser ↔ LiveKit; if the LIVEKIT_* env vars are absent every query here still answers and the UI
 // simply hides call affordances (getCallConfig.enabled === false).
+import { personNameFor } from "./lib/personNaming";
 import { v } from "convex/values";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import {
@@ -691,7 +691,7 @@ export const invite = mutation({
 
     const now = Date.now();
     const from = await ctx.db.get(userId);
-    const fromName = from?.name || from?.email || "A teammate";
+    const fromName = personNameFor(from, null);
     // Whoever already holds a seat needs no ring — a toast for the room you
     // are sitting in is noise (the picker excludes them client-side; the
     // server rule is what makes every entry point behave).
@@ -717,7 +717,7 @@ export const invite = mutation({
       for (const id of parsed.users) {
         const u = await ctx.db.get(id as Id<"users">);
         // Split only real names — "a teammate".split would read as "a".
-        roomNames.set(id, u?.name?.trim().split(/\s+/)[0] || u?.email || "a teammate");
+        roomNames.set(id, u?.name?.trim().split(/\s+/)[0] || (u ? personNameFor(u, null) : "a teammate"));
       }
     }
     const lineFor = (toUser: Id<"users">): string | undefined => {
@@ -924,7 +924,7 @@ export const sweepMissedInvite = internalMutation({
     if (target?.push_token && target.notifications_enabled) {
       await ctx.scheduler.runAfter(0, internal.notifications.sendPushNotification, {
         push_token: target.push_token,
-        title: `Missed huddle from ${from?.name || from?.email || "a teammate"}`,
+        title: `Missed huddle from ${personNameFor(from, null)}`,
         body: inv.anchor_title || "They rang while you were away",
         data: { type: CALL_PUSH_TYPE_MISSED, room_key: inv.room_key },
         user_id: inv.to_user,
