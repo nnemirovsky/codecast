@@ -13,6 +13,7 @@
 // is routed through the org as a race (people in decision_inbox, roles on a
 // ladder that may recommend, a holder that may answer under a grant), it is
 // bound to a task and station, and it may sit in a stack (decisionStacks.ts).
+import { personNameFor } from "./lib/personNaming";
 import { lineFeedHoldsTask } from "./lib/lineFeed";
 import { fireRoleNeedsInput } from "./lib/roleRouteUp";
 import { mutation, query, internalMutation } from "./functions";
@@ -2421,7 +2422,7 @@ async function roleSummary(ctx: Ctx, roleId: Id<"org_roles">) {
 
 async function userSummary(ctx: Ctx, userId: Id<"users">) {
   const u = await ctx.db.get(userId);
-  return u ? { _id: u._id, name: u.name ?? u.github_username ?? u.email?.split("@")[0] ?? "someone", avatar_url: u.avatar_url ?? u.image } : null;
+  return u ? { _id: u._id, name: personNameFor(u, null), avatar_url: u.avatar_url ?? u.image } : null;
 }
 
 // Everything the document page renders around the row: the doc body, the

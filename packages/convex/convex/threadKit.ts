@@ -1,6 +1,7 @@
 // The kit every Threads kind resolver shares (threads.ts, threadPageCodeKinds.ts):
 // the per-request page cache, the resolver contract, and the Threads badge rule.
 
+import { personNameFor } from "./lib/personNaming";
 import type { ListMinePayload, ThreadInboxEntry, ThreadLastReply, ThreadRead } from "./threadsTypes";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
@@ -58,7 +59,7 @@ export async function userFor(ctx: ReadCtx, cache: PageCache, userId: Id<"users"
 }
 
 export function displayName(user: Doc<"users"> | null): string | undefined {
-  return user?.name || user?.github_username || user?.email || undefined;
+  return user ? personNameFor(user, null) : undefined;
 }
 
 /** How many comment rows one thread ships per page: the newest, so a long

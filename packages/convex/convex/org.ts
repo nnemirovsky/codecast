@@ -1,3 +1,4 @@
+import { emailFor, personNameFor, personNamer } from "./lib/personNaming";
 import { query } from "./functions";
 import { memberHandle } from "@codecast/shared/chat";
 import { isWholeWorkspaceRole } from "@codecast/shared/contracts/orgLead";
@@ -367,8 +368,8 @@ function orgPersonRow(user: any, uid: Id<"users">, userId: Id<"users">, membersh
   const mine = managers.get(uid.toString()) ?? [];
   return {
     user_id: uid,
-    name: user.name ?? user.email ?? "",
-    handle: memberHandle(user) ?? undefined,
+    name: user.name ?? personNameFor(user, { userId, sharesTeam: true }),
+    handle: memberHandle({ github_username: user.github_username, name: user.name, is_bot: user.is_bot, email: emailFor(user, { userId, sharesTeam: true }) }) ?? undefined,
     image: user.image ?? undefined,
     role: membershipById.get(uid.toString())?.role ?? "member",
     is_me: uid.toString() === userId.toString(),
@@ -807,7 +808,7 @@ function actorCache(ctx: Ctx) {
     const roleId = ctx.db.normalizeId("org_roles", key);
     const p: Promise<FeedActor | undefined> = (roleId ? ctx.db.get(roleId) : ctx.db.get(userId)).then((u: any) => !u ? undefined
       : roleId ? { name: u.name ?? "", is_bot: true }
-      : { name: u.name ?? u.email ?? "", image: u.github_avatar_url || u.image || undefined, is_bot: !!u.bot_kind || undefined }).catch(() => undefined);
+      : { name: u.name ?? personNameFor(u, null), image: u.github_avatar_url || u.image || undefined, is_bot: !!u.bot_kind || undefined }).catch(() => undefined);
     users.set(key, p);
     return p;
   };
@@ -1607,7 +1608,7 @@ export const roleCard = query({
     let reports_to: { kind: "user" | "role"; name: string; short_id?: string; avatar?: string; icon?: any } | null = null;
     if (role.reports_to?.kind === "user") {
       const u: any = await ctx.db.get(role.reports_to.user_id);
-      reports_to = u ? { kind: "user", name: u.name ?? u.email ?? "someone", avatar: u.image ?? u.github_avatar_url ?? undefined } : null;
+      reports_to = u ? { kind: "user", name: await personNamer(ctx, userId).name(u), avatar: u.image ?? u.github_avatar_url ?? undefined } : null;
     } else if (role.reports_to?.kind === "role") {
       const r: any = await ctx.db.get(role.reports_to.role_id);
       reports_to = r ? { kind: "role", name: r.name, short_id: r.short_id, avatar: avatarOf(r), icon: r.icon ?? undefined } : null;
