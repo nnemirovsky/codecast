@@ -341,4 +341,8 @@ test("an open page updates when the agent, the pin or the definition of its trig
   expect(sig({ claude_profile: "claude-go" })).not.toBe(sig({}));
   expect(sig({ pinned: true })).not.toBe(sig({}));
   expect(sig({ agent_definition: "auditor" })).not.toBe(sig({}));
+  // What the definition sets is what the form shows as read-only, so a change of it reaches an open form.
+  const named = { agent_definition: "auditor", definition: { name: "auditor", agent: "claude", mode: "propose" } };
+  expect(sig({ ...named, definition: { ...named.definition, mode: "apply" } })).not.toBe(sig(named));
+  expect(sig({ ...named, definition: { ...named.definition, agent: "codex" } })).not.toBe(sig(named));
 });
