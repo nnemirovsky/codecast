@@ -1,28 +1,31 @@
-// This window's one Read aloud player. Every button and the things that must
-// silence it (leaving the conversation, dictation, a huddle) go through here,
-// so there is never a second voice in the window, and crossWindow keeps it to
-// one across windows.
+// This window's one Read aloud player. Every button, the reply watcher and the
+// things that must silence it (leaving the conversation, dictation, a huddle)
+// go through here, so there is never a second voice in the window, and
+// crossWindow keeps it to one across windows.
 import { createReadAloud, READ_ALOUD_IDLE, type ReadAloud, type ReadAloudRequest, type ReadAloudState } from "@codecast/shared/contracts/readAloudPlayer";
 import { dictationRunning } from "@codecast/shared/contracts/dictation";
 import { getWalkieStatus, walkieCallState } from "../calls/walkie";
 import { DICTATION_RECORDING_BUSY, holdsMicrophoneAgainstSpeechWhile, microphoneBusyElsewhere, microphoneBusyForSpeech, onMicrophoneClaimed } from "../dictation/crossWindow";
-import { claimVoiceAcrossWindows, listenForClaims } from "./crossWindow";
+import { claimVoiceAcrossWindows, listenForClaims, releaseVoiceAcrossWindows, voiceHeldElsewhere } from "./crossWindow";
 import { webReadAloudHost, type ConvexAction } from "./host";
 import { placeShown } from "./place";
 
-/** Where a read was asked for: its conversation, and the element it was pressed in. */
+/** Where a read was asked for: its conversation, and the element it was pressed in (none for a new reply). */
 type Place = { conversationId: string; owner: Element | null };
 
 /** The window's player and what it is reading for. A plain holder: each browser window loads its own copy. */
 const slot: {
   player: ReadAloud | null;
   convex: ConvexAction | null;
-  /** Where the message being read was asked for. */
-  place: Place | null;
+  /** The place of each message read or waiting to be, by message id: one request, one place. */
+  places: Map<string, Place>;
+  /** The message whose press took the voice from the other windows. */
+  pressed: string | null;
 } = {
   player: null,
   convex: null,
-  place: null,
+  places: new Map(),
+  pressed: null,
 };
 
 /** The one line shown when a huddle is on: a reply is never spoken over a call. */
@@ -38,7 +41,7 @@ export const READ_ALOUD_MIC_BUSY = "Not while the microphone is in use";
 holdsMicrophoneAgainstSpeechWhile(() => (getWalkieStatus().sending ? DICTATION_RECORDING_BUSY : null));
 
 /** Whether the person is in a huddle here: connecting or connected, muted or not. */
-function readAloudCallBusy(): boolean {
+export function readAloudCallBusy(): boolean {
   const phase = walkieCallState().phase;
   return phase === "connecting" || phase === "connected";
 }
@@ -61,7 +64,11 @@ function player(): ReadAloud {
   const p = createReadAloud(webReadAloudHost(() => slot.convex, readAloudBusyAnywhere));
   slot.player = p;
   p.subscribe((s) => {
-    if (s.phase === "idle") slot.place = null;
+    if (s.phase !== "idle") return;
+    slot.places.clear();
+    // The pressed read is over: the other windows may read new replies again.
+    if (slot.pressed) releaseVoiceAcrossWindows();
+    slot.pressed = null;
   });
   listenForClaims(() => slot.player?.stop());
   // Any window opening a microphone (dictation, a recording, a call, a voice message) ends the read.
@@ -89,10 +96,22 @@ export function startReadAloud(req: Asked): string | null {
   if (busy) return busy;
   const { conversationId, owner, ...rest } = req;
   const p = player();
-  slot.place = { conversationId, owner: owner ?? null };
+  slot.places.clear();
+  slot.places.set(req.messageId, { conversationId, owner: owner ?? null });
+  slot.pressed = req.messageId;
   p.start({ ...rest, scope: conversationId });
+  // A press takes the voice from the other windows. (Only a press does.)
   claimVoiceAcrossWindows();
   return null;
+}
+
+/** A new reply, after what plays now. Silently nothing during a huddle, an open microphone, or another window's pressed read. */
+export function enqueueReadAloud(req: Asked): void {
+  if (readAloudBusy() || voiceHeldElsewhere()) return;
+  const { conversationId, owner, ...rest } = req;
+  const p = player();
+  if (!slot.places.has(req.messageId)) slot.places.set(req.messageId, { conversationId, owner: owner ?? null });
+  p.enqueue({ ...rest, scope: conversationId });
 }
 
 export function stopReadAloud(): void {
@@ -107,7 +126,7 @@ export function stopReadAloud(): void {
 export function stopReadAloudUnlessFor(shown: readonly string[]): void {
   const p = slot.player;
   if (!p || p.state.phase === "idle") return;
-  const place = slot.place;
+  const place = p.state.messageId ? slot.places.get(p.state.messageId) : undefined;
   if (place && (shown.includes(place.conversationId) || (place.owner && placeShown(place.owner)))) return;
   p.stop();
 }
@@ -116,5 +135,6 @@ export function stopReadAloudUnlessFor(shown: readonly string[]): void {
 export function _resetReadAloudForTests(): void {
   slot.player?.stop();
   slot.player = null;
-  slot.place = null;
+  slot.places.clear();
+  slot.pressed = null;
 }
