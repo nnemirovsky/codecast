@@ -1,7 +1,9 @@
 "use client";
 
-import { X } from "lucide-react";
 import { useT } from "../../hooks/useI18n";
+import { SelectBox } from "../../components/ui/select-box";
+import { TriggerPinPicker } from "../../components/triggers/TriggerPinPicker";
+import { triggerAgentOptions, type TriggerPin } from "../../lib/triggerPicks";
 
 // A labeled row on a hairline: label in a fixed column, the control bare
 // beside it. The rule under each row is the control's line; it turns cyan
@@ -17,41 +19,49 @@ export function FormRow({ label, children, className = "" }: { label: string; ch
   );
 }
 
-/** Who pays for the runs. `label` is the pin the trigger carries ("account work"), which only its owner reads;
- *  `hidden` is a pin that exists and is not the viewer's to read; `none` is a copy that arrives with no pin. The control
- *  beside the name takes it off, and the save carries that with the rest. A picker for another account or a profile
- *  goes in this row, beside the name. */
-export function RunsOnRow({ label, hidden, none, removed, locked, onToggle }: {
+/** Which agent runs the trigger: every agent a trigger can run, in the new-session picker's order and names. `children`
+ *  sit beside it (the read-only box). */
+export function AgentRow({ agent, locked, onChange, children }: { agent: string; locked: boolean; onChange: (agent: string) => void; children?: React.ReactNode }) {
+  const t = useT();
+  return (
+    <FormRow label={t("Agent")}>
+      <SelectBox variant="bare" aria-label={t("Agent")} value={agent} disabled={locked} title={locked ? t("Only its owner can change this") : undefined} onChange={(e) => onChange(e.target.value)} className="disabled:cursor-not-allowed disabled:text-sol-text-muted">
+        {triggerAgentOptions().map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+      </SelectBox>
+      {children}
+    </FormRow>
+  );
+}
+
+/** Who pays for the runs. The viewer's own trigger offers the machine's login, an account or a profile in one control.
+ *  Another person's trigger shows only that it is pinned (`label` is the pin its owner reads, `hidden` one that is not the
+ *  viewer's to read). An agent that takes no pin has no row, unless the trigger had one: then the row says it comes off with
+ *  the save. `none` is a copy that arrives with no pin. */
+export function RunsOnRow({ takesPin, pin, held, label, hidden, none, dropped, locked, onPick }: {
+  takesPin: boolean;
+  pin: TriggerPin;
+  held: TriggerPin;
   label?: string;
   hidden?: boolean;
   none?: boolean;
-  removed: boolean;
+  dropped?: boolean;
   locked: boolean;
-  onToggle: () => void;
+  onPick: (pin: TriggerPin) => void;
 }) {
   const t = useT();
-  if (!label && !hidden && !none) return null;
+  if (takesPin && !locked) {
+    return (
+      <FormRow label={t("Runs on")}>
+        <TriggerPinPicker value={pin} held={held} onChange={onPick} />
+        {none && !pin.cc_account && !pin.claude_profile && <span className="text-meta text-sol-text-dim">{t("Starts with no pin: the original's belongs to its owner")}</span>}
+      </FormRow>
+    );
+  }
+  const text = takesPin ? (label ?? (hidden ? t("Pinned by its owner") : undefined)) : dropped ? t("This machine's login, the account or profile comes off") : undefined;
+  if (!text) return null;
   return (
     <FormRow label={t("Runs on")}>
-      {label ? (
-        <>
-          <span className={`py-2 text-meta font-mono ${removed ? "text-sol-text-dim line-through" : "text-sol-text-muted"}`}>{label}</span>
-          {!locked && (
-            <button
-              type="button"
-              onClick={onToggle}
-              aria-pressed={removed}
-              aria-label={removed ? t("Keep the pin") : t("Remove the pin")}
-              title={removed ? t("Keep the pin") : t("Remove the pin")}
-              className="inline-flex items-center gap-1 py-1 text-meta text-sol-text-dim hover:text-sol-text transition-colors"
-            >
-              {removed ? t("Keep") : <X className="w-3 h-3" />}
-            </button>
-          )}
-        </>
-      ) : (
-        <span className="py-2 text-meta text-sol-text-dim font-mono">{hidden ? t("Pinned by its owner") : t("no pin")}</span>
-      )}
+      <span className="min-w-0 break-words py-2 text-meta font-mono text-sol-text-muted">{text}</span>
     </FormRow>
   );
 }

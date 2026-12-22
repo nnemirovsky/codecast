@@ -15,6 +15,12 @@ export interface Filters {
 
 export const EMPTY_FILTERS: Filters = { search: "", mode: "all", type: "all", project: "all", agent: "all", failing: false };
 
+/** The agents the triggers in the list run, each once, by name: what the agent filter offers. A trigger on a client the
+ *  table does not know (a hosted routine) names none. */
+export function agentsPresent(tasks: ReadonlyArray<{ agent_type?: string | null }> | undefined): string[] {
+  return [...new Set((tasks ?? []).map((t) => triggerClientOf(t.agent_type)).filter((a): a is NonNullable<typeof a> => !!a))].sort();
+}
+
 export function filtersActive(f: Filters): boolean {
   return f.search.trim() !== "" || f.mode !== "all" || f.type !== "all" || f.project !== "all" || f.agent !== "all" || f.failing;
 }

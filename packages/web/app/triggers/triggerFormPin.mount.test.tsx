@@ -29,42 +29,47 @@ async function mount(props: Record<string, unknown>) {
   ));
   return { host, unmount: async () => { await act(async () => root.unmount()); host.remove(); } };
 }
-const pinText = (host: HTMLElement) => [...host.querySelectorAll("span")].find((s) => s.textContent === "account work");
+const runsOn = (host: HTMLElement) => (host.querySelector('select[aria-label="Runs on"]') as HTMLSelectElement | null)?.value ?? null;
+const pickAgent = (host: HTMLElement, id: string) => act(async () => {
+  const el = host.querySelector('select[aria-label="Agent"]') as HTMLSelectElement;
+  el.value = id;
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+});
 
-test("a copy shows the pin it carries, and drops it with the agent that cannot take it", async () => {
+test("a copy of my trigger starts on its pin, and drops it with the agent that cannot take it", async () => {
   const f = await mount({ seedTask: pinned });
-  expect(pinText(f.host)).toBeTruthy();
-  const codex = [...f.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "codex")!;
-  await act(async () => (codex as HTMLButtonElement).click());
-  expect(pinText(f.host)).toBeUndefined();
+  expect(runsOn(f.host)).toBe("account:work");
+  await pickAgent(f.host, "codex");
+  expect(runsOn(f.host)).toBeNull();
+  await pickAgent(f.host, "claude");
+  expect(runsOn(f.host)).toBe("account:work");
   await f.unmount();
 });
 
-test("a copy of a teammate's pinned trigger says it has no pin, and sends none", async () => {
+test("a copy of a teammate's pinned trigger starts with no pin and says so", async () => {
   const f = await mount({ seedTask: { ...pinned, user_id: "users_other", cc_account: undefined, pinned: true } });
-  expect(pinText(f.host)).toBeUndefined();
-  expect([...f.host.querySelectorAll("span")].some((s) => s.textContent === "no pin")).toBe(true);
+  expect(runsOn(f.host)).toBe("");
+  expect(f.host.textContent).toContain("Starts with no pin: the original's belongs to its owner");
+  expect(f.host.textContent).not.toContain("work");
   await f.unmount();
 });
 
-test("a new trigger shows none, and an edit shows the pin it carries with the control that takes it off", async () => {
+test("a new trigger starts on the machine's own login, and an edit starts on the pin it carries", async () => {
   const fresh = await mount({});
-  expect(pinText(fresh.host)).toBeUndefined();
+  expect(runsOn(fresh.host)).toBe("");
   await fresh.unmount();
   const edit = await mount({ editTask: pinned });
-  expect(pinText(edit.host)).toBeTruthy();
-  expect([...edit.host.querySelectorAll("button")].some((b) => b.getAttribute("aria-label") === "Remove the pin")).toBe(true);
+  expect(runsOn(edit.host)).toBe("account:work");
   await edit.unmount();
 });
 
-// The server takes the pin off the original the copy names: the form sends that name, and only while the copy shows a pin.
-async function submitted(props: Record<string, unknown>, switchToCodex = false) {
+async function submitted(props: Record<string, unknown>, agent?: string) {
   const sent: any[] = [];
   const real = convex.mutation.bind(convex);
   (convex as any).mutation = async (_ref: unknown, args: any) => { sent.push(args); return { task_id: "new", short_id: "tr-9" }; };
   try {
     const f = await mount(props);
-    if (switchToCodex) await act(async () => ([...f.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "codex") as HTMLButtonElement).click());
+    if (agent) await pickAgent(f.host, agent);
     await act(async () => ([...f.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Set trigger") as HTMLButtonElement).click());
     const confirm = [...document.body.querySelectorAll("button")].find((b) => /^(Set trigger|Confirm|Start|Arm)/.test(b.textContent?.trim() ?? "") && !f.host.contains(b));
     await act(async () => (confirm as HTMLButtonElement).click());
@@ -75,8 +80,11 @@ async function submitted(props: Record<string, unknown>, switchToCodex = false) 
   return sent;
 }
 
-test("a copy of my pinned trigger names the original so the server copies its pin, and a copy that dropped the pin does not", async () => {
-  expect((await submitted({ seedTask: pinned }))[0]).toMatchObject({ copy_pins_from: "tr1", agent_type: "claude" });
-  expect((await submitted({ seedTask: pinned }, true))[0].copy_pins_from).toBeUndefined();
-  expect((await submitted({ seedTask: { ...pinned, user_id: "users_other", cc_account: undefined, pinned: true } }))[0].copy_pins_from).toBeUndefined();
+test("a copy of my pinned trigger names the pin itself, one that dropped it names none, and a teammate's names none", async () => {
+  expect((await submitted({ seedTask: pinned }))[0]).toMatchObject({ cc_account: "work", agent_type: "claude" });
+  expect((await submitted({ seedTask: pinned }))[0].copy_pins_from).toBeUndefined();
+  const dropped = (await submitted({ seedTask: pinned }, "codex"))[0];
+  expect([dropped.agent_type, dropped.cc_account, dropped.claude_profile]).toEqual(["codex", undefined, undefined]);
+  const mate = (await submitted({ seedTask: { ...pinned, user_id: "users_other", cc_account: undefined, pinned: true } }))[0];
+  expect([mate.cc_account, mate.claude_profile, mate.copy_pins_from]).toEqual([undefined, undefined, undefined]);
 });

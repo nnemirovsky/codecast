@@ -25,16 +25,17 @@ import { ShortcutTooltip } from "../../components/KeyboardShortcutsHelp";
 import { isTriggerFailing, isTriggerTerminal, taskDisplayTitle, groupTriggerRowsByHome, type TaskRow, type TriggerRow, type TriggerHomeGroup } from "../../components/triggerTasks";
 import { TriggerRowItem, TriggerHomeHeader } from "../../components/TriggerRow";
 import { HorizonRail } from "../../components/triggers/HorizonRail";
-import { EMPTY_FILTERS, filtersActive, matchesFilters, type Filters } from "./triggerFilters";
+import { EMPTY_FILTERS, agentsPresent, filtersActive, matchesFilters, type Filters } from "./triggerFilters";
 import { useTriggers, fetchTriggerRuns, isHistoryCut, useSyncTriggerHistory } from "../../hooks/useSyncTriggers";
 import { openRunInStore } from "../../components/TriggerRunHistory";
 import { SelectBox } from "../../components/ui/select-box";
 import { SegmentedToggle } from "../../components/SegmentedToggle";
 import { useInboxStore, useTrackedStore, filterInboxScopeFromState, type TriggerEdit } from "../../store/inboxStore";
 import { runValuesOf, triggerFormFields } from "./triggerFormFields";
-import { formRefusal, pinOf, readOnlyOffered } from "./triggerFormCheck";
+import { formRefusal, pinFieldsForSave, pinOf, readOnlyOffered, type TriggerPin } from "./triggerFormCheck";
+import { agentTakesPin } from "../../lib/triggerPicks";
 import { deriveInitial, parseDuration, type SchedKind } from "./triggerSchedule";
-import { FormRow, RunsOnRow } from "./TriggerFormRows";
+import { AgentRow, FormRow, RunsOnRow } from "./TriggerFormRows";
 import { gestureToast } from "../../store/undoStack";
 import { isTriggerEditable } from "../../lib/triggerEditable";
 import {
@@ -56,7 +57,7 @@ import { PageFrame, PageHeader } from "../../components/ui/page-header";
 import { TriggersLegacyHeader } from "./TriggersLegacyHeader";
 import { useMountEffect } from "../../hooks/useMountEffect";
 import { useWatchEffect } from "../../hooks/useWatchEffect";
-import { triggerClientOf, triggerPinLabel } from "@codecast/shared/contracts/triggerAgent";
+import { triggerPinLabel } from "@codecast/shared/contracts/triggerAgent";
 import { useT } from "../../hooks/useI18n";
 import { FeatureUpsell } from "../../components/agentFeatures/FeatureUpsell";
 import { Button } from "../../components/ui/button";
@@ -139,8 +140,6 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const [agent, setAgent] = useState<string>(init.agent);
   const [project, setProject] = useState(init.project);
   const [submitting, setSubmitting] = useState(false);
-  // The pin comes off with the save that carries it; the server's refusal (a limit only it holds) stays in the form.
-  const [pinRemoved, setPinRemoved] = useState(false);
   const [serverReason, setServerReason] = useState("");
   // A new trigger spends agent runs: Set trigger opens the shared review and
   // only its confirm creates. Saving an edit stays one press.
@@ -152,11 +151,16 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const hostedRoutine = (editTask ?? seedTask)?.hosted_home === true;
   const source = editTask ?? seedTask;
   const pinBefore = pinOf(source); // names reach only the trigger's owner: a teammate's row says "pinned" and no more
-  const pinLabel = triggerPinLabel(pinBefore);
-  const showsPin = !hostedRoutine && (isEdit || agent === "claude"); // a copy takes a pin only onto claude, and the server copies it off the original
-  const copiedPin = !isEdit && showsPin && pinLabel && !pinRemoved ? pinLabel : undefined;
-  const pinLost = !isEdit && showsPin && !pinLabel && seedTask?.pinned === true; // a teammate's trigger arrives with no names
-  const refusal = hostedRoutine ? null : formRefusal(init, { agent, mode }, { before: pinBefore, after: showsPin && !pinRemoved ? pinBefore : {} }, { isEdit, storedAgent: editTask?.agent_type });
+  // The pick starts from the pin the trigger holds (a copy of the viewer's own starts from its pin too) and is one choice:
+  // the machine's login, an account or a profile. An agent that takes no pin sends none, and an edit takes off the one it had.
+  const [picked, setPicked] = useState<TriggerPin>(pinBefore);
+  // An agent that takes no pin has no picker, unless the trigger holds one and the agent is still the one it had: that pin
+  // stays shown and is not dropped by a save that never touched it.
+  const holdsPin = !!triggerPinLabel(pinBefore);
+  const showsPicker = !hostedRoutine && (agentTakesPin(agent) || (isEdit && holdsPin && agent === init.agent));
+  const pin = showsPicker ? picked : {};
+  const pinLost = !isEdit && showsPicker && !holdsPin && seedTask?.pinned === true; // a teammate's trigger arrives with no names
+  const refusal = hostedRoutine ? null : formRefusal(init, { agent, mode }, { before: pinBefore, after: pin }, { isEdit, storedAgent: editTask?.agent_type });
   // A mail example only once mail is connected (lane.ts firstAsks' rule).
   const mailAbilities = useLaneMailAbilities();
 
@@ -214,7 +218,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.schedule_type = "once";
         args.run_at = kind === "in" ? Date.now() + parsed! : Date.now();
       }
-      if (isEdit && pinRemoved) for (const k of Object.keys(pinBefore)) args[k] = "";
+      if (!hostedRoutine) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
       if (isEdit) {
         // Through the store: the edit paints at once and is one undo.
         const state = useInboxStore.getState();
@@ -226,7 +230,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
           toast.success(t("Saved"));
         } else gestureToast("Saved", () => state.editTrigger(editTask._id, args));
       } else {
-        await create(copiedPin ? { ...args, copy_pins_from: seedTask._id } : args);
+        await create(args);
         toast.success(kind === "now" ? "Queued, runs within a minute" : "Trigger set");
       }
       onClose();
@@ -337,29 +341,18 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         )}
       </FormRow>
       {hostedRoutine && <FormRow label="Then">{hostedModeChoice}</FormRow>}
-      {!hostedRoutine && (
-        <FormRow label="Agent">
-          <SegmentedToggle
-            variant="bare"
-            value={agent}
-            onChange={setAgent}
-            items={[
-              { key: "claude", label: "claude", disabled: runLocked, title: runLocked ? LOCKED_TITLE : undefined },
-              { key: "codex", label: "codex", disabled: runLocked, title: runLocked ? LOCKED_TITLE : undefined },
-              ...(init.agent !== "claude" && init.agent !== "codex" ? [{ key: init.agent, label: init.agent, disabled: runLocked, title: runLocked ? LOCKED_TITLE : undefined }] : []),
-            ]}
-          />
-          {readOnlyBox}
-        </FormRow>
-      )}
+      {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent}>{readOnlyBox}</AgentRow>}
       {!hostedRoutine && (
         <RunsOnRow
-          label={showsPin ? pinLabel : undefined}
-          hidden={isEdit && !pinLabel && source?.pinned === true}
+          takesPin={showsPicker}
+          pin={pin}
+          held={pinBefore}
+          label={triggerPinLabel(pinBefore)}
+          hidden={isEdit && !triggerPinLabel(pinBefore) && source?.pinned === true}
           none={pinLost}
-          removed={pinRemoved}
+          dropped={!showsPicker && !!triggerPinLabel(picked)}
           locked={runLocked}
-          onToggle={() => setPinRemoved((v) => !v)}
+          onPick={setPicked}
         />
       )}
       {(refusal || serverReason) && <p role="alert" className="py-2 pl-[5.75rem] text-meta text-sol-red">{refusal ?? serverReason}</p>}
@@ -409,7 +402,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
             schedule: kind === "every" ? "recurring" : kind === "on" ? "event" : "once",
             intervalMs: kind === "every" ? parsed ?? null : null,
             agent: hostedRoutine ? null : agent,
-            pin: copiedPin ?? (pinLost ? t("No pin") : undefined),
+            pin: hostedRoutine ? undefined : triggerPinLabel(pin) ?? t("This machine's login"),
             project: hostedRoutine ? null : project.trim() || null,
             applies: mode === "apply",
             hosted: hostedRoutine,
@@ -690,10 +683,9 @@ function FilterBar({ filters, update, projects, agents, hasEvent, shown, total, 
             {projects.map((p) => <option key={p} value={p}>{projectName(p)}</option>)}
           </SelectBox>
         )}
-        {agents.length > 0 && (
+        {agents.length > 1 && (
           <SelectBox variant="bare" className="text-meta" value={filters.agent} onChange={(e) => update({ agent: e.target.value })}>
             <option value="all">all agents</option>
-            <option value="claude">claude</option>
             {agents.map((a) => <option key={a} value={a}>{a}</option>)}
           </SelectBox>
         )}
@@ -1074,7 +1066,7 @@ function TriggersContent() {
     () => ([...new Set((tasks ?? []).map((t) => t.project_path).filter(Boolean))] as string[]).sort(),
     [tasks]
   );
-  const agents = useMemo(() => [...new Set((tasks ?? []).map((t) => triggerClientOf(t.agent_type)).filter((a): a is NonNullable<typeof a> => !!a && a !== "claude"))].sort(), [tasks]);
+  const agents = useMemo(() => agentsPresent(tasks), [tasks]);
   const hasEvent = useMemo(() => (tasks ?? []).some((t) => t.schedule_type === "event"), [tasks]);
 
   const activeSubtitle = useMemo(() => {

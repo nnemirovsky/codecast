@@ -4,11 +4,21 @@
 import { TRIGGER_CLIENT_SUPPORT, triggerClientOf, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
 import type { TriggerRunValues } from "./triggerFormFields";
 
-export interface TriggerPin { cc_account?: string; claude_profile?: string }
+import type { TriggerPin } from "../../lib/triggerPicks";
+export type { TriggerPin };
 
 /** The pin a stored or copied trigger carries, as the form shows it. Names reach only the trigger's owner. */
 export function pinOf(t: { cc_account?: string | null; claude_profile?: string | null } | undefined): TriggerPin {
   return { ...(t?.cc_account ? { cc_account: t.cc_account } : {}), ...(t?.claude_profile ? { claude_profile: t.claude_profile } : {}) };
+}
+
+/** The pin fields a save sends. A new trigger names the pin it was given. An edit names only what moved, and "" takes a
+ *  pin off (the server's rule), so a save that touches no pin never sends one and never drops one. */
+export function pinFieldsForSave(before: TriggerPin, after: TriggerPin, isEdit: boolean): TriggerPin {
+  if (!isEdit) return { ...after };
+  const out: Record<string, string> = {};
+  for (const k of ["cc_account", "claude_profile"] as const) if ((before[k] ?? "") !== (after[k] ?? "")) out[k] = after[k] ?? "";
+  return out;
 }
 
 /** Why what the form holds cannot run, in plain words, or null. An edit that touches none of agent, mode or pin is
