@@ -148,7 +148,7 @@ export async function insertTask(ctx: TaskCtx, userId: Id<"users">, args: NewTas
     const refusal = mainSessionRefusal(await mainSessionFor(ctx, project), userId);
     if (refusal) throw new Error(`${refusal}. Its runner can add this source, or --spawn runs fresh sessions instead`);
   }
-  refusePinInSession({ ...pinsOf(args), originating_conversation_id: projectInline ? undefined : args.originating_conversation_id, role_id: args.role_id, project_id: project?._id, project_spawn: args.project_spawn });
+  refusePinInSession({ ...pinsOf(args), originating_conversation_id: projectInline ? undefined : args.originating_conversation_id, role_id: args.role_id, project_id: project?._id, project_spawn: args.project_spawn }, opts.plain);
   const short_id = await nextShortId(ctx.db, "tr");
 
   const taskId = await ctx.db.insert("agent_tasks", {

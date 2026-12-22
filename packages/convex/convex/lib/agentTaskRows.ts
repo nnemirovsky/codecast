@@ -457,11 +457,5 @@ export async function recordPrecheckSkip(
   });
 }
 
-/** An edit that states the schedule the trigger already has (`--every 1d` on a daily trigger, a form that sends its
- *  cadence back with a new title) changes nothing about it: the next run keeps its time. An edit that names another
- *  interval or another kind of schedule is a schedule edit, and the next run is worked out again. A run time it names
- *  is set as named, whichever it is. */
-export function scheduleRestated(task: { schedule_type: string; interval_ms?: number | null }, args: { schedule_type?: string; interval_ms?: number | null }): boolean {
-  if (args.schedule_type === undefined || args.schedule_type !== task.schedule_type) return false;
-  return args.schedule_type === "recurring" ? args.interval_ms === task.interval_ms : args.schedule_type === "once";
-}
+// The edit that states the schedule a live trigger already has keeps its next run: one rule for the server and the form.
+export { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";

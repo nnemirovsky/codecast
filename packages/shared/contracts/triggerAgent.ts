@@ -178,6 +178,25 @@ export function triggerAgentNotes(choice: { agent_type?: string | null; agent_de
   return notes;
 }
 
+/** A trigger whose runs are turns of a session (bound with --for, a role's seat, a project's main session): it runs on the
+ *  account and with the permissions of that session, never in a spawned run of its own. A hosted routine's home is not one. */
+export function triggerSessionBound(t: { hosted_home?: boolean | null; originating_conversation_id?: unknown; role_id?: unknown; project_id?: unknown; project_spawn?: boolean | null }): boolean {
+  return !t.hosted_home && (!!t.originating_conversation_id || !!t.role_id || (!!t.project_id && !t.project_spawn));
+}
+
+/** Whether a trigger's run can change things: the one answer for the form, the confirm sheet, the list, the trigger's page
+ *  and the phone. A run is read-only when the trigger says so or the definition it runs as does (`definition.mode`), and a
+ *  session-bound trigger is a turn of its session, which no fence of the trigger's holds. */
+export function triggerRunCanWrite(t: { mode?: string | null; definition?: { mode?: string | null } | null; hosted_home?: boolean | null; originating_conversation_id?: unknown; role_id?: unknown; project_id?: unknown; project_spawn?: boolean | null }): boolean {
+  if (triggerSessionBound(t)) return true;
+  return t.mode === "apply" && t.definition?.mode !== "propose";
+}
+
+/** The agent a trigger's runs land on: the one it names, else the one its definition names. */
+export function triggerAgentOf(t: { agent_type?: string | null; definition?: { agent?: string | null } | null }): string | undefined {
+  return t.agent_type || t.definition?.agent || undefined;
+}
+
 /** The pin a trigger's runs launch on, as a short phrase: "account work", "profile claude-go", or undefined. */
 export function triggerPinLabel(t: { cc_account?: string | null; claude_profile?: string | null }): string | undefined {
   return t.cc_account ? `account ${t.cc_account}` : t.claude_profile ? `profile ${t.claude_profile}` : undefined;
@@ -193,6 +212,22 @@ export function triggerAgentLabel(t: { agent_type?: string | null; model?: strin
   return `${agent}/${t.model || "default"}${pin ? ` (${pin})` : ""}`;
 }
 
+/** An edit that states the schedule a live trigger already has (`--every 1d` on a daily trigger, a form that sends its
+ *  cadence back with a new title) changes nothing about it: the next run keeps its time. It counts only for a trigger
+ *  that is `scheduled` with a run time still ahead, because that is the only run time worth keeping: a paused or
+ *  lapsed one has its next run worked out again, as it was before the edit stated anything. An event schedule is
+ *  never restated (its filter is the server's to resolve), and another interval or kind is a schedule edit. A run
+ *  time the edit names is set as named, whichever it is. One function for the server and the form's mirror of it. */
+export function scheduleRestated(
+  task: { status?: string | null; schedule_type: string; interval_ms?: number | null; run_at?: number | null },
+  args: { schedule_type?: string; interval_ms?: number | null },
+  now: number = Date.now(),
+): boolean {
+  if (task.status !== "scheduled" || typeof task.run_at !== "number" || task.run_at <= now) return false;
+  if (args.schedule_type === undefined || args.schedule_type !== task.schedule_type) return false;
+  return args.schedule_type === "recurring" ? args.interval_ms === task.interval_ms : args.schedule_type === "once";
+}
+
 /** The sentence a pin the machine cannot honor fails a run with. */
 export const PIN_NEVER_FALLS_BACK = "The run was not started on another account: a pin is a choice about who pays";
 
@@ -206,6 +241,16 @@ export function runSummaryForOthers(summary: string | null | undefined, pins: { 
     return "Failed: the run was not started because the account or profile this trigger is pinned to was not available. Only the trigger's owner sees which";
   }
   return summary;
+}
+
+/** A failed run's summary with the name of an agent definition the reader cannot read taken out: the daemon's words name
+ *  it (`agent definition "x" no longer exists`), and the name is its owner's to tell. */
+export function scrubDefinitionName(summary: string, name: string): string {
+  const bare = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return summary
+    .replace(new RegExp(`definition "${bare}"`, "g"), "definition (private to its owner)")
+    .split(`"${name}"`).join('"a private definition"')
+    .replace(new RegExp(`(?<![\\w.-])${bare}(?![\\w.-])`, "g"), "a private definition");
 }
 
 /** Why a run whose agent definition is gone does not start: it may be what made the run read-only. The daemon words its

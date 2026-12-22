@@ -3,7 +3,7 @@
 // about who pays, so a run never starts on another account because a machine could not read it.
 import { v } from "convex/values";
 import { isHostedAgentType } from "@codecast/shared/contracts";
-import { OLD_DAEMON_PIN_ERROR, definitionGoneReason, type TriggerAgentChoice, type TriggerDefinitionLimits, runSummaryForOthers, triggerAgentRefusal, triggerClientOf, triggerNeedsNewDaemon, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
+import { OLD_DAEMON_PIN_ERROR, definitionGoneReason, type TriggerAgentChoice, type TriggerDefinitionLimits, runSummaryForOthers, scrubDefinitionName, triggerAgentRefusal, triggerClientOf, triggerNeedsNewDaemon, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
 import type { Doc, Id } from "../_generated/dataModel";
 import { heldKeysFor, workspaceKey } from "./access";
 import { type TaskCtx, parkedRunKept, patchTask, projectRunsInline, rewriterOf } from "./agentTaskRows";
@@ -26,11 +26,13 @@ export function refusePinInSession(t: {
   role_id?: unknown;
   project_id?: unknown;
   project_spawn?: boolean | null;
-}): void {
+}, plain = false): void {
   if (!t.cc_account && !t.claude_profile) return;
   const inSession = !!t.originating_conversation_id || !!t.role_id || projectRunsInline({ project_id: t.project_id as never, project_spawn: t.project_spawn ?? undefined });
   if (inSession) {
-    throw new Error("A trigger that runs inside a session keeps the account that session runs on, so it takes no --account or --profile: add --spawn to start a fresh session for each run, or remove the pin");
+    throw new Error(plain
+      ? "A trigger that runs inside a session keeps the account that session runs on, so it takes no account or profile of its own. Remove the pin"
+      : "A trigger that runs inside a session keeps the account that session runs on, so it takes no --account or --profile: add --spawn to start a fresh session for each run, or remove the pin");
   }
 }
 
@@ -56,9 +58,9 @@ export function pinsOf(args: { cc_account?: string | null; claude_profile?: stri
 
 // The client a trigger's `--as` definition names, read when the run is claimed. A trigger that names a definition and
 // no agent stores no agent_type, so what runs follows the definition as it is now, edited or not.
-/** The definition `name` the user can see (their personal one first, as `agent_definitions.resolve` orders them): the
- *  client it names and what it limits, or undefined when it does not exist. */
-export async function definitionOf(ctx: { db: any }, userId: Id<"users">, name: string): Promise<(TriggerDefinitionLimits & { agent?: string }) | undefined> {
+/** The definition `name` the user can see (their personal one first, as `agent_definitions.resolve` orders them) with the
+ *  workspace key it lives in, or undefined when it does not exist. */
+async function definitionRowOf(ctx: { db: any }, userId: Id<"users">, name: string): Promise<{ row: any; key: string } | undefined> {
   const personal = workspaceKey({ type: "personal", userId });
   const keys = await heldKeysFor(ctx as any, userId);
   for (const key of [personal, ...[...keys].filter((k) => k !== personal)]) {
@@ -66,9 +68,17 @@ export async function definitionOf(ctx: { db: any }, userId: Id<"users">, name: 
       .query("agent_definitions")
       .withIndex("by_workspace_name", (q: any) => q.eq("workspace", key).eq("name", name))
       .first();
-    if (row) return { name, agent: row.agent ?? undefined, mode: row.mode, tools: row.tools, disallowed_tools: row.disallowed_tools, subagents: row.subagents };
+    if (row) return { row, key };
   }
   return undefined;
+}
+
+/** The definition `name` the user can see: the client it names and what it limits, or undefined when it does not exist. */
+export async function definitionOf(ctx: { db: any }, userId: Id<"users">, name: string): Promise<(TriggerDefinitionLimits & { agent?: string }) | undefined> {
+  const found = await definitionRowOf(ctx, userId, name);
+  if (!found) return undefined;
+  const { row } = found;
+  return { name, agent: row.agent ?? undefined, mode: row.mode, tools: row.tools, disallowed_tools: row.disallowed_tools, subagents: row.subagents };
 }
 
 /** The `agent` of the definition `name`, or undefined when it names none or does not exist. */
@@ -107,34 +117,58 @@ export async function refusedForOldDaemon(ctx: TaskCtx, task: Doc<"agent_tasks">
 /** The definition a trigger runs as, as the viewer reads it: its name and what it sets on the run. */
 export type RowDefinition = { name: string; agent?: string; mode?: "apply" | "propose" };
 
-/** The definitions, by name, that these rows name and `viewerId` can read (their own, their teams'). A name the viewer
- *  cannot read maps to undefined: a definition private to its owner is not named to anyone else. */
-export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users">, rows: Array<{ agent_definition?: string | null } | null | undefined>): Promise<Map<string, RowDefinition | undefined>> {
-  const found = new Map<string, RowDefinition | undefined>();
-  for (const name of new Set(rows.map((r) => r?.agent_definition).filter((n): n is string => !!n))) {
-    const def = await definitionOf(ctx, viewerId, name);
-    found.set(name, def && { name, ...(def.agent ? { agent: def.agent } : {}), ...(def.mode ? { mode: def.mode as RowDefinition["mode"] } : {}) });
+/** What the viewer is told of the definition a row names. `definition` is the one the RUN uses (the owner resolves the
+ *  name, so a viewer's own definition of that name changes nothing about the owner's runs), and is told only when the
+ *  viewer can read that very definition: the workspace it lives in is one they hold. `mine` is what the viewer's own
+ *  resolution of the name finds, for a copy of the trigger, which is theirs to run. */
+export type DefinitionView = { definition?: RowDefinition; mine?: RowDefinition | null };
+const definitionKey = (owner: unknown, name: string) => `${String(owner)}\u0000${name}`;
+const rowDefinitionOf = (name: string, def: { agent?: string; mode?: string | null }): RowDefinition => ({ name, ...(def.agent ? { agent: def.agent } : {}), ...(def.mode ? { mode: def.mode as RowDefinition["mode"] } : {}) });
+const sameDefinition = (a: RowDefinition | null | undefined, b: RowDefinition | null | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/** The definitions these rows name, as `viewerId` may read them, by owner and name (`ownerId` names the owner of rows that
+ *  carry no user_id, an edit's snapshots). A definition private to its owner is not named to anyone else. */
+export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users">, rows: Array<{ user_id?: unknown; agent_definition?: string | null } | null | undefined>, ownerId?: Id<"users">): Promise<Map<string, DefinitionView>> {
+  const found = new Map<string, DefinitionView>();
+  const held = await heldKeysFor(ctx as any, viewerId);
+  for (const r of rows) {
+    const name = r?.agent_definition;
+    const owner = ownerId ?? r?.user_id;
+    if (!name || !owner || found.has(definitionKey(owner, name))) continue;
+    const mine = await definitionOf(ctx, viewerId, name);
+    if (String(owner) === String(viewerId)) {
+      found.set(definitionKey(owner, name), { definition: mine && rowDefinitionOf(name, mine) });
+      continue;
+    }
+    const theirs = await definitionRowOf(ctx, owner as Id<"users">, name);
+    found.set(definitionKey(owner, name), {
+      definition: theirs && held.has(theirs.key) ? rowDefinitionOf(name, theirs.row) : undefined,
+      mine: mine ? rowDefinitionOf(name, mine) : null,
+    });
   }
   return found;
 }
 
 /** A trigger row (or an edit snapshot of one) as the viewer reads it: its pins as pinsForViewer words them, its
  *  definition with what it sets (`definition`), and for another person's trigger whose definition the viewer cannot read,
- *  no definition name at all. */
-export function viewerRow<T extends { cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(row: T, isOwn: boolean, defs: Map<string, RowDefinition | undefined>): T & { pinned?: true; definition?: RowDefinition } {
+ *  no definition name at all (`definition_private`: there is one, and the failed run's summary is scrubbed of it). A
+ *  trigger of another person's whose definition the viewer's own resolution reads differently says so (`viewer_definition`,
+ *  null when they have none): a copy of it is theirs to run. */
+export function viewerRow<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(row: T, isOwn: boolean, defs: Map<string, DefinitionView>, ownerId?: unknown): T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true } {
   const shown = pinsForViewer(row, isOwn);
-  const def = shown.agent_definition ? defs.get(shown.agent_definition) : undefined;
-  if (def) return { ...shown, definition: def };
-  if (isOwn || !shown.agent_definition) return shown;
+  const name = shown.agent_definition;
+  const view = name ? defs.get(definitionKey(ownerId ?? row.user_id, name)) : undefined;
+  if (!name || isOwn) return view?.definition ? { ...shown, definition: view.definition } : shown;
+  if (view?.definition) return { ...shown, definition: view.definition, ...(sameDefinition(view.definition, view.mine) ? {} : { viewer_definition: view.mine ?? null }) };
   const { agent_definition: _name, ...rest } = shown;
-  return rest as unknown as T & { pinned?: true };
+  return { ...rest, ...(row.last_run_summary ? { last_run_summary: scrubDefinitionName(row.last_run_summary, name) } : {}), definition_private: true } as unknown as T & { pinned?: true; definition_private?: true };
 }
 
 /** `viewerRow` for each of `rows`: a row is the viewer's own when it is theirs (`ownerId` names the owner of rows that
  *  carry no user_id, an edit's snapshots). */
-export async function viewerRows<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(ctx: { db: any }, viewerId: Id<"users">, rows: T[], ownerId?: Id<"users">): Promise<Array<T & { pinned?: true; definition?: RowDefinition }>> {
-  const defs = await readableDefinitions(ctx, viewerId, rows);
-  return rows.map((r) => viewerRow(r, String(ownerId ?? r.user_id) === String(viewerId), defs));
+export async function viewerRows<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(ctx: { db: any }, viewerId: Id<"users">, rows: T[], ownerId?: Id<"users">): Promise<Array<T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true }>> {
+  const defs = await readableDefinitions(ctx, viewerId, rows, ownerId);
+  return rows.map((r) => viewerRow(r, String(ownerId ?? r.user_id) === String(viewerId), defs, ownerId));
 }
 
 /** The pin fields an edit names (`""` clears one), as the patch they make. */
@@ -215,8 +249,10 @@ export async function refuseEditedAgent(
 ): Promise<void> {
   const keys = ["agent_type", "mode", "cc_account", "claude_profile", "agent_definition"].filter((k) => k in patch);
   if (keys.length === 0) return;
-  const moved = keys.filter((k) => JSON.stringify(patch[k] ?? null) !== JSON.stringify((task as Record<string, unknown>)[k] ?? null));
-  if (actor.person) await assertMayRewrite(ctx, task, moved, actor.userId);
+  // Who may change it is asked of every key the edit names, not only the ones that move: an unchanged value dropped
+  // before the question would tell a teammate whether a guess at the pin or the definition was right. The owner's own
+  // restated value changes nothing and is not an edit.
+  if (actor.person) await assertMayRewrite(ctx, task, keys, actor.userId);
   await refuseTaskAgentFor(ctx, task.user_id, { ...task, ...patch, existing: !["agent_type", "mode", "agent_definition"].some((k) => k in patch) } as never, actor.source === "web");
 }
 

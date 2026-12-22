@@ -2236,7 +2236,7 @@ export async function applyTaskUpdate(
   }
   if (args.mode !== undefined) patch.mode = args.mode === "apply" ? "apply" : "propose";
   if (patch.mode === "propose" && projectRunsInline(task)) throw new Error("A project trigger's runs are turns in its main session, with that session's permissions, so it cannot be read-only");
-  if (args.agent_type !== undefined) patch.agent_type = args.agent_type || "claude";
+  if (args.agent_type !== undefined) patch.agent_type = args.agent_type || (task.agent_definition ? undefined : "claude"); // "" hands the agent back to the definition that names one
   // "" or "default" clears the pin — the run goes back to the agent's saved default.
   if (args.model !== undefined) patch.model = args.model && args.model !== "default" ? args.model : undefined;
   if (args.agent_definition !== undefined) patch.agent_definition = args.agent_definition || undefined;
@@ -2293,7 +2293,7 @@ export async function applyTaskUpdate(
   }
   if (args.wake_creator !== undefined) patch.wake_creator = args.wake_creator || undefined;
   // What the trigger will be after this edit: a pin on a trigger that runs inside a session is stored and ignored.
-  if ("originating_conversation_id" in patch || "cc_account" in patch || "claude_profile" in patch) refusePinInSession({ ...task, ...patch } as any);
+  if ("originating_conversation_id" in patch || "cc_account" in patch || "claude_profile" in patch) refusePinInSession({ ...task, ...patch } as any, actor.source === "web");
 
   // The machine. A trigger runs only on the device it is bound to
   // (TaskScheduler.canServeTask), under its owner's account, so the new one

@@ -9,6 +9,11 @@ import {
   triggerRefusalOf,
   triggerClientOf,
   triggerNeedsNewDaemon,
+  scheduleRestated,
+  scrubDefinitionName,
+  triggerRunCanWrite,
+  triggerSessionBound,
+  triggerAgentOf,
 } from "./triggerAgent";
 
 describe("trigger client support", () => {
@@ -163,5 +168,61 @@ describe("triggerRefusalOf", () => {
 
   it("is null for what runs", () => {
     expect(triggerRefusalOf({ agent_type: "claude", cc_account: "work", mode: "propose" })).toBeNull();
+  });
+});
+
+describe("scheduleRestated", () => {
+  const NOW = 1_000_000;
+  const live = { status: "scheduled", schedule_type: "recurring", interval_ms: 3600_000, run_at: NOW + 60_000 };
+  it("holds for a scheduled trigger whose next run is ahead and whose cadence is stated again", () => {
+    expect(scheduleRestated(live, { schedule_type: "recurring", interval_ms: 3600_000 }, NOW)).toBe(true);
+    expect(scheduleRestated({ ...live, schedule_type: "once", interval_ms: undefined }, { schedule_type: "once" }, NOW)).toBe(true);
+  });
+  it("does not hold for another interval, another kind of schedule or no schedule", () => {
+    expect(scheduleRestated(live, { schedule_type: "recurring", interval_ms: 7200_000 }, NOW)).toBe(false);
+    expect(scheduleRestated(live, { schedule_type: "once" }, NOW)).toBe(false);
+    expect(scheduleRestated(live, {}, NOW)).toBe(false);
+  });
+  it("never holds for an event schedule: its filter is the server's to resolve again", () => {
+    expect(scheduleRestated({ status: "scheduled", schedule_type: "event", run_at: NOW + 60_000 }, { schedule_type: "event" }, NOW)).toBe(false);
+  });
+  it("does not hold for a paused trigger, one with no run time, or one whose run time has passed", () => {
+    const args = { schedule_type: "recurring", interval_ms: 3600_000 };
+    expect(scheduleRestated({ ...live, status: "paused" }, args, NOW)).toBe(false);
+    expect(scheduleRestated({ ...live, run_at: undefined }, args, NOW)).toBe(false);
+    expect(scheduleRestated({ ...live, run_at: NOW - 1 }, args, NOW)).toBe(false);
+  });
+});
+
+describe("what a run can do", () => {
+  it("is read-only when the trigger says so or its definition does, and writes only when neither does", () => {
+    expect(triggerRunCanWrite({ mode: "apply" })).toBe(true);
+    expect(triggerRunCanWrite({ mode: "propose" })).toBe(false);
+    expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "propose" } })).toBe(false);
+    expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "apply" } })).toBe(true);
+    expect(triggerRunCanWrite({})).toBe(false);
+  });
+  it("is never fenced for a trigger that runs inside a session, and a hosted routine's home is not one", () => {
+    expect(triggerSessionBound({ originating_conversation_id: "c" })).toBe(true);
+    expect(triggerSessionBound({ role_id: "r" })).toBe(true);
+    expect(triggerSessionBound({ project_id: "p" })).toBe(true);
+    expect(triggerSessionBound({ project_id: "p", project_spawn: true })).toBe(false);
+    expect(triggerSessionBound({ hosted_home: true, originating_conversation_id: "c" })).toBe(false);
+    expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "propose" }, originating_conversation_id: "c" })).toBe(true);
+    expect(triggerRunCanWrite({ mode: "propose", hosted_home: true, originating_conversation_id: "c" })).toBe(false);
+  });
+  it("runs on the agent the trigger names, else the one its definition names", () => {
+    expect(triggerAgentOf({ agent_type: "codex", definition: { agent: "claude" } })).toBe("codex");
+    expect(triggerAgentOf({ definition: { agent: "opencode" } })).toBe("opencode");
+    expect(triggerAgentOf({})).toBeUndefined();
+  });
+});
+
+describe("scrubDefinitionName", () => {
+  it("takes the name out of the daemon's words, quoted or not, and leaves other summaries alone", () => {
+    const said = scrubDefinitionName('Failed: the definition "secret.def" is read-only: agent definition "secret.def" no longer exists, as secret.def', "secret.def");
+    expect(said).not.toContain("secret.def");
+    expect(said).toContain("read-only");
+    expect(scrubDefinitionName("Failed: the run timed out", "secret.def")).toBe("Failed: the run timed out");
   });
 });
