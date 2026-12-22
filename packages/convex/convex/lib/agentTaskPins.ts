@@ -1,6 +1,7 @@
 // The agent and account a trigger's runs launch on, as the backend holds them: what a write may set (the refusal the
 // CLI and the apps share, contracts/triggerAgent) and what a daemon too old to honor them is told. A pin is a choice
 // about who pays, so a run never starts on another account because a machine could not read it.
+import { v } from "convex/values";
 import { isHostedAgentType } from "@codecast/shared/contracts";
 import { OLD_DAEMON_PIN_ERROR, definitionGoneReason, type TriggerAgentChoice, type TriggerDefinitionLimits, runSummaryForOthers, triggerAgentRefusal, triggerClientOf, triggerNeedsNewDaemon, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -103,11 +104,23 @@ export async function refusedForOldDaemon(ctx: TaskCtx, task: Doc<"agent_tasks">
   return true;
 }
 
-/** A copy of a trigger takes its pins from the original (when it is the caller's own), never from the client: the web
- *  names no account. What the copy is must be runnable. */
-export async function copiedWithPins<T extends { agent_type?: string | null; mode?: string | null; agent_definition?: string | null }>(ctx: { db: any }, userId: Id<"users">, args: T, from: Id<"agent_tasks"> | undefined): Promise<T> {
-  const original = from ? await ctx.db.get(from) : null;
-  const copy = { ...args, ...(original && String(original.user_id) === String(userId) ? pinsOf(original) : {}) };
+/** The pin a web write may name: the saved Claude account or the provider profile a run launches on. Their names
+ *  are judged by the one shared check (refuseTaskAgentFor), not by the validator. */
+export const PIN_ARG_VALIDATORS = { cc_account: v.optional(v.string()), claude_profile: v.optional(v.string()) };
+
+/** A routine for the hosted assistant runs on no machine, so it takes no pin. */
+export function withoutPins<T extends { cc_account?: unknown; claude_profile?: unknown }>(args: T): T {
+  return { ...args, cc_account: undefined, claude_profile: undefined };
+}
+
+/** The pin a new trigger from the web carries: the one it names (a person's pick), else, for a copy, the one of the
+ *  original (when it is the caller's own: a teammate's pin never reaches a copy), so an older web client that sends only
+ *  `copy_pins_from` keeps working. What the new trigger is must be runnable. */
+export async function copiedWithPins<T extends { agent_type?: string | null; mode?: string | null; agent_definition?: string | null; cc_account?: string | null; claude_profile?: string | null }>(ctx: { db: any }, userId: Id<"users">, args: T, from: Id<"agent_tasks"> | undefined): Promise<T> {
+  const named = pinsOf(args);
+  const original = !named.cc_account && !named.claude_profile && from ? await ctx.db.get(from) : null;
+  const { cc_account: _account, claude_profile: _profile, ...rest } = args;
+  const copy = { ...rest, ...named, ...(original && String(original.user_id) === String(userId) ? pinsOf(original) : {}) } as T;
   await refuseTaskAgentFor(ctx, userId, copy, true);
   return copy;
 }
@@ -146,6 +159,22 @@ export async function assertMayRewrite(ctx: TaskCtx, task: Doc<"agent_tasks">, c
   throw new Error(rewriter.seat
     ? `Only the account running this role's session can change its ${what}: it runs on that machine`
     : `Only the trigger's owner can change its ${what}: it runs on their machine`);
+}
+
+/** What an edit of the agent, mode, pin or definition makes the trigger must be runnable. Who may make the edit is
+ *  asked first: a refusal names the pin the row carries (two pins, an agent that takes none), so a person who may only
+ *  manage the trigger is told it is the owner's to change and learns nothing of the pin from a refusal. */
+export async function refuseEditedAgent(
+  ctx: TaskCtx,
+  task: Doc<"agent_tasks">,
+  patch: Record<string, unknown>,
+  actor: { userId: Id<"users">; source: "cli" | "web"; person?: boolean },
+): Promise<void> {
+  const keys = ["agent_type", "mode", "cc_account", "claude_profile", "agent_definition"].filter((k) => k in patch);
+  if (keys.length === 0) return;
+  const moved = keys.filter((k) => JSON.stringify(patch[k] ?? null) !== JSON.stringify((task as Record<string, unknown>)[k] ?? null));
+  if (actor.person) await assertMayRewrite(ctx, task, moved, actor.userId);
+  await refuseTaskAgentFor(ctx, task.user_id, { ...task, ...patch, existing: !["agent_type", "mode", "agent_definition"].some((k) => k in patch) } as never, actor.source === "web");
 }
 
 /** A failed run's detail as the arming session reads it, which a team may see: a pin failure names the owner's

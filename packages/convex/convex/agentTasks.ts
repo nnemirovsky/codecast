@@ -38,7 +38,7 @@ import { workspaceOrgEnabledBefore } from "./lib/teamFeatureGuard";
 import { HOSTED_TITLE_MAX_CHARS } from "@codecast/shared/contracts/assistant";
 import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy } from "./lib/agentTaskRows";
 import { claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
-import { assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinsForViewer, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor } from "./lib/agentTaskPins";
+import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinsForViewer, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, withoutPins } from "./lib/agentTaskPins";
 import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, requireProjectMayWatch } from "./lib/triggerInsert";
 export { refreshArmedTriggerKind, patchTask, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill }; // 10 min
 const LEASE_DURATION_MS = 5 * 60 * 1000; // 5 min
@@ -512,8 +512,7 @@ export const createTask = mutation({
     agent_type: v.optional(v.string()),
     model: v.optional(v.string()),
     agent_definition: v.optional(v.string()),
-    cc_account: v.optional(v.string()),
-    claude_profile: v.optional(v.string()),
+    ...PIN_ARG_VALIDATORS,
     created_device_id: v.optional(v.string()),
     schedule_type: v.union(v.literal("once"), v.literal("recurring"), v.literal("event")),
     run_at: v.optional(v.number()),
@@ -1998,7 +1997,8 @@ export const webCreate = mutation({
     project_path: v.optional(v.string()),
     max_runtime_ms: v.optional(v.number()),
     precheck: v.optional(v.string()),
-    // A copy of a trigger takes its pins from the original, never from the client: the web names no account.
+    ...PIN_ARG_VALIDATORS,
+    // An older web client names the original of a copy and the server takes its pin (copiedWithPins).
     copy_pins_from: v.optional(v.id("agent_tasks")),
   },
   handler: async (ctx, { copy_pins_from, ...args }) => {
@@ -2012,7 +2012,7 @@ export const webCreate = mutation({
     if (isHostedAgentType(args.agent_type)) {
       const home: { conversation_id: Id<"conversations"> } = await ctx.runMutation(internal.assistant.entry.startHostedHome, { user_id: userId, title: title.slice(0, HOSTED_TITLE_MAX_CHARS) });
       return await insertTask(ctx, userId, {
-        ...args,
+        ...withoutPins(args),
         title,
         project_path: undefined,
         originating_conversation_id: home.conversation_id,
@@ -2242,7 +2242,7 @@ export async function applyTaskUpdate(
   // "" clears a pin. What the row will be is what must be runnable: another agent, a read-only mode or a pin each change that.
   if (args.cc_account !== undefined) patch.cc_account = args.cc_account.trim() || undefined;
   if (args.claude_profile !== undefined) patch.claude_profile = args.claude_profile.trim() || undefined;
-  if (["agent_type", "mode", "cc_account", "claude_profile", "agent_definition"].some((k) => k in patch)) await refuseTaskAgentFor(ctx, task.user_id, { ...task, ...patch, existing: !["agent_type", "mode", "agent_definition"].some((k) => k in patch) } as any, actor.source === "web");
+  await refuseEditedAgent(ctx, task, patch, actor);
   if (args.project_path !== undefined) patch.project_path = args.project_path || undefined;
   if (args.max_runtime_ms !== undefined) patch.max_runtime_ms = args.max_runtime_ms;
   if (args.watch !== undefined) patch.watch = args.watch || undefined;
