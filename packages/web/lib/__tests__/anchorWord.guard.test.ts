@@ -87,5 +87,6 @@ describe("the word anchor is retired from what a person reads (S22)", () => {
       }
     }
     expect(offenders).toEqual([]);
-  });
+    // It reads every source file: 4s on an idle machine, past the default 5s on a loaded one.
+  }, 60_000);
 });

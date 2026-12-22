@@ -7374,7 +7374,7 @@ export default defineSchema({
     .index("by_team_id", ["team_id"])
     .index("by_team_status", ["team_id", "status"])
     .index("by_team_updated", ["team_id", "updated_at"])
-    .index("by_workspace", ["workspace"])
+    .index("by_workspace", ["workspace"]).index("by_workspace_updated", ["workspace", "updated_at"])
     .index("by_created_from_conversation_id", ["created_from_conversation_id"])
     .index("by_project_id", ["project_id"])
     .index("by_doc_id", ["doc_id"]),
@@ -8103,7 +8103,7 @@ export default defineSchema({
     .index("by_plan_id", ["plan_id"])
     .index("by_team_id", ["team_id"])
     .index("by_team_updated", ["team_id", "updated_at"])
-    .index("by_workspace", ["workspace"])
+    .index("by_workspace", ["workspace"]).index("by_workspace_updated", ["workspace", "updated_at"])
     .index("by_source_file", ["source_file"])
     .index("by_conversation_id", ["conversation_id"])
     .index("by_first_linked_conversation", ["first_linked_conversation"])
