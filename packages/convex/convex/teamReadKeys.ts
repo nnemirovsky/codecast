@@ -273,7 +273,8 @@ export const sessionsForKey = internalQuery({
           id: String(owner._id),
           name: owner.name ?? null,
           github_username: owner.github_username ?? null,
-          email: owner.name || owner.github_username ? null : (owner.email ?? null),
+          // A key holder is proved on no team with the owner, so the address is never sent (lib/personNaming.ts).
+          email: null,
         },
         agent: c.agent_type,
         branch: c.git_branch ?? null,

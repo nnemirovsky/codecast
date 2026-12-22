@@ -2,6 +2,7 @@ import type { Id } from "./_generated/dataModel";
 import { cleanFrameLabel, formatUserMessage, neutralizeFrameTags, restoreFrameTags } from "@codecast/shared/contracts";
 import { parseJointMessage } from "@codecast/shared/contracts/jointMessage";
 import type { AccessLevel } from "./privacy";
+import { personNameFor } from "./lib/personNaming";
 
 /**
  * A direct send may carry a joint turn ("send together"): the sender's words
@@ -50,7 +51,7 @@ const USER_PART_RE = /<user-message\s+from="([^"]*)"[^>]*>([\s\S]*?)<\/user-mess
 export async function composerSendContent(ctx: { db: any }, conversationId: Id<"conversations">, senderUserId: Id<"users">, content: string): Promise<string> {
   if (neutralizeFrameTags(content) === content) return content;
   const sender: any = await ctx.db.get(senderUserId);
-  const senderName = sender?.name || sender?.github_username || sender?.email?.split("@")[0] || undefined;
+  const senderName = sender ? personNameFor(sender, null) : undefined;
   const fresh = await freshComposerDrafts(ctx, conversationId);
   let out = "";
   let at = 0;
@@ -95,9 +96,10 @@ export function publicPersonLabel(user: Named): string {
   return publicPersonName(user) ?? NEUTRAL_PERSON;
 }
 
-/** A person's name as a reader of this access level sees it. */
-export function personNameForAccess(user: Named, access: AccessLevel | undefined): string {
-  if (access === "owner" || access === "team") return user?.name || user?.email?.split("@")[0] || "Unknown";
+/** A person's name as a reader of this access level sees it. Owner and team access are proved by the
+ *  caller, so the reader shares a team with the person (`personNameFor` says what that allows). */
+export function personNameForAccess(user: Named, access: AccessLevel | undefined, viewerId?: unknown): string {
+  if (access === "owner" || access === "team") return personNameFor(user, { userId: viewerId, sharesTeam: true });
   return publicPersonLabel(user);
 }
 
@@ -108,16 +110,14 @@ export async function pendingAuthors(
   ctx: { db: { get: (id: Id<"users">) => Promise<any> } },
   rows: Array<{ from_user_id: Id<"users"> }>,
   level: AccessLevel | undefined,
+  viewerId?: unknown,
 ): Promise<Map<string, { name: string; image?: string }>> {
   const authors = new Map<string, { name: string; image?: string }>();
   for (const m of rows) {
     const key = m.from_user_id.toString();
     if (authors.has(key)) continue;
     const u = await ctx.db.get(m.from_user_id);
-    // The team keeps the queue's own wording: GitHub username before the address, "Someone" last.
-    const name = level === "owner" || level === "team"
-      ? u?.name || u?.github_username || u?.email?.split("@")[0] || "Someone"
-      : publicPersonLabel(u);
+    const name = level === "owner" || level === "team" ? personNameFor(u, { userId: viewerId, sharesTeam: true }) : publicPersonLabel(u);
     authors.set(key, { name, image: u?.image || u?.github_avatar_url || undefined });
   }
   return authors;

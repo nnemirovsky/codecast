@@ -7,6 +7,7 @@ import { verifyApiToken } from "./apiTokens";
 import { matchHandle } from "@codecast/shared/chat";
 import { decisionSuperseded, newLineMemo } from "./lib/superseded";
 import { userMayRead } from "./lib/decisionAccess";
+import { emailHidden, personNamer } from "./lib/personNaming";
 import { classifyStaleCards, isTypedWords, type CardFacts, type StaleCard } from "@codecast/shared/contracts/staleCards";
 
 type Ctx = { db: any };
@@ -25,9 +26,12 @@ async function personFor(ctx: Ctx, callerId: Id<"users">, ref: string | undefine
     }
   }
   const needle = ref.trim().replace(/^@/, "").toLowerCase();
-  const hit = candidates.find((u: any) => String(u._id) === ref.trim() || (u.email ?? "").toLowerCase() === needle || (u.name ?? "").toLowerCase() === needle)
-    ?? matchHandle(candidates as any[], needle)
-    ?? candidates.find((u: any) => (u.email ?? "").toLowerCase().split("@")[0] === needle);
+  // A person who hides their address cannot be found by it (or by the part before the @), not even by an admin.
+  const named: any[] = candidates.map((u) => (emailHidden(u) && String(u._id) !== String(callerId) ? { ...u, email: undefined } : u));
+  const found = named.find((u: any) => String(u._id) === ref.trim() || (u.email ?? "").toLowerCase() === needle || (u.name ?? "").toLowerCase() === needle)
+    ?? matchHandle(named, needle)
+    ?? named.find((u: any) => (u.email ?? "").toLowerCase().split("@")[0] === needle);
+  const hit = found && candidates.find((u) => String(u._id) === String(found._id));
   return hit ? (hit as Doc<"users">) : { error: `--user ${ref}: nobody by that name, email or @handle in a team you administer` };
 }
 
@@ -142,6 +146,6 @@ export const forCli = query({
     const person = await personFor(ctx, auth.userId, args.user);
     if ("error" in person) return person;
     const { read, stale, now } = await staleCardsOf(ctx, person._id, args.from, args.to, !!args.pending, auth.userId);
-    return { person: { name: person.name ?? person.email ?? null }, now, read, stale };
+    return { person: { name: await personNamer(ctx, auth.userId).name(person) }, now, read, stale };
   },
 });
