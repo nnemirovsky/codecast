@@ -7,6 +7,8 @@
 // page anybody can open is a gift to whoever harvests them. A leaf module, so
 // any function module can use it without pulling another's graph.
 
+import { personNameFor, type EmailViewer } from "./personNaming";
+
 type PersonRow = {
   name?: string | null;
   email?: string | null;
@@ -15,9 +17,9 @@ type PersonRow = {
   github_avatar_url?: string | null;
 } | null | undefined;
 
-/** A teammate as other teammates see them. */
-export function teammateLabel(u: PersonRow): string {
-  return u?.name?.trim() || u?.email || "A teammate";
+/** A teammate as other teammates see them: the helper's name for a viewer on the team (`personNameFor`). */
+export function teammateLabel(u: PersonRow, viewer: EmailViewer = { sharesTeam: true }): string {
+  return personNameFor(u, viewer);
 }
 
 /** The name somebody outside the team sees for a person, or null when they have shown none. */
