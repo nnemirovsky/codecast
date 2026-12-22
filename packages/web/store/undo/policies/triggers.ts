@@ -37,6 +37,8 @@ const TRIGGER_TEXT_FIELDS = ["prompt", "title", "mode", "agent_type"] as const;
 function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const k of TRIGGER_TEXT_FIELDS) if (k in edited && prior[k] != null) out[k] = prior[k];
+  // A trigger that named no agent followed its definition's: "" hands the agent back to it (the server's rule).
+  if ("agent_type" in edited && prior.agent_type == null) out.agent_type = "";
   if ("project_path" in edited) out.project_path = prior.project_path ?? "";
   // A pin comes back with the agent it was taken off with ("" is how the server clears one).
   for (const k of ["cc_account", "claude_profile"] as const) if (k in edited) out[k] = prior[k] ?? "";
@@ -44,7 +46,8 @@ function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record
     out.schedule_type = prior.schedule_type;
     if (prior.schedule_type === "recurring") out.interval_ms = prior.interval_ms;
     if (prior.schedule_type === "event") out.event_filter = prior.event_filter;
-    if (prior.schedule_type !== "event" && typeof prior.run_at === "number" && prior.run_at > Date.now()) out.run_at = prior.run_at;
+    // The run time it had, a lapsed one too: a once trigger edited after its time passed goes back to it.
+    if (prior.schedule_type !== "event" && typeof prior.run_at === "number") out.run_at = prior.run_at;
   }
   return out;
 }
@@ -56,9 +59,9 @@ function formatInterval(ms: number): string {
 }
 
 // The inverse sends the prior value of every field the edit named. A
-// schedule goes back whole: its type with the cadence or event it ran on.
-// A past run_at is left to the server (an interval from now), like the
-// interval verb above.
+// schedule goes back whole: its type with the cadence or event it ran on, and
+// the run time it had. run_at is not ignored here: an edit that moves only a
+// once trigger's time changes nothing else, and would record no undo.
 const EDIT: UndoPolicyEntry = {
   spec: {
     label: (ctx) => `Edited ${triggerTitle(ctx.before, ctx.args[0] as string)}`,
@@ -69,7 +72,6 @@ const EDIT: UndoPolicyEntry = {
       if (!prior) return [];
       return [{ action: "editTrigger", args: [id, priorTriggerFields(prior, fields)] }];
     },
-    ignoreFields: ["run_at"],
   },
 };
 

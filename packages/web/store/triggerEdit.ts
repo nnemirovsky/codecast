@@ -1,4 +1,5 @@
 import type { TriggerScopeFilter } from "@codecast/shared/contracts";
+import { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";
 import { isTriggerEditable } from "../lib/triggerEditable";
 
 /** The fields the triggers page's form edits (agentTasks.webUpdate's args). */
@@ -27,14 +28,14 @@ export function applyTriggerEdit(draft: { agentTasks: Record<string, any>; forei
   if (fields.title !== undefined) t.title = fields.title.trim() || t.title;
   if (fields.prompt?.trim()) t.prompt = fields.prompt.trim();
   if (fields.mode !== undefined) t.mode = fields.mode === "apply" ? "apply" : "propose";
-  if (fields.agent_type !== undefined) t.agent_type = fields.agent_type || "claude";
+  if (fields.agent_type !== undefined) t.agent_type = fields.agent_type || (t.agent_definition ? undefined : "claude");
   if (fields.cc_account !== undefined) t.cc_account = fields.cc_account || undefined;
   if (fields.claude_profile !== undefined) t.claude_profile = fields.claude_profile || undefined;
   if (fields.project_path !== undefined) t.project_path = fields.project_path || undefined;
-  // The cadence it already has, stated again, keeps the next run (the server's scheduleRestated).
-  const restated = fields.run_at === undefined && fields.schedule_type === t.schedule_type && (fields.schedule_type === "once" || (fields.schedule_type === "recurring" && fields.interval_ms === t.interval_ms));
-  if (restated) {
-    // unchanged
+  // The cadence a scheduled trigger already has, stated again, keeps the next run (the server's scheduleRestated).
+  // A run time the edit names is set as named.
+  if (scheduleRestated(t, fields)) {
+    if (fields.run_at !== undefined) t.run_at = fields.run_at;
   } else if (fields.schedule_type === "recurring" && fields.interval_ms) {
     t.schedule_type = "recurring";
     t.interval_ms = fields.interval_ms;
