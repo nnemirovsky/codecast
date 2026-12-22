@@ -59,6 +59,11 @@ export type TaskRow = {
   /** The launch the runs get beyond the client: model, definition and the pin (convex agentTasksSchema). */
   model?: string;
   agent_definition?: string;
+  /** What the definition sets on the run, when the viewer can read it (convex viewerRow). */
+  definition?: { name: string; agent?: string; mode?: "apply" | "propose" };
+  role_id?: string;
+  project_id?: string;
+  project_spawn?: boolean;
   cc_account?: string;
   claude_profile?: string;
   /** Set instead of the two names above on a trigger someone else owns and has pinned. */

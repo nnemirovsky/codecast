@@ -180,6 +180,25 @@ test("a refusal of a picked pin goes when the pin changes and comes back when th
   expect(f.alert()).toContain('the definition "auditor" is read-only');
 });
 
+test("a refusal keyed by a pin is keyed by the profile as much as by the account", async () => {
+  const profiled = { ...audited, cc_account: undefined, claude_profile: "claude-go" };
+  const f = await mount({ editTask: profiled });
+  answer(async () => { throw new Error(REFUSAL); });
+  await f.pickRunsOn("");
+  await f.click(f.save());
+  await act(async () => { await until(() => f.alert() !== null); });
+  expect(f.alert()).toContain('the definition "auditor" is read-only');
+  await f.pickRunsOn("profile:claude-go"); // a pin again: another choice from the one refused
+  expect(f.alert()).toBeNull();
+});
+
+test("an edit of a pinned trigger says at the agent choice what comes off, and saves it as off", async () => {
+  const f = await mount({ editTask: pinned });
+  expect(f.host.textContent).not.toContain("comes off");
+  await f.pickAgent("codex");
+  expect(f.host.textContent).toContain("Codex runs on the machine's own login: account work comes off");
+});
+
 test("an edit the server has to judge says Saved with the same Undo as any other, once it is accepted and not before", async () => {
   setUndoNotifier(CODECAST_UNDO_NOTIFIER);
   const shown = () => (toast.getHistory() as Array<{ id: string | number; title?: unknown; action?: any }>);
@@ -345,4 +364,8 @@ test("an open page updates when the agent, the pin or the definition of its trig
   const named = { agent_definition: "auditor", definition: { name: "auditor", agent: "claude", mode: "propose" } };
   expect(sig({ ...named, definition: { ...named.definition, mode: "apply" } })).not.toBe(sig(named));
   expect(sig({ ...named, definition: { ...named.definition, agent: "codex" } })).not.toBe(sig(named));
+  expect(sig({ definition_private: true })).not.toBe(sig({}));
+  expect(sig({ viewer_definition: null })).not.toBe(sig({}));
+  expect(sig({ viewer_definition: { name: "auditor", agent: "codex" } })).not.toBe(sig({ viewer_definition: null }));
+  expect(sig({ originating_conversation_id: "c" })).not.toBe(sig({}));
 });

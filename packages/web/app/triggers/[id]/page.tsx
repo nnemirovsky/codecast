@@ -16,7 +16,7 @@
 import { useMemo, useState } from "react";
 import { ShareControl } from "../../../components/ShareControl";
 import { policyTeamOf } from "@codecast/shared/contracts";
-import { triggerAgentLabel, triggerPinLabel } from "@codecast/shared/contracts/triggerAgent";
+import { triggerAgentLabel, triggerPinLabel, triggerRunCanWrite } from "@codecast/shared/contracts/triggerAgent";
 import { TriggerRunsOn } from "../../../components/triggers/TriggerRunsOn";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -282,7 +282,7 @@ export default function TriggerDetailPage() {
     agent: t.agent_type || t.agent_definition ? triggerAgentLabel({ ...t, cc_account: undefined, claude_profile: undefined }) : null,
     pin: triggerPinLabel(t) ?? (t.pinned ? "Pinned by its owner" : null),
     project: projectName ?? null,
-    applies: t.mode === "apply",
+    applies: triggerRunCanWrite(t),
     hosted: t.hosted_home === true,
   };
   const reviewLedger =
@@ -354,7 +354,7 @@ export default function TriggerDetailPage() {
                 <div className={`${modern ? "" : "mt-1.5 "}flex items-center gap-2 flex-wrap text-meta`}>
                   <StatusChip task={t} now={now} />
                   <span className="text-sol-text-dim">{describeTaskCadence(t)}</span>
-                  {t.mode !== "apply" && (
+                  {!triggerRunCanWrite(t) && (
                     <ShortcutTooltip label="Read-only run — investigates and reports, changes nothing">
                       <span className="px-1.5 py-px rounded border font-medium border-sol-cyan/40 text-sol-cyan/90 bg-sol-cyan/10">
                         read-only

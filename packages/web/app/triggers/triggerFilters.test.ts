@@ -19,3 +19,18 @@ test("the agent filter lists every agent the triggers run, claude included, and 
   expect(agentsPresent([{ agent_type: "codex" }])).toEqual(["codex"]);
   expect(agentsPresent(undefined)).toEqual([]);
 });
+
+test("a trigger that names no agent is the agent its definition names, in the filter and the list of agents", () => {
+  const followed = { schedule_type: "once", definition: { name: "d", agent: "codex", mode: "apply" } };
+  expect(matchesFilters(followed, only("codex"))).toBe(true);
+  expect(matchesFilters(followed, only("claude"))).toBe(false);
+  expect(agentsPresent([followed, { agent_type: "claude" }])).toEqual(["claude", "codex"]);
+});
+
+test("the read-only filter follows what the run can do: the definition's mode, and a session's lack of any fence", () => {
+  const mode = (m: string) => ({ ...EMPTY_FILTERS, mode: m });
+  const audit = { schedule_type: "once", mode: "apply", definition: { name: "d", mode: "propose" } };
+  expect(matchesFilters(audit, mode("propose"))).toBe(true);
+  expect(matchesFilters(audit, mode("apply"))).toBe(false);
+  expect(matchesFilters({ ...audit, originating_conversation_id: "c" }, mode("apply"))).toBe(true);
+});

@@ -1,4 +1,4 @@
-import { triggerClientOf } from "@codecast/shared/contracts/triggerAgent";
+import { triggerAgentOf, triggerClientOf, triggerRunCanWrite } from "@codecast/shared/contracts/triggerAgent";
 import { isTriggerFailing } from "../../components/triggerTasks";
 
 // The triggers page's filters: what the filter bar and the overview line set,
@@ -17,8 +17,8 @@ export const EMPTY_FILTERS: Filters = { search: "", mode: "all", type: "all", pr
 
 /** The agents the triggers in the list run, each once, by name: what the agent filter offers. A trigger on a client the
  *  table does not know (a hosted routine) names none. */
-export function agentsPresent(tasks: ReadonlyArray<{ agent_type?: string | null }> | undefined): string[] {
-  return [...new Set((tasks ?? []).map((t) => triggerClientOf(t.agent_type)).filter((a): a is NonNullable<typeof a> => !!a))].sort();
+export function agentsPresent(tasks: ReadonlyArray<{ agent_type?: string | null; definition?: { agent?: string | null } | null }> | undefined): string[] {
+  return [...new Set((tasks ?? []).map((t) => triggerClientOf(triggerAgentOf(t))).filter((a): a is NonNullable<typeof a> => !!a))].sort();
 }
 
 export function filtersActive(f: Filters): boolean {
@@ -27,9 +27,9 @@ export function filtersActive(f: Filters): boolean {
 
 export function matchesFilters(t: any, f: Filters): boolean {
   if (f.failing && !isTriggerFailing(t)) return false;
-  if (f.mode !== "all" && (t.mode ?? "propose") !== f.mode) return false;
+  if (f.mode !== "all" && (triggerRunCanWrite(t) ? "apply" : "propose") !== f.mode) return false;
   if (f.type !== "all" && t.schedule_type !== f.type) return false;
-  if (f.agent !== "all" && (triggerClientOf(t.agent_type) ?? t.agent_type) !== f.agent) return false;
+  if (f.agent !== "all" && (triggerClientOf(triggerAgentOf(t)) ?? triggerAgentOf(t)) !== f.agent) return false;
   if (f.project !== "all" && t.project_path !== f.project) return false;
   const q = f.search.trim().toLowerCase();
   if (q) {

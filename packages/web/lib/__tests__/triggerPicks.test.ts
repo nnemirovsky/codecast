@@ -31,12 +31,12 @@ test("two machines that carry one label are two machines, and each one that lack
   const out = pinChoices({
     accounts: [
       { device_id: "a", label: "Mac", profiles: [{ name: "work" }] },
-      { device_id: "b", label: "Mac", profiles: [] },
+      { device_id: "b", label: "Mac", profiles: [{ name: "other" }] },
     ],
     machines: [],
     held: {},
   });
-  expect(out.accounts.map((c) => [c.name, c.missingOn])).toEqual([["work", ["Mac"]]]);
+  expect(out.accounts.map((c) => [c.name, c.missingOn])).toEqual([["other", ["Mac"]], ["work", ["Mac"]]]);
   const both = pinChoices({ accounts: [{ device_id: "a", label: "Mac", profiles: [{ name: "x" }] }, { device_id: "b", label: "Mac", profiles: [{ name: "y" }] }], machines: [], held: {} });
   expect(both.accounts.map((c) => [c.name, c.missingOn])).toEqual([["x", ["Mac"]], ["y", ["Mac"]]]);
 });
@@ -65,4 +65,20 @@ test("a list row names the agent when it is not claude and the pin whole, and a 
   expect(triggerRowAgent({ cc_account: long })).toBe(`account ${long}`);
   expect(triggerRowAgent({ pinned: true })).toBe("Pinned by its owner");
   expect(triggerRowAgent({ agent_type: "codecast" })).toBeUndefined();
+});
+
+test("a pooled account the trigger holds is on the machine that carries it, and a machine with no accounts lacks none", () => {
+  const out = pinChoices({
+    accounts: [
+      { device_id: "a", label: "Mac", profiles: [{ name: "shared", pool_share_id: "s" }] },
+      { device_id: "b", label: "Srv", profiles: [{ name: "work" }] },
+      { device_id: "c", label: "Old", profiles: [] },
+    ],
+    machines: [],
+    held: { cc_account: "shared" },
+  });
+  const shared = out.accounts.find((c) => c.name === "shared")!;
+  expect(shared.reported).toBe(true);
+  expect(shared.missingOn).toEqual(["Srv"]);
+  expect(out.accounts.find((c) => c.name === "work")!.missingOn).toEqual(["Mac"]);
 });

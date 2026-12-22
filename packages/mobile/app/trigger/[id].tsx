@@ -102,7 +102,7 @@ export default function TriggerScreen() {
     agent: t.agent_type || t.agent_definition ? triggerAgentLabel({ ...t, cc_account: undefined, claude_profile: undefined }) : null,
     pin: pinText ?? null,
     project: projectName ?? null,
-    applies: t.mode === 'apply',
+    applies: triggerRunCanWrite(t),
     hosted: t.hosted_home === true,
   };
   const confirmStart = (verb: 'runNow' | 'resume' | 'reactivate') => {
@@ -149,7 +149,7 @@ export default function TriggerScreen() {
         <RNView style={styles.chipRow}>
           <FactChip icon={status.icon} label={status.label} color={status.color} />
           <FactChip icon={t.schedule_type === 'recurring' ? 'repeat' : t.schedule_type === 'event' ? 'bolt' : 'calendar-o'} label={t.schedule_type === 'once' ? 'Once' : cadence} color={Theme.textMuted} />
-          {t.mode !== 'apply' && <FactChip icon="eye" label="Read-only" color={Theme.cyan} />}
+          {!triggerRunCanWrite(t) && <FactChip icon="eye" label="Read-only" color={Theme.cyan} />}
           {t.is_own === false && <FactChip icon="user-o" label={`Runs as ${t.owner_name || 'another account'}`} color={Theme.violet} />}
         </RNView>
 

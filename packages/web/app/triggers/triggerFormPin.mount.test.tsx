@@ -54,6 +54,17 @@ test("a copy of a teammate's pinned trigger starts with no pin and says so", asy
   await f.unmount();
 });
 
+test("a copy of a teammate's pinned trigger stops saying it starts with no pin once a pin is picked", async () => {
+  const f = await mount({ seedTask: { ...pinned, user_id: "users_other", cc_account: undefined, pinned: true } });
+  const select = f.host.querySelector('select[aria-label="Runs on"]') as HTMLSelectElement;
+  const option = [...select.options].find((o) => o.value.startsWith("account:") || o.value.startsWith("profile:"));
+  if (option) {
+    await act(async () => { select.value = option.value; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(f.host.textContent).not.toContain("Starts with no pin");
+  }
+  await f.unmount();
+});
+
 test("a new trigger starts on the machine's own login, and an edit starts on the pin it carries", async () => {
   const fresh = await mount({});
   expect(runsOn(fresh.host)).toBe("");

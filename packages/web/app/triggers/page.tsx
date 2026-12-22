@@ -58,7 +58,7 @@ import { PageFrame, PageHeader } from "../../components/ui/page-header";
 import { TriggersLegacyHeader } from "./TriggersLegacyHeader";
 import { useMountEffect } from "../../hooks/useMountEffect";
 import { useWatchEffect } from "../../hooks/useWatchEffect";
-import { triggerPinLabel } from "@codecast/shared/contracts/triggerAgent";
+import { triggerPinLabel, triggerRunCanWrite, triggerSessionBound } from "@codecast/shared/contracts/triggerAgent";
 import { useT } from "../../hooks/useI18n";
 import { FeatureUpsell } from "../../components/agentFeatures/FeatureUpsell";
 import { Button } from "../../components/ui/button";
@@ -125,20 +125,36 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
 }) {
   const t = useT();
   const isEdit = !!editTask;
-  const init = useMemo(() => deriveInitial(editTask ?? seedTask), [editTask, seedTask]);
+  // An edit sends only what the person touched in this form, measured against the values it opened with (`mount`).
+  // What they left alone shows the row as it is now (`init`) and is never sent, so a change made elsewhere while the
+  // form is open is neither undone by a save nor shown stale.
+  // A copy is the viewer's own trigger, so it reads its definition as the viewer's resolution of the name finds it.
+  const asRead = useMemo(() => editTask ?? (seedTask && "viewer_definition" in seedTask ? { ...seedTask, definition: seedTask.viewer_definition ?? undefined } : seedTask), [editTask, seedTask]);
+  const [mount] = useState(() => deriveInitial(asRead));
+  const init = useMemo(() => deriveInitial(asRead), [asRead]);
   // What a trigger runs (prompt, agent, read-only, checkout) is its owner's to
   // change; a teammate may still retitle and reschedule it.
   const viewerId = useTrackedStore([(s) => s.currentUser?._id]).currentUser?._id;
   const runLocked = isEdit && !!viewerId && String(editTask.user_id) !== String(viewerId);
   const create = useMutation(api.agentTasks.webCreate);
-  const [prompt, setPrompt] = useState(init.prompt);
-  const [title, setTitle] = useState(init.title);
-  const [kind, setKind] = useState<SchedKind>(init.kind);
-  const [duration, setDuration] = useState(init.duration);
-  const [eventKey, setEventKey] = useState(init.eventKey);
-  const [mode, setMode] = useState<"propose" | "apply">(init.mode);
-  const [agent, setAgent] = useState<string>(init.agent);
-  const [project, setProject] = useState(init.project);
+  const [promptSt, setPrompt] = useState(mount.prompt);
+  const [titleSt, setTitle] = useState(mount.title);
+  const [kindSt, setKind] = useState<SchedKind>(mount.kind);
+  const [durationSt, setDuration] = useState(mount.duration);
+  const [eventKeySt, setEventKey] = useState(mount.eventKey);
+  const [modeSt, setMode] = useState<"propose" | "apply">(mount.mode);
+  const [agentSt, setAgent] = useState<string>(mount.agent);
+  const [projectSt, setProject] = useState(mount.project);
+  const prompt = promptSt !== mount.prompt ? promptSt : init.prompt;
+  const title = titleSt !== mount.title ? titleSt : init.title;
+  const mode = modeSt !== mount.mode ? modeSt : init.mode;
+  const agent = agentSt !== mount.agent ? agentSt : init.agent;
+  const project = projectSt !== mount.project ? projectSt : init.project;
+  // The cadence is touched as a whole: its kind, and the duration or event that kind reads.
+  const scheduleTouched = kindSt !== mount.kind || (kindSt === "on" ? eventKeySt !== mount.eventKey : durationSt !== mount.duration);
+  const kind = scheduleTouched ? kindSt : init.kind;
+  const duration = scheduleTouched ? durationSt : init.duration;
+  const eventKey = scheduleTouched ? eventKeySt : init.eventKey;
   const [submitting, setSubmitting] = useState(false);
   const [refusedBy, setRefusedBy] = useState<{ reason: string; choice: string } | null>(null);
   // A new trigger spends agent runs: Set trigger opens the shared review and
@@ -152,17 +168,27 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const source = editTask ?? seedTask;
   // The definition the trigger runs as and what it sets: its name reaches the viewer only when they can read it. A read-only
   // definition makes the run read-only whatever the trigger's own mode says.
-  const definitionName: string | undefined = hostedRoutine ? undefined : source?.agent_definition || undefined;
-  const definition: { name: string; mode?: string } | undefined = definitionName ? source?.definition : undefined;
-  const definitionReadOnly = definition?.mode === "propose";
+  // A definition private to its owner has no name here (`definition_private`), and a copy of it runs without its limits.
+  // A copy may also drop a definition that no longer exists.
+  const [definitionDropped, setDefinitionDropped] = useState(false);
+  const definitionName: string | undefined = hostedRoutine || definitionDropped ? undefined : source?.agent_definition || undefined;
+  const definition: { name: string; agent?: string; mode?: string } | undefined = definitionName ? asRead?.definition : undefined;
+  // A trigger that runs inside a session is a turn of it: the session's own account and permissions, no fence of the trigger's.
+  const bound = isEdit && triggerSessionBound(editTask);
+  const definitionReadOnly = !bound && definition?.mode === "propose";
+  const definitionPrivate = !hostedRoutine && source?.definition_private === true;
+  const ownRow = !source?.user_id || !viewerId || String(source.user_id) === String(viewerId);
   const pinBefore = pinOf(source); // names reach only the trigger's owner: a teammate's row says "pinned" and no more
+  const [mountPin] = useState<TriggerPin>(() => pinOf(source));
   // The pick starts from the pin the trigger holds (a copy of the viewer's own starts from its pin too) and is one choice:
   // the machine's login, an account or a profile. An agent that takes no pin sends none, and an edit takes off the one it had.
-  const [picked, setPicked] = useState<TriggerPin>(pinBefore);
+  const [pickedSt, setPicked] = useState<TriggerPin>(mountPin);
+  const pinTouched = (pickedSt.cc_account ?? "") !== (mountPin.cc_account ?? "") || (pickedSt.claude_profile ?? "") !== (mountPin.claude_profile ?? "");
+  const picked = pinTouched ? pickedSt : pinBefore;
   // An agent that takes no pin has no picker, unless the trigger holds one and the agent is still the one it had: that pin
   // stays shown and is not dropped by a save that never touched it.
   const holdsPin = !!triggerPinLabel(pinBefore);
-  const showsPicker = !hostedRoutine && (agentTakesPin(agent) || (isEdit && holdsPin && agent === init.agent));
+  const showsPicker = !hostedRoutine && !bound && (agentTakesPin(agent) || (isEdit && holdsPin && agent === init.agent));
   const pin = showsPicker ? picked : {};
   // What the server refused is that agent, mode and pin together: a change to any of them takes its sentence away, and it returns with the choice.
   const choice = JSON.stringify([agent, mode, pin.cc_account ?? "", pin.claude_profile ?? ""]);
@@ -213,10 +239,9 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
     setSubmitting(true);
     setRefusedBy(null);
     try {
-      const args: TriggerEdit & Record<string, any> = triggerFormFields(init, { prompt, title, mode, agent, project }, { isEdit, hosted: hostedRoutine });
+      const args: TriggerEdit & Record<string, any> = triggerFormFields(mount, { prompt: promptSt, title: titleSt, mode: modeSt, agent: agentSt, project: projectSt }, { isEdit, hosted: hostedRoutine });
       // An edit that leaves the cadence as it was sends none, so the next run keeps its time (the server's rule too).
-      const scheduleKept = isEdit && kind === init.kind && (kind === "on" ? eventKey === init.eventKey : duration === init.duration);
-      if (scheduleKept) {
+      if (isEdit && !scheduleTouched) {
         // nothing about when it runs was touched
       } else if (kind === "on") {
         args.schedule_type = "event";
@@ -231,19 +256,20 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.schedule_type = "once";
         args.run_at = kind === "in" ? Date.now() + parsed! : Date.now();
       }
-      if (!hostedRoutine) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
+      // An edit names a pin only when the person picked one or moved the agent (which may take the live one off).
+      if (!hostedRoutine && (!isEdit || pinTouched || agentSt !== mount.agent)) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
       // A copy keeps the definition, and with it the read-only it sets. A trigger that named no agent keeps following its definition's.
       if (!isEdit && definitionName) {
         args.agent_definition = definitionName;
-        if (!source.agent_type && agent === init.agent) delete args.agent_type;
+        if (!source.agent_type && agent === mount.agent) delete args.agent_type;
       }
       if (isEdit) {
         // Through the store: the edit paints at once and is one undo.
         const state = useInboxStore.getState();
         const row = state.agentTasks[editTask._id] ?? state.foreignTriggers[editTask._id];
         if (!isTriggerEditable((row ?? editTask).status)) { toast.error("Can't edit — it may be running or finished"); return; }
-        // A definition's limits on the client are the server's to judge: what they refuse is awaited, so the form stays open with its text.
-        if (editTask.agent_definition && ["agent_type", "mode", "cc_account", "claude_profile"].some((k) => k in args)) {
+        // A definition's limits on the client (and a session's, for a bound trigger) are the server's to judge: what they refuse is awaited, so the form stays open with its text.
+        if ((editTask.agent_definition || bound) && ["agent_type", "mode", "cc_account", "claude_profile"].some((k) => k in args)) {
           // A write parked while offline is still on its way, so only a refusal keeps the form open.
           await gestureToastOnceSaved(t("Saved"), () => state.editTriggerChecked(editTask._id, args).catch((e: unknown) => { if (isRefusedDispatchError(e)) throw e; }));
         } else gestureToast("Saved", () => state.editTrigger(editTask._id, args));
@@ -365,9 +391,11 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
       </FormRow>
       {hostedRoutine && <FormRow label="Then">{hostedModeChoice}</FormRow>}
       {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent}>{readOnlyBox}</AgentRow>}
-      {definitionName && <DefinitionRow name={definitionName} found={!!definition} />}
+      {definitionName && <DefinitionRow name={definitionName} found={!!definition || !ownRow} onDrop={!isEdit && !definition && ownRow ? () => setDefinitionDropped(true) : undefined} />}
+      {definitionPrivate && !definitionName && <DefinitionRow privateToOwner copy={!isEdit} />}
       {!hostedRoutine && (
         <RunsOnRow
+          session={bound}
           takesPin={showsPicker}
           pin={pin}
           held={pinBefore}
@@ -428,7 +456,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
             agent: hostedRoutine ? null : agent,
             pin: hostedRoutine ? undefined : triggerPinLabel(pin) ?? t("This machine's login"),
             project: hostedRoutine ? null : project.trim() || null,
-            applies: mode === "apply",
+            applies: triggerRunCanWrite({ mode, definition }),
             hosted: hostedRoutine,
             firstAt: needsDuration && parsed !== undefined ? Date.now() + parsed : null,
             now: kind === "now",

@@ -52,19 +52,28 @@ function union(perMachine: Array<{ id: string; machine: string; names: Array<{ n
   return [...seen].map(([name, hit]) => ({ name, label: hit.label, missingOn: perMachine.filter((m) => !hit.has.has(m.id)).map((m) => m.machine), reported: true })).sort((a, b) => a.label.localeCompare(b.label));
 }
 
-function withHeld(choices: PinChoice[], held: string | undefined): PinChoice[] {
-  return held && !choices.some((c) => c.name === held) ? [...choices, { name: held, label: held, missingOn: [], reported: false }] : choices;
+/** A pin the trigger holds stays a choice. One no machine reports names no machine now (`reported` false). A saved account
+ *  a team pool copied onto a machine is on that machine, though not the viewer's own to name: it is reported there and
+ *  lacking on the others (`carried`: the machines that hold it, by what they are called). */
+function withHeld(choices: PinChoice[], held: string | undefined, carried: Array<{ machine: string; has: boolean }> = []): PinChoice[] {
+  if (!held || choices.some((c) => c.name === held)) return choices;
+  const reported = carried.some((m) => m.has);
+  return [...choices, { name: held, label: held, missingOn: reported ? carried.filter((m) => !m.has).map((m) => m.machine) : [], reported }];
 }
 
 /** The accounts and profiles to offer. A saved account a team pool copied onto a machine is not the viewer's own to
  *  name, so it is left out (it carries `pool_share_id`). */
 export function pinChoices(input: { accounts: readonly AccountMachine[]; machines: readonly PinMachine[]; held: TriggerPin }): { accounts: PinChoice[]; profiles: PinChoice[] } {
-  const accounts = union(input.accounts.map((m) => ({ id: m.device_id, machine: m.label, names: m.profiles.filter((p) => !p.pool_share_id).map((p) => ({ name: p.name })) })));
+  // A machine that reports no saved account at all reports nothing about accounts (an older daemon, a machine with none
+  // set up), so it is not one that lacks this one.
+  const reporting = input.accounts.filter((m) => m.profiles.length > 0);
+  const accounts = union(reporting.map((m) => ({ id: m.device_id, machine: m.label, names: m.profiles.filter((p) => !p.pool_share_id).map((p) => ({ name: p.name })) })));
   const profiles = union(input.machines.filter((m) => launchableClaudeProfiles(m).length > 0).map((m) => {
     const launchable = new Set(launchableClaudeProfiles(m).map((p) => p.id));
     return { id: m.device_id, machine: machineName(m), names: claudeProfilesWithLooks(m).filter((p) => launchable.has(p.id)).map((p) => ({ name: p.id, label: p.name })) };
   }));
-  return { accounts: withHeld(accounts, input.held.cc_account), profiles: withHeld(profiles, input.held.claude_profile) };
+  const carried = reporting.map((m) => ({ machine: m.label, has: m.profiles.some((p) => p.name === input.held.cc_account) }));
+  return { accounts: withHeld(accounts, input.held.cc_account, carried), profiles: withHeld(profiles, input.held.claude_profile) };
 }
 
 /** A signature of what the pickers read of the roster, so the form wakes for a changed profile list and not for a beat. */

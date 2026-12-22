@@ -33,13 +33,21 @@ export function AgentRow({ agent, locked, onChange, children }: { agent: string;
   );
 }
 
-/** The definition a trigger runs as, by name. One that no longer exists is said so: the run would fail on it. */
-export function DefinitionRow({ name, found }: { name: string; found: boolean }) {
+/** The definition a trigger runs as, by name. One that no longer exists is said so: the run would fail on it, and a copy
+ *  may leave it off (`onDrop`). One that is private to its owner has no name here: a copy of it runs without its limits. */
+export function DefinitionRow({ name, found = true, onDrop, privateToOwner, copy }: { name?: string; found?: boolean; onDrop?: () => void; privateToOwner?: boolean; copy?: boolean }) {
   const t = useT();
   return (
     <FormRow label={t("Runs as")}>
-      <span className="min-w-0 break-words py-2 text-meta font-mono text-sol-text-muted">{name}</span>
-      {!found && <span className="text-meta text-sol-red">{t("no longer exists")}</span>}
+      {privateToOwner ? (
+        <span className="min-w-0 break-words py-2 text-meta text-sol-text-dim">{copy ? t("A definition private to its owner, which does not come with the copy: it may change things") : t("A definition private to its owner")}</span>
+      ) : (
+        <>
+          <span className="min-w-0 break-words py-2 text-meta font-mono text-sol-text-muted">{name}</span>
+          {!found && <span className="text-meta text-sol-red">{t("no longer exists")}</span>}
+          {onDrop && <button type="button" onClick={onDrop} className="text-meta text-sol-text-dim hover:text-sol-text underline-offset-2 hover:underline">{t("Leave it off")}</button>}
+        </>
+      )}
     </FormRow>
   );
 }
@@ -48,7 +56,9 @@ export function DefinitionRow({ name, found }: { name: string; found: boolean })
  *  Another person's trigger shows only that it is pinned (`label` is the pin its owner reads, `hidden` one that is not the
  *  viewer's to read). An agent that takes no pin has no row, unless the trigger had one: then the row says it comes off with
  *  the save. `none` is a copy that arrives with no pin. */
-export function RunsOnRow({ takesPin, pin, held, label, hidden, none, dropped, locked, onPick }: {
+export function RunsOnRow({ session, takesPin, pin, held, label, hidden, none, dropped, locked, onPick }: {
+  /** A trigger that runs inside a session: its runs use that session's own account. */
+  session?: boolean;
   takesPin: boolean;
   pin: TriggerPin;
   held: TriggerPin;
@@ -61,6 +71,7 @@ export function RunsOnRow({ takesPin, pin, held, label, hidden, none, dropped, l
   onPick: (pin: TriggerPin) => void;
 }) {
   const t = useT();
+  if (session) return <FormRow label={t("Runs on")}><span className="min-w-0 break-words py-2 text-meta text-sol-text-muted">{t("Its session's own account")}</span></FormRow>;
   if (takesPin && !locked) {
     return (
       <FormRow label={t("Runs on")}>
