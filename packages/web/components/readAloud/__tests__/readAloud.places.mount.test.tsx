@@ -17,6 +17,7 @@ import { _resetDictationForTests, createDictation, dictationRunning } from "@cod
 import { playClip, sayText } from "../../../lib/readAloud/host";
 import { _resetReadAloudForTests, enqueueReadAloud, readAloudState, startReadAloud, stopReadAloud } from "../../../lib/readAloud/player";
 import { holdsMicrophoneWhile } from "../../../lib/dictation/crossWindow";
+import { claimReply, listenForClaims, voiceHeldElsewhere } from "../../../lib/readAloud/crossWindow";
 import { applyVoiceMirror } from "../../../lib/calls/walkie";
 import { installWindowRoleTracker } from "../../../lib/desktop";
 import { leavesOf } from "../../../store/stageSplit";
@@ -132,7 +133,10 @@ async function mount(ui: React.ReactElement, client = fakeConvex(NO_KEY)) {
   };
 }
 
-const settle = (ms = 30) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+// In short steps: updates made inside one long act are held until it ends, so a timer that sets state (the watcher's recheck) would not run.
+const settle = async (ms = 30) => {
+  for (let left = ms; left > 0; left -= 50) await act(async () => { await new Promise((r) => setTimeout(r, Math.min(50, left))); });
+};
 async function until(cond: () => boolean, label: string, ms = 8000) {
   const t0 = Date.now();
   while (!cond()) {
@@ -156,6 +160,7 @@ beforeEach(() => {
   installAudio();
 });
 afterEach(async () => {
+  delete (w.navigator as any).locks;
   stopReadAloud();
   _resetReadAloudForTests();
   _resetDictationForTests();
@@ -175,6 +180,26 @@ function Block({ conversationId, message, hidden }: { conversationId: string; me
   );
 }
 const st = () => useInboxStore.getState();
+
+/** A browser's Web Locks, as far as a reply's claim uses them: ifAvailable requests, held until the callback's promise ends. */
+function installLocks() {
+  const held = new Set<string>();
+  Object.defineProperty(w.navigator, "locks", {
+    configurable: true,
+    value: {
+      request: async (name: string, _opts: unknown, cb: (lock: object | null) => unknown) => {
+        if (held.has(name)) return cb(null);
+        held.add(name);
+        try {
+          return await cb({ name });
+        } finally {
+          held.delete(name);
+        }
+      },
+    },
+  });
+  return { held: () => [...held] };
+}
 
 const LONG = "A reply long enough to keep going for a while.";
 const pressed = (ui: { container: HTMLElement }) => act(async () => btn(ui.container)!.click());
@@ -299,7 +324,7 @@ test("a room recording in this window refuses a press and hears no new reply", a
   await pressed(block);
   expect(toasts).toEqual(["Not while the microphone is in use"]);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, reply(2, "Arrived mid recording.")] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
   expect(vendorCalls).toEqual([]);
   mic.on = false;
@@ -372,7 +397,8 @@ test("a hold-to-talk voice message stops the read and refuses a press", async ()
   await runtime.unmount();
 }, 30_000);
 
-test("a new reply never takes the voice from a read another window's press is playing", async () => {
+test("a new reply never takes the voice from another window's pressed read: it waits, takes no lock meanwhile, and is read when that read is over", async () => {
+  const locks = installLocks();
   const peer = new BroadcastChannel("codecast.readAloud");
   const got: unknown[] = [];
   peer.onmessage = (e) => got.push(e.data);
@@ -383,16 +409,15 @@ test("a new reply never takes the voice from a read another window's press is pl
   peer.postMessage({ claim: "peer-window" });
   await settle(50);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Arrived while another window reads.")] } } as any));
-  await settle(1800);
-  await settle(1800);
+  await settle(5200);
   expect(spoken).toEqual([]);
   expect(got).toEqual([]);
-  // It ended: replies are read again, and a reply claims nothing.
+  // This window has not taken the reply's lock: another window could still read it.
+  expect(locks.held()).toEqual([]);
+  // The other read ended: the reply that waited is read, not dropped.
   peer.postMessage({ release: "peer-window" });
-  await settle(50);
-  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Arrived while another window reads."), reply(6, "Arrived after it ended.")] } } as any));
-  await until(() => spoken.length > 0, "the next reply is read", 12_000);
-  expect(spoken).toEqual(["Arrived after it ended."]);
+  await until(() => spoken.length > 0, "the waiting reply is read", 12_000);
+  expect(spoken).toEqual(["Arrived while another window reads."]);
   expect(got).toEqual([]);
   peer.close();
   await runtime.unmount();
@@ -448,7 +473,7 @@ test("a daemon session that just went idle is not finished: the narration line i
   await settle(100);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Let me check the next file.")] } } as any));
   await act(async () => useInboxStore.setState({ sessions: { [CONV]: sessionRow({ agent_status: "idle", agent_status_updated_at: Date.now() }) } } as any));
-  // Past the settle time of the line itself, the status already says idle, and the final answer has not synced yet.
+  // Past the settle time of the line itself but inside the quiet time: the status already says idle, and the final answer has not synced yet.
   await settle(2200);
   expect(spoken).toEqual([]);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Let me check the next file."), reply(6, "All done, the tests pass.")] } } as any));
@@ -463,7 +488,7 @@ test("a turn that waits on a permission reads nothing", async () => {
   const runtime = await mount(<ReadAloudRuntime />);
   await settle(100);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "I need to run a command. May I?")] } } as any));
-  await settle(2800);
+  await settle(5200);
   expect(spoken).toEqual([]);
   expect(vendorCalls).toEqual([]);
   await runtime.unmount();
@@ -475,7 +500,7 @@ test("a reply that arrived while the window was hidden is read when it is back",
   await settle(100);
   Object.defineProperty(w.document, "visibilityState", { value: "hidden", configurable: true });
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Done while you were away.")] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
   Object.defineProperty(w.document, "visibilityState", { value: "visible", configurable: true });
   await act(async () => void w.document.dispatchEvent(new w.Event("visibilitychange")));
@@ -534,4 +559,112 @@ describe("what another window is told about an open microphone", () => {
     expect(await other.microphoneBusyElsewhere(true)).toBeNull();
     await runtime.unmount();
   });
+});
+
+// What decides whether a new reply is read, driven through the real hook and
+// the real watcher, with waits longer than the longest quiet period (4 s).
+const pastQuiet = () => settle(5500);
+const idleRow = () => sessionRow({ agent_status: "idle", agent_status_updated_at: Date.now() - 600_000, updated_at: Date.now() - 600_000 });
+
+test("while the agent works nothing is read, however long the reply holds still, and it is read once the turn is over", async () => {
+  seed("auto", []);
+  useInboxStore.setState({ sessions: { [CONV]: sessionRow({ agent_status: "working" }) } } as any);
+  const runtime = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "I will start with the tests.")] } } as any));
+  await pastQuiet();
+  expect(spoken).toEqual([]);
+  await act(async () => useInboxStore.setState({ sessions: { [CONV]: idleRow() }, messages: { [CONV]: [reply(5, "All done, the tests pass.")] } } as any));
+  await until(() => spoken.length > 0, "the answer is read once the turn is over", 12_000);
+  expect(spoken).toEqual(["All done, the tests pass."]);
+  await runtime.unmount();
+}, 60_000);
+
+const pendingDecision = (blocking: boolean) => ({ d1: { _id: "d1", conversation_id: CONV, session_id: "s1", question: "Which?", options: [], status: "pending", blocking, created_at: Date.now() } });
+
+test("a decision that blocks the agent silences new replies, one that blocks nothing does not", async () => {
+  seed("auto", []);
+  useInboxStore.setState({ sessions: { [CONV]: idleRow() }, sessionDecisions: pendingDecision(true) } as any);
+  const blocked = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "I need an answer first.")] } } as any));
+  await pastQuiet();
+  expect(spoken).toEqual([]);
+  await blocked.unmount();
+
+  _resetReadAloudForTests();
+  seed("auto", []);
+  useInboxStore.setState({ sessions: { [CONV]: idleRow() }, sessionDecisions: pendingDecision(false) } as any);
+  const open = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Done. A card is open if you want it.")] } } as any));
+  await until(() => spoken.length > 0, "the reply is read past an open card", 12_000);
+  expect(spoken).toEqual(["Done. A card is open if you want it."]);
+  await open.unmount();
+}, 60_000);
+
+test("opening a conversation does not read yesterday's answer, nor the one the tail syncs from three hours ago", async () => {
+  const day = 24 * 3_600_000;
+  seed("auto", [reply(1, "Yesterday's answer.", Date.now() - day)]);
+  useInboxStore.setState({ sessions: { [CONV]: idleRow() } } as any);
+  const runtime = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(1, "Yesterday's answer.", Date.now() - day), reply(2, "Three hours old.", Date.now() - 3 * 3_600_000)] } } as any));
+  await pastQuiet();
+  expect(spoken).toEqual([]);
+  await runtime.unmount();
+}, 30_000);
+
+test("the person's own row stamped a minute ahead does not hide the reply below it", async () => {
+  // The conversation opens with the person's message last, stamped by a clock a minute ahead.
+  const earlier = reply(1, "An earlier answer.", Date.now() - 600_000);
+  const mine = { _id: mid(2), role: "user", timestamp: Date.now() + 60_000, content: "Please fix it." };
+  seed("auto", [earlier, mine]);
+  useInboxStore.setState({ sessions: { [CONV]: idleRow() } } as any);
+  const runtime = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [earlier, mine, reply(3, "Fixed.", Date.now())] } } as any));
+  await until(() => spoken.length > 0, "the reply is read", 12_000);
+  expect(spoken).toEqual(["Fixed."]);
+  await runtime.unmount();
+}, 30_000);
+
+test("a reply that lands while dictation is open waits, and is read when dictation ends", async () => {
+  seed("auto", []);
+  useInboxStore.setState({ sessions: { [CONV]: idleRow() } } as any);
+  const runtime = await mount(<ReadAloudRuntime />);
+  await settle(100);
+  const FIELD: any = { getValue: () => "", getSelection: () => [0, 0], setValue: () => {} };
+  const pipe: any = { open: async () => ({ finish: async () => {}, close: () => {} }) };
+  const d = createDictation(FIELD, pipe, () => {});
+  await act(async () => void d.start());
+  await settle(50);
+  expect(dictationRunning()).toBe(true);
+  await act(async () => useInboxStore.setState({ messages: { [CONV]: [reply(5, "Done while you dictated.")] } } as any));
+  await pastQuiet();
+  expect(spoken).toEqual([]);
+  await act(async () => d.dispose());
+  await until(() => spoken.length > 0, "the reply is read after dictation", 12_000);
+  expect(spoken).toEqual(["Done while you dictated."]);
+  await runtime.unmount();
+}, 60_000);
+
+test("a window that closes in the middle of a pressed read lets go of the voice for the others", async () => {
+  const other = await import("../../../lib/readAloud/crossWindow?closing-window");
+  other.listenForClaims(() => {});
+  listenForClaims(() => {});
+  other.claimVoiceAcrossWindows();
+  await until(() => voiceHeldElsewhere(), "the other window's pressed read is seen");
+  await act(async () => void w.dispatchEvent(new w.Event("pagehide")));
+  await until(() => !voiceHeldElsewhere(), "the voice is given back when the window closes");
+}, 20_000);
+
+test("a reply's right to be read is kept by one window, and given back by a window that did not read it", async () => {
+  installLocks();
+  const first = await claimReply(mid(9));
+  expect(first).toBeTypeOf("function");
+  expect(await claimReply(mid(9))).toBeNull();
+  first!();
+  await settle(20);
+  expect(await claimReply(mid(9))).toBeTypeOf("function");
 });

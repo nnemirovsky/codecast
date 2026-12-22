@@ -126,7 +126,10 @@ async function mount(ui: React.ReactElement, client = fakeConvex(NO_KEY)) {
   };
 }
 
-const settle = (ms = 30) => act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+// In short steps: updates made inside one long act are held until it ends, so a timer that sets state (the watcher's recheck) would not run.
+const settle = async (ms = 30) => {
+  for (let left = ms; left > 0; left -= 50) await act(async () => { await new Promise((r) => setTimeout(r, Math.min(50, left))); });
+};
 async function until(cond: () => boolean, label: string, ms = 8000) {
   const t0 = Date.now();
   while (!cond()) {
@@ -277,7 +280,7 @@ test("new replies: history is never read, a new reply is read once, only while o
   Object.defineProperty(w.document, "visibilityState", { value: "hidden", configurable: true });
   const hiddenOne = reply(2, "Arrived while hidden.");
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, hiddenOne] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
 
   // Visible again: the next reply is read, once, and the missed one never is.
@@ -288,7 +291,7 @@ test("new replies: history is never read, a new reply is read once, only while o
   expect(spoken).toEqual(["A fresh reply."]);
   // Still the same reply after more store churn: not read again.
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, hiddenOne, { ...fresh }] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual(["A fresh reply."]);
   await ui.unmount();
 }, 30_000);
@@ -298,7 +301,7 @@ test("with the second switch off, replies are not read as they arrive", async ()
   seed("on", [old]);
   const ui = await mount(<Surface message={old} />);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, reply(2, "Brand new.")] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
   await ui.unmount();
 }, 30_000);
@@ -352,12 +355,12 @@ test("while the agent works nothing is read, and when its turn ends only the ans
   await settle(100);
   const steps = [1, 2, 3].map((n) => reply(n, `Checking file number ${n}.`));
   await act(async () => useInboxStore.setState({ messages: { [CONV]: steps } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
   const answer = reply(4, "All done, the tests pass.");
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [...steps, answer] }, sessions: { [CONV]: { _id: CONV, has_pending: false, agent_status: "idle", last_role_is_user: false, updated_at: Date.now() } } } as any));
   await until(() => spoken.length > 0, "the answer is read");
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual(["All done, the tests pass."]);
   await ui.unmount();
 }, 30_000);
@@ -378,7 +381,7 @@ test("an open dictation refuses a press and hears no new reply", async () => {
   await act(async () => btn(ui.container)!.click());
   expect(toasts).toEqual(["Not while dictating"]);
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, reply(2, "Arrived mid dictation.")] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(spoken).toEqual([]);
   expect(vendorCalls).toEqual([]);
   d.dispose();
@@ -407,7 +410,7 @@ test("sound the browser refuses says so once and new replies wait for a press", 
   expect(vendorCalls).toHaveLength(1);
   // The next reply is not even asked for: nothing is paid for sound that cannot play.
   await act(async () => useInboxStore.setState({ messages: { [CONV]: [old, first, reply(3, "A second reply.")] } } as any));
-  await settle(2600);
+  await settle(5200);
   expect(vendorCalls).toHaveLength(1);
   expect(toasts).toHaveLength(1);
   await ui.unmount();

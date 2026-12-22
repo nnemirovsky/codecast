@@ -105,13 +105,14 @@ export function startReadAloud(req: Asked): string | null {
   return null;
 }
 
-/** A new reply, after what plays now. Silently nothing during a huddle, an open microphone, or another window's pressed read. */
-export function enqueueReadAloud(req: Asked): void {
-  if (readAloudBusy() || voiceHeldElsewhere()) return;
+/** A new reply, after what plays now. False when it may not start right now (a huddle, an open microphone, another window's pressed read). */
+export function enqueueReadAloud(req: Asked): boolean {
+  if (readAloudBusy() || voiceHeldElsewhere()) return false;
   const { conversationId, owner, ...rest } = req;
   const p = player();
   if (!slot.places.has(req.messageId)) slot.places.set(req.messageId, { conversationId, owner: owner ?? null });
   p.enqueue({ ...rest, scope: conversationId });
+  return true;
 }
 
 export function stopReadAloud(): void {

@@ -1,9 +1,9 @@
 // One voice at a time across this browser's windows. A press in one window
 // takes the voice and the others stop (a BroadcastChannel); a new reply that
 // two visible windows would both read is read by one (a Web Lock per reply).
-// Only a press takes the voice: a new reply read in one window waits while
-// another window's pressed read goes on. Where either is missing each window
-// keeps its own rules.
+// Only a press takes the voice: a new reply waits while another window's
+// pressed read goes on, and a window that closes mid-read lets go of it. Where
+// either is missing each window keeps its own rules.
 
 const CHANNEL = "codecast.readAloud";
 /** How long a window keeps a reply's lock: well past when another window's watcher could settle on it. */
@@ -33,6 +33,8 @@ function open(): BroadcastChannel | null {
       } else if (typeof m.release === "string" && slot.held?.by === m.release) slot.held = null;
     };
     slot.channel = ch;
+    // A window closed in the middle of a pressed read never says it ended: say it for the window.
+    if (typeof window !== "undefined") window.addEventListener("pagehide", releaseVoiceAcrossWindows);
   } catch {
     slot.channel = null;
   }
@@ -65,22 +67,29 @@ export function voiceHeldElsewhere(): boolean {
 }
 
 /**
- * The right to read one new reply aloud, or null when another window holds it.
+ * The right to read one new reply aloud: a function that gives it back, or
+ * null when another window holds it. It is kept for a while so that no other
+ * window reads the reply too; give it back when this window did not read it.
  * Without Web Locks every window reads its own.
  */
-export function claimReply(messageId: string): Promise<boolean> {
+export function claimReply(messageId: string): Promise<(() => void) | null> {
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  if (!locks) return Promise.resolve(true);
+  if (!locks) return Promise.resolve(() => {});
   return new Promise((resolve) => {
     locks
       .request(`codecast.readAloud.reply:${messageId}`, { ifAvailable: true }, (lock) => {
         if (!lock) {
-          resolve(false);
+          resolve(null);
           return undefined;
         }
-        resolve(true);
-        return new Promise<void>((release) => setTimeout(release, LOCK_HOLD_MS));
+        return new Promise<void>((release) => {
+          const timer = setTimeout(release, LOCK_HOLD_MS);
+          resolve(() => {
+            clearTimeout(timer);
+            release();
+          });
+        });
       })
-      .catch(() => resolve(true));
+      .catch(() => resolve(() => {}));
   });
 }

@@ -9,29 +9,41 @@
 //
 // New replies: the open conversation is the focused pane's session while it is
 // on screen (viewedConversationIds), button or no button. Its messages as they
-// stand when it opens are history and never read. Nothing is read while the
-// agent's turn is open (running, or waiting on the person: lib/readAloud/turn),
-// and then only the turn's last reply, once it has held still and while it is
-// still new. Each reply once, nothing in a hidden
-// window unless the voice is already going, and one window reads a reply
-// (Web Locks).
-import { useRef, useState, useSyncExternalStore } from "react";
+// stand when it opens are history and never read. Whether a reply may be read
+// now is one rule (shared/contracts/readAloudReply); this only collects its
+// facts: the turn's (hooks/useReplyFacts), this window's (shown, a microphone
+// open) and whether another window's pressed read is playing. Each reply once,
+// nothing in a hidden window unless the voice is already going, and one
+// window reads a reply (Web Locks).
+import { useState, useSyncExternalStore } from "react";
 import { useConvex } from "convex/react";
 import { Square, Volume2 } from "lucide-react";
 import { toast } from "sonner";
 import { hasSpeakableText, speakableText } from "@codecast/shared/contracts/readAloud";
-import { READ_ALOUD_IDLE, createReplyWatcher, type WatchedMessage } from "@codecast/shared/contracts/readAloudPlayer";
+import { subscribeDictationRunning } from "@codecast/shared/contracts/dictation";
+import { READ_ALOUD_IDLE } from "@codecast/shared/contracts/readAloudPlayer";
+import { createReplyWatcher, type WatchedMessage } from "@codecast/shared/contracts/readAloudReply";
 import { tActive } from "@codecast/shared/i18n";
 import { isConvexId, useInboxStore } from "../../store/inboxStore";
 import { subscribeWalkie } from "../../lib/calls/walkie";
-import { useReplyTurn } from "../../hooks/useReplyTurn";
+import { useReplyFacts } from "../../hooks/useReplyFacts";
 import { useT } from "../../hooks/useI18n";
 import { useWatchEffect } from "../../hooks/useWatchEffect";
-import { claimReply } from "../../lib/readAloud/crossWindow";
+import { claimReply, voiceHeldElsewhere } from "../../lib/readAloud/crossWindow";
 import { bindReadAloudConvex, enqueueReadAloud, readAloudBusy, readAloudState, stopReadAloud, stopReadAloudUnlessFor, subscribeReadAloud } from "../../lib/readAloud/player";
 import { tailSig, type Row } from "../../lib/readAloud/tailSig";
 import { useReadAloudMode } from "../../lib/readAloud/useReadAloud";
 import { focusedConversationId, viewedConversationIds } from "../../lib/readAloud/viewing";
+
+/** A huddle, a recording, a voice message or dictation started or ended: the busy check is asked again. */
+const subscribeMicrophone = (cb: () => void) => {
+  const a = subscribeWalkie(cb);
+  const b = subscribeDictationRunning(cb);
+  return () => {
+    a();
+    b();
+  };
+};
 
 /** How often a read pressed outside the open conversations looks at whether its place is still shown. */
 const PLACE_CHECK_MS = 1000;
@@ -46,15 +58,14 @@ export function ReadAloudRuntime() {
   const viewedKey = useInboxStore((s) => viewedConversationIds(s).join(","));
   const open = !!focused && viewedKey.split(",").includes(focused);
   const active = mode === "auto" && open ? focused : null;
-  const turn = useReplyTurn(active ?? "");
+  const turn = useReplyFacts(active ?? "");
   const sig = useInboxStore((s) => (active ? tailSig(s.messages[active] as Row[] | undefined) : 0));
   // A huddle (this window's or the voice host's), a recording, dictation, a voice message.
   useInboxStore((s) => s.call.phase); // this window's own call moves the store, not the walkie
-  const busy = useSyncExternalStore(subscribeWalkie, readAloudBusy, () => null);
+  const busy = useSyncExternalStore(subscribeMicrophone, readAloudBusy, () => null);
   const state = useSyncExternalStore(subscribeReadAloud, readAloudState, () => READ_ALOUD_IDLE);
   const [tick, setTick] = useState(0);
   const [watcher] = useState(() => createReplyWatcher({ speakable: hasSpeakableText }));
-  const opened = useRef<{ id: string; at: number } | null>(null);
 
   useWatchEffect(() => {
     bindReadAloudConvex(convex);
@@ -80,22 +91,22 @@ export function ReadAloudRuntime() {
   }, [state.error]);
 
   useWatchEffect(() => {
-    if (!active || busy) {
+    if (!active) {
       watcher.reset();
-      opened.current = null;
       return;
     }
-    if (opened.current?.id !== active) opened.current = { id: active, at: Date.now() };
     const rows = (useInboxStore.getState().messages[active] ?? []) as Row[];
     const messages: WatchedMessage[] = rows.map((m) => ({ id: m._id, role: m.role, timestamp: m.timestamp, content: m.content }));
     // A hidden window reads nothing new unless it is already talking: the reply waits, and is read when the window is back.
-    const mayStart = (document.visibilityState === "visible" || readAloudState().phase !== "idle") && !readAloudBusy();
-    const { read, recheckIn } = watcher.observe({ conversationId: active, ready: true, messages, notBefore: opened.current.at, working: turn === "open", quiet: turn === "live", canRead: mayStart });
-    for (const id of mayStart ? read : []) {
+    const visible = document.visibilityState === "visible" || readAloudState().phase !== "idle";
+    const facts = { ...turn, visible, microphone: readAloudBusy() !== null, otherWindow: voiceHeldElsewhere() };
+    const { read, recheckIn } = watcher.observe({ conversationId: active, ready: true, messages, facts });
+    for (const id of read) {
       const row = rows.find((m) => m._id === id);
       if (!row || !isConvexId(id)) continue;
-      void claimReply(id).then((mine) => {
-        if (mine) enqueueReadAloud({ conversationId: active, messageId: id, text: speakableText(row.content) });
+      // The right to read it goes back when this window ends up not reading it, so another may.
+      void claimReply(id).then((release) => {
+        if (release && !enqueueReadAloud({ conversationId: active, messageId: id, text: speakableText(row.content) })) release();
       });
     }
     if (recheckIn == null) return;
