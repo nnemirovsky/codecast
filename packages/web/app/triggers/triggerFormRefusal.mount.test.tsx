@@ -148,8 +148,8 @@ test("what the server refused goes away when the agent, read-only or the pin cha
     expect(f.alert()).toBe(REASON);
     return f;
   };
-  const byAgent = await refused(unpinned, (f) => f.click(f.button("codex")));
-  await byAgent.click(byAgent.button("claude"));
+  const byAgent = await refused(unpinned, (f) => f.pickAgent("codex"));
+  await byAgent.pickAgent("claude");
   expect(byAgent.alert()).toBeNull();
 
   const box = (f: Awaited<ReturnType<typeof mount>>) => f.host.querySelector('input[type="checkbox"]') as HTMLElement;
@@ -157,10 +157,10 @@ test("what the server refused goes away when the agent, read-only or the pin cha
   await byMode.click(box(byMode));
   expect(byMode.alert()).toBeNull();
 
-  const byPin = await refused(audited, (f) => f.click(f.button("Remove the pin")));
+  const byPin = await refused(audited, (f) => f.pickRunsOn(""));
   await byPin.typeInto(byPin.prompt(), "Sweep twice");
   expect(byPin.alert()).toBe(REASON); // the text was not what it refused
-  await byPin.click(byPin.button("Keep the pin"));
+  await byPin.pickRunsOn("account:work");
   expect(byPin.alert()).toBeNull();
 });
 
@@ -171,7 +171,7 @@ test("an edit the server has to judge says Saved with the same Undo as any other
   let settle!: (v: unknown) => void;
   answer(() => new Promise((resolve) => { settle = resolve; }));
   const n = shown().length;
-  await f.click(f.button("Remove the pin"));
+  await f.pickRunsOn("");
   await f.click(f.save());
   expect(shown().slice(n)).toEqual([]);
   await act(async () => { settle(true); await until(() => f.closed.length > 0); });
@@ -183,7 +183,7 @@ test("a refused edit raises no Saved", async () => {
   const n = toast.getHistory().length;
   const f = await mount({ editTask: audited });
   answer(async () => { throw new Error(REFUSAL); });
-  await f.click(f.button("Remove the pin"));
+  await f.pickRunsOn("");
   await f.click(f.save());
   await act(async () => { await until(() => f.alert() !== null); });
   expect((toast.getHistory() as Array<{ title?: unknown }>).slice(n).map((t) => t.title)).toEqual(["Failed to save"]);
