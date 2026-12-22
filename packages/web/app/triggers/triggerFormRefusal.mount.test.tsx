@@ -138,7 +138,7 @@ test("an edit the server has to judge closes on its answer and is one undo, and 
   const f = await mount({ editTask: audited });
   let settle!: (v: unknown) => void;
   answer(() => new Promise((resolve) => { settle = resolve; }));
-  await f.click(f.button("Remove the pin"));
+  await f.pickRunsOn("");
   await f.click(f.save());
   expect(f.closed).toEqual([]);
   await act(async () => { settle(true); await until(() => f.closed.length > 0); });
@@ -151,7 +151,7 @@ test("an edit the server has to judge closes on its answer and is one undo, and 
   const real = useInboxStore.getState().editTriggerChecked;
   useInboxStore.setState({ editTriggerChecked: async () => { throw new DispatchNotWiredError("editTriggerChecked", true); } } as any);
   try {
-    await g.click(g.button("Remove the pin"));
+    await g.pickRunsOn("");
     await g.click(g.save());
     expect(g.closed).toEqual([1]);
     expect(g.alert()).toBeNull();
