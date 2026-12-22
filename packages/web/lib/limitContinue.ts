@@ -5,7 +5,7 @@
 // recovery banner both read and act through here.
 
 import { fleetAccount, type CcUsage } from "@codecast/convex/convex/ccAccountsShared";
-import { classifyApiErrorBanner, fallbackProfiles, labeledUsageWindows, livePercent, modelLimitFamily, pendingProposal } from "@codecast/shared/contracts";
+import { classifyApiErrorBanner, fallbackProfiles, keptOnProfileClause, labeledUsageWindows, livePercent, modelLimitFamily, pendingProposal } from "@codecast/shared/contracts";
 import { commitModelChange } from "./modelSwitch";
 import { useInboxStore } from "../store/inboxStore";
 import { isParkedDispatchError } from "../store/mutativeMiddleware";
@@ -67,7 +67,7 @@ export function switchedLine(account: string, res: { conversations: number; on_p
   const kept = res.on_profile ?? 0;
   const moved = res.conversations - kept;
   return `Switching to ${account} — ${moved} blocked session${moved === 1 ? "" : "s"} will continue on it` +
-    (kept > 0 ? `, ${kept} on a provider profile will continue on ${kept === 1 ? "that profile" : "their profiles"}` : "");
+    keptOnProfileClause(kept);
 }
 
 /**

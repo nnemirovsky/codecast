@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { checkTriggerAgent, leftPinnedNote } from "./triggerAgentCli.js";
+import { readFileSync } from "node:fs";
+import { checkTriggerAgent, leftPinnedNote, switchRequestedNote } from "./triggerAgentCli.js";
 
 const run = (flags: Parameters<typeof checkTriggerAgent>[0], deps: Parameters<typeof checkTriggerAgent>[2] = {}) => {
   const said: string[] = [];
@@ -75,5 +76,20 @@ describe("cast trigger add: the agent and its pin", () => {
     expect(leftPinnedNote(0)).toBe("");
     expect(leftPinnedNote(undefined)).toBe("");
     expect(leftPinnedNote(2)).toContain("2 trigger run(s) held to a pinned account stayed where they are");
+  });
+  it("says how many sessions of a switch stay on a provider profile, in the web's words, and prints what it always did for a server that does not say", () => {
+    expect(switchRequestedNote({ conversations: 3, on_profile: 1 })).toBe("; 2 blocked session(s) will be restarted + continued, 1 on a provider profile will continue on that profile");
+    expect(switchRequestedNote({ conversations: 3, on_profile: 2 })).toBe("; 1 blocked session(s) will be restarted + continued, 2 on a provider profile will continue on their profiles");
+    expect(switchRequestedNote({ conversations: 3, on_profile: 0 })).toBe("; 3 blocked session(s) will be restarted + continued");
+    expect(switchRequestedNote({ conversations: 3 })).toBe("; 3 blocked session(s) will be restarted + continued");
+    expect(switchRequestedNote({ conversations: 0 })).toBe("; no blocked sessions to revive");
+    expect(switchRequestedNote({})).toBe("; no blocked sessions to revive");
+  });
+
+  it("is what `cast accounts use --continue` prints after its request", () => {
+    const source = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+    const start = source.indexOf('.command("use <name>")');
+    const action = source.slice(start, source.indexOf("await publishAccountsInventory();", start));
+    expect(action).toContain("switchRequestedNote(result)");
   });
 });

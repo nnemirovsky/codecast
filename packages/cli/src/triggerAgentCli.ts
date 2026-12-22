@@ -1,10 +1,19 @@
 // `cast trigger add` and `update`: the agent and the account pin a trigger's runs launch on, checked where the
 // person types them. A client that cannot do what was asked says so now, not at 3 am in a run nobody watches.
-import { LOCAL_AGENT_CLIENTS } from "@codecast/shared/contracts";
+import { LOCAL_AGENT_CLIENTS, keptOnProfileClause } from "@codecast/shared/contracts";
 import { type TriggerDefinitionLimits, triggerAgentNotes, triggerAgentRefusal, triggerClientNames, triggerClientOf } from "@codecast/shared/contracts/triggerAgent";
 
 /** What a fleet-wide switch or continue says about the trigger runs it left on their pinned account. */
 export const leftPinnedNote = (n?: number): string => (n ? ` (${n} trigger run(s) held to a pinned account stayed where they are. Switch or continue one from its own card)` : "");
+
+/** What `cast accounts use --continue` answers: the sessions it restarts and continues, and, when the server says so, how
+ *  many of them stay on a provider profile (an older server answers no `on_profile`: the line is what it always was). */
+export function switchRequestedNote(result: { conversations?: number; on_profile?: number }): string {
+  const n = result.conversations ?? 0;
+  if (n <= 0) return "; no blocked sessions to revive";
+  const moved = result.on_profile === undefined ? n : n - result.on_profile;
+  return `; ${moved} blocked session(s) will be restarted + continued${keptOnProfileClause(result.on_profile)}`;
+}
 
 export const TRIGGER_AGENT_HELP = `Agent: ${Object.keys(LOCAL_AGENT_CLIENTS).join(", ")} (default: claude, or the --as definition's)`;
 

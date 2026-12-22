@@ -131,7 +131,7 @@ import { buildAllProviderUsage, buildUsageReport, loadUsageProfiles, renderAccou
 import { recoveryModeOf, titleLine, type RecoveryMode } from "@codecast/shared/contracts";
 import { TRIGGER_PRECHECK_MODES, triggerPrecheckMode, type TriggerPrecheckMode } from "@codecast/shared/contracts";
 import { triggerAgentLabel } from "@codecast/shared/contracts/triggerAgent";
-import { TRIGGER_AGENT_HELP, leftPinnedNote, triggerAgentOrExit } from "./triggerAgentCli.js";
+import { TRIGGER_AGENT_HELP, leftPinnedNote, switchRequestedNote, triggerAgentOrExit } from "./triggerAgentCli.js";
 import { agentDisplayName, CHEAP_MODEL, normalizeSubagentCaps, ordinal } from "@codecast/shared/contracts";
 /** Parallel agents for plan orchestrate and autopilot when no --max is given and no subagent cap is configured (0 = no limit is not a wave size). */
 const ORCHESTRATE_DEFAULT_MAX = 3;
@@ -4632,10 +4632,9 @@ accountsCmd
         process.exit(1);
       }
       const result = await cliPost("/cli/accounts/switch", reviveArgs);
-      const n = result.conversations ?? 0;
       console.log(
         `${c.green}✓${c.reset} switch to ${c.cyan}${name}${c.reset} requested on ${result.devices ?? 0} device(s)` +
-        (n > 0 ? `; ${n} blocked session(s) will be restarted + continued` : "; no blocked sessions to revive") +
+        switchRequestedNote(result) +
         subNote + leftPinnedNote(result.left_pinned)
       );
       return;
