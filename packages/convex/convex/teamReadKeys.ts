@@ -21,6 +21,7 @@ import { listsSessionsToTeam, teamFloorScope } from "./privacy";
 import { needsHostedTitle } from "./assistant/backfills";
 import { isAfter, pageNewestFirst, type StreamPosition } from "./feedPagination";
 import { windowSpent } from "./ipRateLimit";
+import { emailFor } from "./lib/personNaming";
 import { cliSessionClassifier } from "./cliSessionClassifier";
 import { isProgramLaunched } from "./lib/userSend";
 import {
@@ -273,8 +274,8 @@ export const sessionsForKey = internalQuery({
           id: String(owner._id),
           name: owner.name ?? null,
           github_username: owner.github_username ?? null,
-          // A key holder is proved on no team with the owner, so the address is never sent (lib/personNaming.ts).
-          email: null,
+          // The key is the team's own credential, minted by one of its admins: an address a member hides is never sent.
+          email: owner.name || owner.github_username ? null : emailFor(owner, { sharesTeam: true }),
         },
         agent: c.agent_type,
         branch: c.git_branch ?? null,

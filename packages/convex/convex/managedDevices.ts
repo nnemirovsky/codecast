@@ -32,6 +32,7 @@ import { requireTeamAdmin } from "./lib/access";
 import { addTeamMember } from "./teams";
 import { teamPolicyRefusal } from "./lib/teamPolicyGuard";
 import { MDM_VENDORS, mdmEmailVariable } from "./lib/mdmVendors";
+import { emailFor } from "./lib/personNaming";
 
 /**
  * The desktop app, pre-approved for Accessibility (cast computer) by the
@@ -144,7 +145,8 @@ export const adminOverview = query({
             device_id: e.device_id,
             hostname: e.hostname ?? null,
             platform: e.platform ?? null,
-            email: person?.email ?? e.email ?? null,
+            // An admin reads a hidden address on the team page only, not here: a person with an account is read as a teammate.
+            email: person ? emailFor(person, { userId, sharesTeam: true }) : e.email ?? null,
             person_name: person?.name ?? null,
             status: e.status,
             token_name: tokenNames.get(String(e.token_id)) ?? null,
