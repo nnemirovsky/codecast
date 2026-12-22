@@ -9,7 +9,7 @@
 // on, so a later row can only be a pointer the hooks already acted on, and the read does not grow with the deployment's
 // traffic since the mark. Three exceptions point from a row that is older than the session, an array on a plan, a task or
 // a doc (addMessage appends the session to any task or plan a message names, whoever owns it, and a doc takes any session
-// linked into it): those read every row of the owner, from the start. A teammate's doc, plan or task that any team of the owner can write to (a personal session writes into them too) is read only if it was written since the session began (by_workspace_updated: the workspace is the access key and decides who can write, while team_id is routing and can name another team): it can name the session only through a write made from it, a doc's writer (content_writer.session), an entry on a doc or a plan (entries[].session_id, which holds whatever id the client sent, a short one included) or a task's review verdict (tasks.update), and these stamp updated_at (a link goes only into the owner's own docs, read above, and a plan's session list is stamped too), so the read does not grow with the team's history. A row written before the mark is found this way, and one written after it by the makePermanent those writes call, except that a short id resolves to no session there: such an entry is found only because this range has no upper end, so it must not get one. The session's own words
+// linked into it): those read every row of the owner, from the start. A board shared with the owner by name (docs.readers) is read the same way as a teammate's doc, from the boards written since the session began (by_type_updated), because only a private huddle's board has readers. A teammate's doc, plan or task that any team of the owner can write to (a personal session writes into them too) is read only if it was written since the session began (by_workspace_updated: the workspace is the access key and decides who can write, while team_id is routing and can name another team): it can name the session only through a write made from it, a doc's writer (content_writer.session), an entry on a doc or a plan (entries[].session_id, which holds whatever id the client sent, a short one included) or a task's review verdict (tasks.update), and these stamp updated_at (a link goes only into the owner's own docs, read above, and a plan's session list is stamped too), so the read does not grow with the team's history. A row written before the mark is found this way, and one written after it by the makePermanent those writes call, except that a short id resolves to no session there: such an entry is found only because this range has no upper end, so it must not get one. The session's own words
 // can name a task or a plan too (`ct-`, `pl-`), possibly one of someone outside its team: those are read from the messages.
 // A row of a teammate's that lists the session is found through entity_conversations (indexed by conversation), not by reading the team.
 // Everything resumes from `trace_scan` on the temporary row.
@@ -20,7 +20,7 @@ import { PAGE, readPage, type Range, type ScanPlace } from "./temporaryScan";
 import { traceOf } from "./temporaryTraces";
 
 type Ctx = { db: any };
-type Who = { ctx: Ctx; names: (value: unknown) => boolean; /** A field a writer fills with the short id the client sent: a doc's writer, a plan entry's session. */ writtenBy: (value: unknown) => boolean; budget: PurgeBudget };
+type Who = { ctx: Ctx; /** The session's person. */ person: string; names: (value: unknown) => boolean; /** A field a writer fills with the short id the client sent: a doc's writer, a plan entry's session. */ writtenBy: (value: unknown) => boolean; budget: PurgeBudget };
 type Hit = (row: any, who: Who) => PermanentReason | null | Promise<PermanentReason | null>;
 type Step = { name: string; range: (conv: Doc<"conversations">, markedAt: number | undefined) => Range | null; hit: Hit; /** Rows per page, for a hit that reads more than its row. */ page?: number; /** Large rows (a doc, a plan with its logs, a message): read in small pages at the weight lib/deletionPlans charges, so a pass stays under Convex's read limits. */ heavy?: boolean };
 const HEAVY = { page: 25, weight: 10 } as const;
@@ -47,6 +47,8 @@ const onPlan = (r: any, w: Who) => (listed(r.session_ids, w.names) || w.names(r.
 const verdictOn = (r: any, w: Who) => (w.names(r.review_verdict?.by_conversation_id) ? "task" as const : null);
 const onTask = (r: any, w: Who) => (listed(r.conversation_ids, w.names) || w.names(r.review_verdict?.by_conversation_id) ? "task" as const : null);
 const onDoc = (r: any, w: Who) => (w.names(r.conversation_id) || listed(r.related_conversation_ids, w.names) || w.names(r.content_writer?.session) || w.writtenBy(r.content_writer?.session) || logged(r, w) || entryBy(r, w) ? "doc" as const : null);
+// A board shared with the person by name (docs.readers, written only by callStage.grantRoomBoard on a private huddle's board): only a board that lists them can be written to from their session.
+const onSharedBoard = (r: any, w: Who) => (listed(r.readers, (id) => String(id) === w.person) ? onDoc(r, w) : null);
 const listed = (list: unknown, names: Who["names"]) => Array.isArray(list) && list.some(names);
 
 /** The task or plan a short id in the session's own words names, and whether it lists the session (addMessage appended it). */
@@ -97,6 +99,12 @@ const STEPS: ReadonlyArray<Step> = [
   { name: TEAM_PLANS, range: () => null, hit: onPlan, heavy: true },
   // A teammate's task that carries a verdict given from the session (tasks.update stamps updated_at, and it is the only writer of the field).
   { name: TEAM_TASKS, range: () => null, hit: verdictOn },
+  // A doc shared with the owner by name (docs.readers), outside their teams, so none of the steps above reads it. It names the session only through a write made
+  // from it (docs.addComment, a doc's writer), and those stamp updated_at. `readers` is written in one place, on a private huddle's board (callStage.grantRoomBoard),
+  // and a board never changes type (docTypeChangeAllowed, and webPromoteToPlan refuses one), so the boards written since the session began are the whole range:
+  // it grows with the boards touched since then, never with history. Nothing removes a reader today. If something did, the entry the person wrote would still be
+  // there to find, so that removal would have to keep the person here. No upper end, as above: a short id is found only because the range has none.
+  { name: "shared_boards", range: (c) => ({ table: "docs", index: "by_type_updated", eqs: [["doc_type", "board"]], key: "updated_at", from: Math.floor(c._creationTime) }), hit: onSharedBoard, heavy: true },
   // A task assigned to the owner is theirs to write in a team they are not in (lib/access: assignment is a grant).
   { name: "assigned_tasks", range: (c) => ({ table: "tasks", index: "by_assignee_updated", eqs: [["assignee", String(c.user_id)]], key: "updated_at", from: Math.floor(c._creationTime) }), hit: verdictOn },
   // What the session's own person typed: a short id of a task or plan outside their reach still got the session appended.
@@ -126,7 +134,7 @@ export async function fullTraceCheck(ctx: Ctx, conv: Doc<"conversations">, ids: 
   const wanted = new Set([String(conv._id), ...ids]);
   // A doc names its writer by the session's short id (cliDocWriter): only there, since a short id is a 7 character prefix that other people's sessions share.
   const writer = conv.short_id;
-  const who: Who = { ctx, budget, names: (v) => v !== undefined && v !== null && wanted.has(String(v)), writtenBy: (v) => !!writer && v === writer };
+  const who: Who = { ctx, budget, person: String(conv.user_id), names: (v) => v !== undefined && v !== null && wanted.has(String(v)), writtenBy: (v) => !!writer && v === writer };
   if (!scan) {
     // The indexed pointers first: they are one read each, and most sessions end here.
     const trace = await traceOf(ctx, conv, ids);

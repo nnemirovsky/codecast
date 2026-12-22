@@ -8104,6 +8104,7 @@ export default defineSchema({
     .index("by_team_id", ["team_id"])
     .index("by_team_updated", ["team_id", "updated_at"])
     .index("by_workspace", ["workspace"]).index("by_workspace_updated", ["workspace", "updated_at"])
+    .index("by_type_updated", ["doc_type", "updated_at"]) // the temporary delete's check reads the boards written since a session began (lib/temporaryFullTrace)
     .index("by_source_file", ["source_file"])
     .index("by_conversation_id", ["conversation_id"])
     .index("by_first_linked_conversation", ["first_linked_conversation"])

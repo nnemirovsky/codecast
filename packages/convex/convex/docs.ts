@@ -2343,6 +2343,9 @@ export const webPromoteToPlan = mutation({
     const doc = await ctx.db.get(args.doc_id);
     if (!doc || doc.user_id !== userId) throw new Error("Doc not found");
     if (doc.team_id) await requireTeamMembership(ctx, userId, doc.team_id);
+    // A board, sheet or dashboard never becomes another type (docTypeChangeAllowed), whichever way the retype goes: a board keeps its
+    // readers, and the temporary delete's check finds a doc shared by name by reading the boards (lib/temporaryFullTrace).
+    if (!docTypeChangeAllowed(doc.doc_type, "plan")) throw new Error(`A ${doc.doc_type} cannot become a plan`);
 
     if (doc.plan_id) {
       const existing = await ctx.db.get(doc.plan_id);
