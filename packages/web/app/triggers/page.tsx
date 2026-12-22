@@ -175,7 +175,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   // An agent that takes no pin has no picker, unless the trigger holds one and the agent is still the one it had: that pin
   // stays shown and is not dropped by a save that never touched it.
   const holdsPin = !!triggerPinLabel(pinBefore);
-  const showsPicker = !hostedRoutine && !bound && (agentTakesPin(agent) || (isEdit && holdsPin && agent === init.agent));
+  const showsPicker = !hostedRoutine && (agentTakesPin(agent) || (isEdit && holdsPin && agent === init.agent));
   const pin = showsPicker ? picked : {};
   // What the server refused is that agent, mode and pin together: a change to any of them takes its sentence away, and it returns with the choice.
   const choice = JSON.stringify([agent, mode, pin.cc_account ?? "", pin.claude_profile ?? ""]);
@@ -243,8 +243,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.schedule_type = "once";
         args.run_at = kind === "in" ? Date.now() + parsed! : Date.now();
       }
-      // An edit names a pin only when the person picked one or moved the agent (which may take the live one off).
-      if (!hostedRoutine && (!isEdit || pinTouched || agentSt !== mount.agent)) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
+      if (!hostedRoutine) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
       // A copy keeps the definition, and with it the read-only it sets. A trigger that named no agent keeps following its definition's.
       if (!isEdit && definitionName) {
         args.agent_definition = definitionName;

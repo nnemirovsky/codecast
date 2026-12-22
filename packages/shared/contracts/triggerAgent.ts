@@ -249,7 +249,6 @@ export function scrubDefinitionName(summary: string, name: string): string {
   const bare = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return summary
     .replace(new RegExp(`definition "${bare}"`, "g"), "definition (private to its owner)")
-    .split(`"${name}"`).join('"a private definition"')
     .replace(new RegExp(`(?<![\\w.-])${bare}(?![\\w.-])`, "g"), "a private definition");
 }
 

@@ -29,8 +29,8 @@ async function world() {
 describe("a paused trigger that is given a cadence", () => {
   test("waits an interval after it is resumed, however old its run time was", async () => {
     const { w, task } = await world();
-    for (const run_at of [undefined, Date.now() - DAY]) {
-      const id = await task({ status: "paused", run_at, short_id: `tr-${run_at === undefined ? 1 : 2}` });
+    for (const [i, run_at] of [undefined, Date.now() - DAY, Date.now() + 3_600_000].entries()) {
+      const id = await task({ status: "paused", run_at, short_id: `tr-${i + 1}` });
       await w.as.mutation(api.agentTasks.updateTask, { api_token: TOKEN, task_id: id, schedule_type: "recurring", interval_ms: DAY });
       await w.as.mutation(api.agentTasks.resumeTask, { api_token: TOKEN, task_id: id });
       expect(((await w.row(id)).run_at - Date.now()) / 3_600_000).toBeGreaterThan(23);

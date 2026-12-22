@@ -223,6 +223,7 @@ describe("scrubDefinitionName", () => {
     const said = scrubDefinitionName('Failed: the definition "secret.def" is read-only: agent definition "secret.def" no longer exists, as secret.def', "secret.def");
     expect(said).not.toContain("secret.def");
     expect(said).toContain("read-only");
+    expect(said).toContain("definition (private to its owner) is read-only");
     expect(scrubDefinitionName("Failed: the run timed out", "secret.def")).toBe("Failed: the run timed out");
   });
 });
