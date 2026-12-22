@@ -13,7 +13,7 @@
 // point lookup of their own row (stampInboxViewerFields' owned_by_me). Who
 // hears a wait reads the full owner rows, off the hot path.
 import type { Id } from "../_generated/dataModel";
-import { withCtx, type MemoGet } from "./inboxNaming";
+import { withCtx, type MemoGet } from "./personNaming";
 import { ownersOf, waitAudience, type SessionOwnerFacts, type WaitAudience } from "@codecast/shared/contracts/sessionOwners";
 import { buildLadder, workspaceAdmins } from "./roleLadder";
 import { checkConversationAccess } from "../privacy";

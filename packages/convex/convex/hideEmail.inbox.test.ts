@@ -2,7 +2,7 @@
 // hidden no row, feed, card or name gives it to anyone but themselves.
 import { describe, expect, test } from "bun:test";
 import { makeMemoGet, stampInboxViewerFields } from "./conversations";
-import { findMemberByName } from "./lib/inboxNaming";
+import { findMemberByName } from "./lib/personNaming";
 import { conversationAuthorForAccess } from "./lib/conversationBasics";
 import { personNameForAccess, pendingAuthors } from "./sendAttribution";
 import { personNamer } from "./lib/personNaming";
