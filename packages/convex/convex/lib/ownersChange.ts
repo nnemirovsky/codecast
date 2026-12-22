@@ -14,6 +14,7 @@ import { callerFirst, findConversationByAnyRefWhere } from "../conversationSessi
 import { checkConversationAccess } from "../privacy";
 import { isClosedSession } from "@codecast/shared/contracts";
 import { runsInParentProcess } from "@codecast/shared/contracts/runsInParent";
+import { emailFor, emailHidden, personNameFor } from "./personNaming";
 
 // Picker roster cap. The live listOwners subscription must NEVER walk the
 // team — that collect + N user-doc reads is what blew the syscall budget
@@ -67,7 +68,7 @@ export async function resolveOwnerRef(
           q.eq("user_id", candidate._id).eq("team_id", conversation.team_id))
         .first();
       if (!membership) {
-        throw new Error(`${candidate.name || candidate.email || "That user"} isn't a member of this session's team`);
+        throw new Error(`${personNameFor(candidate, null)} isn't a member of this session's team`);
       }
       return candidate;
     }
@@ -86,11 +87,12 @@ export async function resolveOwnerRef(
     null;
   if (!ownerUser) {
     const fuzzy = members.filter(
-      (u) => (u.name || "").toLowerCase().includes(needle) || (u.email || "").toLowerCase().includes(needle)
+      // An address a person hides is not searched by its parts: only their name finds them, or the whole address above.
+      (u) => (u.name || "").toLowerCase().includes(needle) || (!emailHidden(u) && (u.email || "").toLowerCase().includes(needle))
     );
     if (fuzzy.length === 1) ownerUser = fuzzy[0];
     else if (fuzzy.length > 1) {
-      const names = fuzzy.map((u) => u.name || u.email).join(", ");
+      const names = fuzzy.map((u) => personNameFor(u, { userId: authUserId, sharesTeam: true })).join(", ");
       throw new Error(`"${ownerRef}" matches multiple team members (${names}) — use an exact email`);
     }
   }
@@ -104,7 +106,7 @@ export async function resolveOwnerRef(
 export function assertHumanOwner(ownerUser: any): void {
   if (ownerUser.is_bot) {
     throw new Error(
-      `${ownerUser.name || ownerUser.email || "That user"} is an agent account — sessions can only be owned by a human team member`
+      `${personNameFor(ownerUser, null)} is an agent account — sessions can only be owned by a human team member`
     );
   }
 }
@@ -364,15 +366,19 @@ export type OwnerCandidate = {
   _id: string;
   name: string | null;
   email: string | null;
+  /** What to call a person who shows no name, without an address they hide. */
+  display_name?: string;
   image: string | null;
   github_avatar_url: string | null;
   is_bot: boolean;
 };
 
-export const toOwnerCandidate = (u: any): OwnerCandidate => ({
+/** The candidates are the session's team, offered to someone on it: a teammate reads each address unless hidden. */
+export const toOwnerCandidate = (u: any, viewerId?: unknown): OwnerCandidate => ({
   _id: u._id.toString(),
   name: u.name ?? null,
-  email: u.email ?? null,
+  email: emailFor(u, { userId: viewerId, sharesTeam: true }),
+  ...(u.name?.trim() ? {} : { display_name: personNameFor(u, { userId: viewerId, sharesTeam: true }) }),
   image: u.image ?? null,
   github_avatar_url: u.github_avatar_url ?? null,
   is_bot: !!u.is_bot,
@@ -394,9 +400,9 @@ export async function ownerCandidatesFor(
 ): Promise<OwnerCandidate[]> {
   if (!conversation.team_id) {
     const me = await ctx.db.get(authUserId);
-    return me ? [toOwnerCandidate(me)] : [];
+    return me ? [toOwnerCandidate(me, authUserId)] : [];
   }
   return (await teamMemberDocs(ctx, conversation.team_id, OWNER_CANDIDATE_CAP)).map(
-    toOwnerCandidate,
+    (u) => toOwnerCandidate(u, authUserId),
   );
 }

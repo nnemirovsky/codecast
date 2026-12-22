@@ -40,6 +40,7 @@ import {
   wakeMentionedParties,
 } from "./chat";
 import { externalAuthorValidator } from "./lib/externalAuthor";
+import { emailHidden, personNameFor } from "./lib/personNaming";
 import { chatAttachmentValidator, type ChatAttachment } from "./lib/chatAttachment";
 import { mirrorFiles, recoverLinkedFiles, slackFileLinkLines } from "./lib/slackFiles";
 import { slackApi } from "./lib/slackApi";
@@ -1599,9 +1600,10 @@ export const listSlackPeople = query({
         handle: r.handle ?? null,
         real_name: r.real_name ?? null,
         avatar_url: r.avatar_url ?? null,
-        email: r.email ?? null,
+        // Slack's own directory address, withheld when the teammate it is linked to hides theirs.
+        email: teammate && emailHidden(teammate) && String(teammate._id) !== String(userId) ? null : r.email ?? null,
         codecast_user_id: r.codecast_user_id ?? null,
-        codecast_user_name: teammate ? displayName(teammate) : null,
+        codecast_user_name: teammate ? personNameFor(teammate, { userId, sharesTeam: true }) : null,
         mapped_by: r.mapped_by ?? null,
       });
     }
@@ -1635,7 +1637,7 @@ export const mapSlackPerson = mutation({
         const hit = (await teamRoster(ctx, args.team_id)).find((u: any) =>
           !u.is_bot && (
             u._id.toString() === args.teammate_ref ||
-            (memberHandle({ github_username: u.github_username, email: u.email, name: u.name, is_bot: u.is_bot }) ?? "").toLowerCase() === ref ||
+            (memberHandle({ github_username: u.github_username, email: emailHidden(u) ? undefined : u.email, name: u.name, is_bot: u.is_bot }) ?? "").toLowerCase() === ref ||
             (u.email ?? "").toLowerCase() === ref ||
             (u.name ?? "").toLowerCase() === ref));
         if (!hit) chatFail("NOT_FOUND", `No teammate matches ${args.teammate_ref}`);

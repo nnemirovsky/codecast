@@ -22,6 +22,7 @@
 // who may read the decision, never the author. A person whose thread is
 // already unread is not notified again: one notice per batch of news.
 
+import { personNameFor } from "./lib/personNaming";
 import { internalMutation, mutation, query } from "./functions";
 import { v } from "convex/values";
 import { getAuthUserId } from "@convex-dev/auth/server";
@@ -169,7 +170,7 @@ async function lineWidgetsNote(ctx: Ctx, row: DecisionRow): Promise<string | nul
 async function personName(ctx: Ctx, cache: Map<string, string>, id: string): Promise<string> {
   if (!cache.has(id)) {
     const u = ctx.db.normalizeId("users", id) ? await ctx.db.get(id) : null;
-    cache.set(id, u?.name || u?.email?.split("@")[0] || "Someone");
+    cache.set(id, personNameFor(u, null));
   }
   return cache.get(id)!;
 }
