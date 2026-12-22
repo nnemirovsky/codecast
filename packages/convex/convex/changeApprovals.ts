@@ -502,7 +502,8 @@ export const settle = internalMutation({
     const to = await cardPeople(ctx, {
       teamId: pr?.team_id ?? run?.team_id, run, camAsked, area_owner: args.people?.area_owner,
       // With no run behind it the area's owner is asked: a commit's Requested-by line is an agent's word, not codecast's record.
-      requested_by: run ? args.requested_by : undefined, author_login: args.people?.author_login, engineers, engineerYes,
+      requested_by: run ? args.requested_by : undefined, author_login: args.people?.author_login,
+      ...(pr?.author_github_id ? { author_github_id: pr.author_github_id } : {}), engineers, engineerYes,
       installer: installerOf(await ctx.db.get(gate.installation_row)),
     });
     const needs = { judged: to.judged.name, mechanism: to.mechanism.name, review: to.review.name, held: to.held.name };
