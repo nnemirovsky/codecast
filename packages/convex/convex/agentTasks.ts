@@ -36,9 +36,9 @@ import { triggerMatchArgs } from "./lib/triggerMatchArgs";
 import { hostedHomeStamp, hostedOwnerRefusal, hostedRoutineRefusal, hostedWallCadence, type HostedRoutine } from "./assistant/routines";
 import { workspaceOrgEnabledBefore } from "./lib/teamFeatureGuard";
 import { HOSTED_TITLE_MAX_CHARS } from "@codecast/shared/contracts/assistant";
-import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy } from "./lib/agentTaskRows";
+import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy, scheduleRestated } from "./lib/agentTaskRows";
 import { claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
-import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinsForViewer, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, withoutPins } from "./lib/agentTaskPins";
+import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinPatchOf, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, viewerRows, withoutPins } from "./lib/agentTaskPins";
 import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, requireProjectMayWatch } from "./lib/triggerInsert";
 export { refreshArmedTriggerKind, patchTask, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill }; // 10 min
 const LEASE_DURATION_MS = 5 * 60 * 1000; // 5 min
@@ -1611,7 +1611,8 @@ async function withResolvedRunConversations(
     })
   );
 
-  return tasks.map((t) => {
+  const shown = await viewerRows(ctx, userId, tasks);
+  return tasks.map((t, i) => {
     const resolved =
       !t.last_run_conversation_id && t.last_run_session_uuid
         ? uuidToConv.get(t.last_run_session_uuid)
@@ -1622,7 +1623,7 @@ async function withResolvedRunConversations(
         ? uuidToConv.get(t.created_by_session_uuid)
         : undefined;
     return {
-      ...pinsForViewer(t, String(t.user_id) === String(userId)),
+      ...shown[i],
       last_run_conversation_id: lastRunConvId,
       last_run_conversation_title: t.last_run_conversation_id
         ? titles.get(t.last_run_conversation_id)
@@ -1998,7 +1999,6 @@ export const webCreate = mutation({
     max_runtime_ms: v.optional(v.number()),
     precheck: v.optional(v.string()),
     ...PIN_ARG_VALIDATORS,
-    // An older web client names the original of a copy and the server takes its pin (copiedWithPins).
     copy_pins_from: v.optional(v.id("agent_tasks")),
   },
   handler: async (ctx, { copy_pins_from, ...args }) => {
@@ -2215,6 +2215,7 @@ export async function applyTaskUpdate(
   // held to who may change what the trigger runs (assertMayRewrite).
   actor: { userId: Id<"users">; source: "cli" | "web"; person?: boolean },
 ): Promise<{ ok: boolean; changed: string[]; status?: string }> {
+  if (scheduleRestated(task, args)) args = { ...args, schedule_type: undefined, interval_ms: undefined }; // the schedule it already has: the next run keeps its time
   // `--every` restates the schedule type; one equal to the current one changes nothing.
   const whileRunning = task.status === "running" && Object.entries(args).every(([k, value]) =>
     value === undefined || RUNNING_SAFE_FIELDS.has(k) || (k === "schedule_type" && value === task.schedule_type));
@@ -2240,8 +2241,7 @@ export async function applyTaskUpdate(
   if (args.model !== undefined) patch.model = args.model && args.model !== "default" ? args.model : undefined;
   if (args.agent_definition !== undefined) patch.agent_definition = args.agent_definition || undefined;
   // "" clears a pin. What the row will be is what must be runnable: another agent, a read-only mode or a pin each change that.
-  if (args.cc_account !== undefined) patch.cc_account = args.cc_account.trim() || undefined;
-  if (args.claude_profile !== undefined) patch.claude_profile = args.claude_profile.trim() || undefined;
+  Object.assign(patch, pinPatchOf(args));
   await refuseEditedAgent(ctx, task, patch, actor);
   if (args.project_path !== undefined) patch.project_path = args.project_path || undefined;
   if (args.max_runtime_ms !== undefined) patch.max_runtime_ms = args.max_runtime_ms;
@@ -2492,7 +2492,7 @@ async function listTaskRevisions(ctx: { db: any }, userId: Id<"users">, taskId: 
   // an unreadable blob. Resolve every id any revision touched to its session
   // short id, once each, so the CLI can print "jx7bcgr" where the row stores a
   // document id. Same shape as the actor-name map above.
-  const snapshots = [snapshotEditable(task), ...revisions.map((r: any) => r.before)].map((snap: any) => pinsForViewer(snap ?? {}, String(task.user_id) === String(userId))); // another manager never reads the owner's account names, in an earlier snapshot either
+  const snapshots = await viewerRows(ctx, userId, [snapshotEditable(task), ...revisions.map((r: any) => r.before ?? {})], task.user_id); // another manager never reads the owner's account names or a private definition's, in an earlier snapshot either
   const conversationShortIds: Record<string, string> = {};
   await Promise.all(
     [...new Set(

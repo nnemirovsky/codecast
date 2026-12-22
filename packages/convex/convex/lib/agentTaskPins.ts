@@ -104,6 +104,47 @@ export async function refusedForOldDaemon(ctx: TaskCtx, task: Doc<"agent_tasks">
   return true;
 }
 
+/** The definition a trigger runs as, as the viewer reads it: its name and what it sets on the run. */
+export type RowDefinition = { name: string; agent?: string; mode?: "apply" | "propose" };
+
+/** The definitions, by name, that these rows name and `viewerId` can read (their own, their teams'). A name the viewer
+ *  cannot read maps to undefined: a definition private to its owner is not named to anyone else. */
+export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users">, rows: Array<{ agent_definition?: string | null } | null | undefined>): Promise<Map<string, RowDefinition | undefined>> {
+  const found = new Map<string, RowDefinition | undefined>();
+  for (const name of new Set(rows.map((r) => r?.agent_definition).filter((n): n is string => !!n))) {
+    const def = await definitionOf(ctx, viewerId, name);
+    found.set(name, def && { name, ...(def.agent ? { agent: def.agent } : {}), ...(def.mode ? { mode: def.mode as RowDefinition["mode"] } : {}) });
+  }
+  return found;
+}
+
+/** A trigger row (or an edit snapshot of one) as the viewer reads it: its pins as pinsForViewer words them, its
+ *  definition with what it sets (`definition`), and for another person's trigger whose definition the viewer cannot read,
+ *  no definition name at all. */
+export function viewerRow<T extends { cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(row: T, isOwn: boolean, defs: Map<string, RowDefinition | undefined>): T & { pinned?: true; definition?: RowDefinition } {
+  const shown = pinsForViewer(row, isOwn);
+  const def = shown.agent_definition ? defs.get(shown.agent_definition) : undefined;
+  if (def) return { ...shown, definition: def };
+  if (isOwn || !shown.agent_definition) return shown;
+  const { agent_definition: _name, ...rest } = shown;
+  return rest as unknown as T & { pinned?: true };
+}
+
+/** `viewerRow` for each of `rows`: a row is the viewer's own when it is theirs (`ownerId` names the owner of rows that
+ *  carry no user_id, an edit's snapshots). */
+export async function viewerRows<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(ctx: { db: any }, viewerId: Id<"users">, rows: T[], ownerId?: Id<"users">): Promise<Array<T & { pinned?: true; definition?: RowDefinition }>> {
+  const defs = await readableDefinitions(ctx, viewerId, rows);
+  return rows.map((r) => viewerRow(r, String(ownerId ?? r.user_id) === String(viewerId), defs));
+}
+
+/** The pin fields an edit names (`""` clears one), as the patch they make. */
+export function pinPatchOf(args: { cc_account?: string; claude_profile?: string }): { cc_account?: string; claude_profile?: string } {
+  return {
+    ...(args.cc_account !== undefined ? { cc_account: args.cc_account.trim() || undefined } : {}),
+    ...(args.claude_profile !== undefined ? { claude_profile: args.claude_profile.trim() || undefined } : {}),
+  };
+}
+
 /** The pin a web write may name: the saved Claude account or the provider profile a run launches on. Their names
  *  are judged by the one shared check (refuseTaskAgentFor), not by the validator. */
 export const PIN_ARG_VALIDATORS = { cc_account: v.optional(v.string()), claude_profile: v.optional(v.string()) };
@@ -121,6 +162,8 @@ export async function copiedWithPins<T extends { agent_type?: string | null; mod
   const original = !named.cc_account && !named.claude_profile && from ? await ctx.db.get(from) : null;
   const { cc_account: _account, claude_profile: _profile, ...rest } = args;
   const copy = { ...rest, ...named, ...(original && String(original.user_id) === String(userId) ? pinsOf(original) : {}) } as T;
+  // A definition the person cannot read is no definition they can name: a missing one and a private one get the same answer.
+  if (copy.agent_definition && !(await definitionOf(ctx, userId, copy.agent_definition))) throw new Error(`There is no agent definition named "${copy.agent_definition}" for you to run as`);
   await refuseTaskAgentFor(ctx, userId, copy, true);
   return copy;
 }
