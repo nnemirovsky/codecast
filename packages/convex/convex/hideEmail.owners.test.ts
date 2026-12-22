@@ -66,6 +66,21 @@ for (const hide of [false, true]) {
       expect(mine.people[0].email).toBe(MIA);
     });
 
+    test("the chat people list gives a hider no handle from the part of her address before the @", async () => {
+      const w = await hideWorld(hide);
+      const dev = await w.t.run(async (ctx) => {
+        await ctx.db.patch(w.team, { features: { chat: true } } as any);
+        const id = await ctx.db.insert("users", { name: "Dev", email: "devin@example.dev", ...(hide ? { hide_email: true } : {}) } as any);
+        await ctx.db.insert("team_memberships", { user_id: id, team_id: w.team, role: "member", joined_at: 1, visibility: "full" } as any);
+        return id;
+      });
+      const out: any = await w.as(w.max).query(api.chat.listPeople, { team_id: w.team });
+      const byId = (id: any) => out.people.find((p: any) => String(p._id) === String(id));
+      expect(byId(dev).handle).toBe(hide ? null : "devin");
+      expect(byId(w.cat).handle).toBe("catgh");
+      expect(byId(w.mia).name).toBe(calledByTeammate(hide));
+    });
+
     test("a label stored on a row never holds an address, shown or hidden", () => {
       expect(personName({ email: MIA, ...(hide ? { hide_email: true } : {}) })).toBe("Teammate");
       expect(personName({ name: "Mia", email: MIA })).toBe("Mia");

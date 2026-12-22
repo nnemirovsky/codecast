@@ -56,6 +56,7 @@ import { matchHandle, resolveChatMentions, teamRoster } from "./lib/mentionResol
 import { agentPosterKey, hourBucket, mentionWakeQuotas, reserveQuotas, takeAgentPostQuota, takeQuotas } from "./lib/chatQuota";
 import { chatAttachmentValidator } from "./lib/chatAttachment";
 import { displayName } from "./lib/displayNames";
+import { personNamer } from "./lib/personNaming";
 import { purgeUserTeam, touchThread } from "./threadReads";
 import { findConversationByAnyRefWhere } from "./conversationSessionLookup";
 // `userCanAccessAnchor` is the WAKE permission (any member of a team anchor's
@@ -1454,13 +1455,14 @@ export const listPeople = query({
       .withIndex("by_team_id", (q: any) => q.eq("team_id", teamId))
       .collect();
     const roles = new Map(memberships.map((m) => [m.user_id.toString(), m.role]));
-    const people = peopleOf(await teamRoster(ctx, teamId)).map((u) => ({
+    const namer = personNamer(ctx, userId);
+    const people = await Promise.all(peopleOf(await teamRoster(ctx, teamId)).map(async (u) => ({
       _id: u._id,
-      name: displayName(u),
+      name: await namer.name(u),
       handle: memberHandle(u),
       role: roles.get(u._id.toString()) ?? "member",
       is_you: u._id.toString() === userId.toString(),
-    }));
+    })));
     return { team_id: teamId, people };
   },
 });
