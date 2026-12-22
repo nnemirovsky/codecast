@@ -59,7 +59,7 @@ cast exec "<prompt>"                             # run now, print the result, ex
 cast switch --agent codex                        # continue THIS session on another agent (or --model)
 ```
 
-Multi-line prompts go through `-` and a heredoc, never `"$(cat file)"`, which mangles formatting. Every launch starts at once and knows only what you give it, so seed each with a sharp, self-contained brief, and tell the human in one line what runs where.
+Before several workers, run `cast usage --all --json`: put each where there is room. Multi-line prompts go through `-` and a heredoc, never `"$(cat file)"`, which mangles formatting. Every launch starts at once and knows only what you give it, so seed each with a sharp, self-contained brief, and tell the human in one line what runs where.
 
 **Workers** are full sessions: `cast send <id>` for follow-ups, `cast read <id>` for results. A worker that settles wakes you with a message naming it, so after delegating you can end your turn; to wait here, `cast sessions <id>… --until` returns once each has settled. Report the combined result yourself.
 

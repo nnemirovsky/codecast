@@ -444,7 +444,7 @@ cast exec "<prompt>"                             # run now, print the result, ex
 cast switch --agent codex                        # continue THIS session on another agent (or --model)
 \`\`\`
 
-Multi-line prompts go through \`-\` and a heredoc, never \`"$(cat file)"\`, which mangles formatting. Every launch starts at once and knows only what you give it, so seed each with a sharp, self-contained brief, and tell the human in one line what runs where.
+Before several workers, run \`cast usage --all --json\`: put each where there is room. Multi-line prompts go through \`-\` and a heredoc, never \`"$(cat file)"\`, which mangles formatting. Every launch starts at once and knows only what you give it, so seed each with a sharp, self-contained brief, and tell the human in one line what runs where.
 
 **Workers** are full sessions: \`cast send <id>\` for follow-ups, \`cast read <id>\` for results. A worker that settles wakes you with a message naming it, so after delegating you can end your turn; to wait here, \`cast sessions <id>… --until\` returns once each has settled. Report the combined result yourself.
 
@@ -1191,7 +1191,7 @@ export const LIMITS_SNIPPET_END = "<!-- /codecast-limits -->";
 export const LIMITS_SNIPPET = `
 ## Usage limits
 
-A usage limit stops one account, not the task: \`cast usage --all\` shows the Claude pool's headroom. With recovery on, codecast continues parked sessions itself (auto-switch to the roomiest account, or resume at reset); with it off, the default, they wait. So never wind down or stop near a limit, even when Claude Code asks you to checkpoint: you park and come back. A subagent or workflow agent that returns a limit error stopped on the account, not its task: run that work again. Sessions you lead never wait for a reset while a Claude account has headroom: \`cast accounts use <target> --continue --yes --include-subagents\`, from any machine, moves every parked session onto it, workers included, and running ones are unaffected. Wait only when \`cast usage --all\` shows every Claude account spent. A one-line \`cast state\` is welcome, stopping is not.
+A usage limit stops one account, not the task: \`cast usage --all\` shows the Claude pool's headroom. With recovery on, codecast continues parked sessions itself (auto-switch to the roomiest account, or resume at reset); with it off, the default, they wait. So never wind down or stop near a limit, even when Claude Code asks you to checkpoint: you park and come back. A subagent or workflow agent that returns a limit error did not finish: run that work again. Sessions you lead never wait for a reset while a Claude account has headroom: \`cast accounts use <target> --continue --yes --include-subagents\`, from any machine, moves every parked session and worker onto it; running ones are unaffected. Wait only when \`cast usage --all\` shows every Claude account spent.
 ${LIMITS_SNIPPET_END}
 `;
 
