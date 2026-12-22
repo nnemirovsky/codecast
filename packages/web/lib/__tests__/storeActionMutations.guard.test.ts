@@ -109,6 +109,8 @@ const NOT_THE_ACTIONS_WRITE: Record<string, string> = {
     "writes sync_mode and the project lists; setCloudSessionSync writes only the cloud session fields through the same mutation",
   "app/triggers/page.tsx agentTasks.webCreate":
     "creates a trigger; createSession shares only startHostedConversationFor, which webCreate runs to start a hosted routine's home conversation",
+  "app/triggers/page.tsx agentTasks.webUpdate":
+    "an edit of a trigger that names a definition is awaited so the form stays open with the server's reason, which editTrigger's fire-and-forget dispatch cannot give",
   "app/settings/migrate/page.tsx sessionMigrations.cancelBatch":
     "cancels a cast migrate batch; a resource offload batch cancels through cancelResourceOffload in the same handler",
   "components/ConfigEditor.tsx users.sendConfigCommand":

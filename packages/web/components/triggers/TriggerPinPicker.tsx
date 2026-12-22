@@ -1,33 +1,15 @@
 "use client";
 
-import { useMemo } from "react";
 import { useT } from "../../hooks/useI18n";
-import { useSettingsData } from "../../hooks/useSyncSettings";
-import { useSyncDevices } from "../../hooks/useSyncDevices";
-import { useTrackedStore } from "../../store/inboxStore";
+import { useTriggerPinChoices } from "../../hooks/useTriggerPinChoices";
 import { SelectBox } from "../ui/select-box";
-import type { Device } from "../../lib/deviceRow";
-import { pinAccountsSig, pinChoices, pinRosterSig, type AccountMachine, type PinChoice, type TriggerPin } from "../../lib/triggerPicks";
+import type { PinChoice, TriggerPin } from "../../lib/triggerPicks";
 
 const ACCOUNT = "account:";
 const PROFILE = "profile:";
 
 const valueOf = (pin: TriggerPin) => (pin.cc_account ? ACCOUNT + pin.cc_account : pin.claude_profile ? PROFILE + pin.claude_profile : "");
 const pinOfValue = (value: string): TriggerPin => (value.startsWith(ACCOUNT) ? { cc_account: value.slice(ACCOUNT.length) } : value.startsWith(PROFILE) ? { claude_profile: value.slice(PROFILE.length) } : {});
-
-/** The accounts and profiles of the viewer's own machines, read from the store (the accounts feed and the device roster,
- *  both the viewer's own and both fed by the sync host). The held pin is kept as a choice whatever the machines report. */
-export function useTriggerPinChoices(held: TriggerPin) {
-  useSyncDevices();
-  const { data } = useSettingsData("accountProfiles");
-  const s = useTrackedStore([(st) => pinRosterSig(st.machineRoster as Device[])]);
-  const roster = s.machineRoster as Device[];
-  const accounts = (data?.devices ?? []) as AccountMachine[];
-  const sig = `${pinRosterSig(roster)}#${pinAccountsSig(accounts)}#${held.cc_account ?? ""}#${held.claude_profile ?? ""}`;
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  return useMemo(() => pinChoices({ accounts, machines: roster, held }), [sig]);
-}
-
 
 /** Who pays for a trigger's runs: the machine's own login, one of the Claude accounts, or one of the provider profiles.
  *  One control, so choosing one drops the other. A machine that lacks the choice refuses the run, which the line under
