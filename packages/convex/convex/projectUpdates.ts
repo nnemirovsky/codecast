@@ -1,3 +1,4 @@
+import { personNameFor } from "./lib/personNaming";
 import { v } from "convex/values";
 import { resolveActor } from "./lib/actor";
 import type { Id } from "./_generated/dataModel";
@@ -177,7 +178,7 @@ async function userName(ctx: any, cache: Map<string, string>, userId?: string): 
   const key = String(userId);
   if (cache.has(key)) return cache.get(key);
   const user = await ctx.db.get(userId as Id<"users">);
-  const name = user?.name || user?.email || "unknown";
+  const name = personNameFor(user, null);
   cache.set(key, name);
   return name;
 }
@@ -424,7 +425,7 @@ export const webPost = mutation({
     const user = await ctx.db.get(userId);
     return insertUpdate(ctx, project, {
       user_id: userId,
-      author: user?.name || user?.email || "unknown",
+      author: personNameFor(user, null),
       author_user_id: userId,
       author_kind: "user",
       kind: "update",
@@ -447,7 +448,7 @@ export const webComment = mutation({
     const { update } = await requireUpdate(ctx, userId, args.update_id);
     const user = await ctx.db.get(userId);
     const id = await insertComment(ctx, update, {
-      author: user?.name || user?.email || "unknown",
+      author: personNameFor(user, null),
       author_user_id: userId,
       author_kind: "user",
       text: args.text,
@@ -541,7 +542,7 @@ export const post = mutation({
     const kind = args.kind ?? "update";
     const result = await insertUpdate(ctx, project, {
       user_id: actor.kind === "role" ? actor.user_id : auth.userId,
-      author: actor.kind === "role" ? (actor.name ?? "role") : (user?.name || user?.email || "unknown"),
+      author: actor.kind === "role" ? (actor.name ?? "role") : personNameFor(user, null),
       author_user_id: fromAgent ? undefined : auth.userId,
       author_kind: fromAgent ? "agent" : "user",
       kind,
@@ -599,7 +600,7 @@ export const comment = mutation({
     }
     const fromAgent = !!conversation_id;
     const id = await insertComment(ctx, update, {
-      author: user?.name || user?.email || "unknown",
+      author: personNameFor(user, null),
       author_user_id: fromAgent ? undefined : auth.userId,
       author_kind: fromAgent ? "agent" : "user",
       text: args.text,

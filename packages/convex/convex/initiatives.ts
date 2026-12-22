@@ -1,3 +1,4 @@
+import { personNameFor } from "./lib/personNaming";
 import { cleanMetrics, metricArgValidator, requireSeries, seriesLookup, type MetricArg } from "./lib/metricSeries";
 import { openPlansOf } from "@codecast/shared/contracts/openPlans";
 import { openPlanLine } from "./lib/orgCoverage";
@@ -709,7 +710,7 @@ export async function ownerLabel(ctx: Ctx, owner: Owner | undefined): Promise<st
     return role ? `@${role.handle}` : undefined;
   }
   const user = await ctx.db.get(owner.user_id);
-  return user?.name || user?.github_username || user?.email || undefined;
+  return user ? personNameFor(user, null) : undefined;
 }
 
 /** A project's plans read for its open ones; past this the oldest are not seen. */

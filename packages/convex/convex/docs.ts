@@ -50,6 +50,7 @@ import { identityFieldsOf } from "./lib/sessionIdentityFields";
 import { conversationProjectRoot, knownCheckoutRoots } from "./projectPaths";
 import { refuseRoleCharterWrite } from "./lib/roleCharter";
 import { publicPersonLabel } from "./lib/personLabel";
+import { emailFor } from "./lib/personNaming";
 import { withPublicEntryAuthors } from "./lib/commentAuthors";
 export { canAccessDoc };
 
@@ -1590,7 +1591,7 @@ export const mentionSearch = query({
           id: String(u._id),
           type: "person",
           label: u.name || u.github_username || "Unknown",
-          sublabel: u.github_username ? `@${u.github_username}` : u.email,
+          sublabel: u.github_username ? `@${u.github_username}` : emailFor(u, { userId, sharesTeam: true }) ?? undefined,
           image: u.image || u.github_avatar_url,
           shortId: u.github_username ? `@${u.github_username}` : undefined,
         });
