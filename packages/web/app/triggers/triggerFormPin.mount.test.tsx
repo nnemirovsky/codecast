@@ -63,13 +63,18 @@ test("a new trigger starts on the machine's own login, and an edit starts on the
   await edit.unmount();
 });
 
-async function submitted(props: Record<string, unknown>, agent?: string) {
+async function submitted(props: Record<string, unknown>, agent?: string, runsOnValue?: string) {
   const sent: any[] = [];
   const real = convex.mutation.bind(convex);
   (convex as any).mutation = async (_ref: unknown, args: any) => { sent.push(args); return { task_id: "new", short_id: "tr-9" }; };
   try {
     const f = await mount(props);
     if (agent) await pickAgent(f.host, agent);
+    if (runsOnValue !== undefined) await act(async () => {
+      const el = f.host.querySelector('select[aria-label="Runs on"]') as HTMLSelectElement;
+      el.value = runsOnValue;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await act(async () => ([...f.host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Set trigger") as HTMLButtonElement).click());
     const confirm = [...document.body.querySelectorAll("button")].find((b) => /^(Set trigger|Confirm|Start|Arm)/.test(b.textContent?.trim() ?? "") && !f.host.contains(b));
     await act(async () => (confirm as HTMLButtonElement).click());
@@ -87,4 +92,10 @@ test("a copy of my pinned trigger names the pin itself, one that dropped it name
   expect([dropped.agent_type, dropped.cc_account, dropped.claude_profile]).toEqual(["codex", undefined, undefined]);
   const mate = (await submitted({ seedTask: { ...pinned, user_id: "users_other", cc_account: undefined, pinned: true } }))[0];
   expect([mate.cc_account, mate.claude_profile, mate.copy_pins_from]).toEqual([undefined, undefined, undefined]);
+});
+
+test("a copy whose pin the person took off carries no account: the pin decides who pays", async () => {
+  const sent = (await submitted({ seedTask: pinned }, undefined, ""))[0];
+  expect(sent).toMatchObject({ agent_type: "claude" });
+  expect([sent.copy_pins_from, sent.cc_account, sent.claude_profile]).toEqual([undefined, undefined, undefined]);
 });
