@@ -34,7 +34,7 @@ import { useInboxStore, useTrackedStore, filterInboxScopeFromState, type Trigger
 import { runValuesOf, triggerFormFields } from "./triggerFormFields";
 import { formRefusal, pinFieldsForSave, pinOf, readOnlyOffered, type TriggerPin } from "./triggerFormCheck";
 import { agentTakesPin, triggerAgentOptions } from "../../lib/triggerPicks";
-import { deriveInitial, parseDuration, type SchedKind } from "./triggerSchedule";
+import { deriveInitial, parseDuration, shownValues, type SchedKind } from "./triggerSchedule";
 import { AgentRow, DefinitionRow, FormRow, RunsOnRow } from "./TriggerFormRows";
 import { gestureToast, gestureToastOnceSaved } from "../../store/undoStack";
 import { isRefusedDispatchError } from "../../store/mutativeMiddleware";
@@ -125,10 +125,8 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
 }) {
   const t = useT();
   const isEdit = !!editTask;
-  // An edit sends only what the person touched in this form, measured against the values it opened with (`mount`).
-  // What they left alone shows the row as it is now (`init`) and is never sent, so a change made elsewhere while the
-  // form is open is neither undone by a save nor shown stale.
-  // A copy is the viewer's own trigger, so it reads its definition as the viewer's resolution of the name finds it.
+  // An edit sends only what the person touched, measured against the values the form opened with (`mount`). What they left
+  // alone shows the row as it is now (`init`) and is never sent. A copy reads its definition as its maker's resolution finds it.
   const asRead = useMemo(() => editTask ?? (seedTask && "viewer_definition" in seedTask ? { ...seedTask, definition: seedTask.viewer_definition ?? undefined } : seedTask), [editTask, seedTask]);
   const [mount] = useState(() => deriveInitial(asRead));
   const init = useMemo(() => deriveInitial(asRead), [asRead]);
@@ -145,16 +143,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const [modeSt, setMode] = useState<"propose" | "apply">(mount.mode);
   const [agentSt, setAgent] = useState<string>(mount.agent);
   const [projectSt, setProject] = useState(mount.project);
-  const prompt = promptSt !== mount.prompt ? promptSt : init.prompt;
-  const title = titleSt !== mount.title ? titleSt : init.title;
-  const mode = modeSt !== mount.mode ? modeSt : init.mode;
-  const agent = agentSt !== mount.agent ? agentSt : init.agent;
-  const project = projectSt !== mount.project ? projectSt : init.project;
-  // The cadence is touched as a whole: its kind, and the duration or event that kind reads.
-  const scheduleTouched = kindSt !== mount.kind || (kindSt === "on" ? eventKeySt !== mount.eventKey : durationSt !== mount.duration);
-  const kind = scheduleTouched ? kindSt : init.kind;
-  const duration = scheduleTouched ? durationSt : init.duration;
-  const eventKey = scheduleTouched ? eventKeySt : init.eventKey;
+  const { prompt, title, mode, agent, project, kind, duration, eventKey, scheduleTouched } = shownValues(mount, { prompt: promptSt, title: titleSt, kind: kindSt, duration: durationSt, eventKey: eventKeySt, mode: modeSt, agent: agentSt, project: projectSt }, init);
   const [submitting, setSubmitting] = useState(false);
   const [refusedBy, setRefusedBy] = useState<{ reason: string; choice: string } | null>(null);
   // A new trigger spends agent runs: Set trigger opens the shared review and
@@ -166,10 +155,8 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   // only (webCreate starts its home conversation).
   const hostedRoutine = (editTask ?? seedTask)?.hosted_home === true;
   const source = editTask ?? seedTask;
-  // The definition the trigger runs as and what it sets: its name reaches the viewer only when they can read it. A read-only
-  // definition makes the run read-only whatever the trigger's own mode says.
-  // A definition private to its owner has no name here (`definition_private`), and a copy of it runs without its limits.
-  // A copy may also drop a definition that no longer exists.
+  // The definition the trigger runs as and what it sets: its name reaches the viewer only when they can read it, and a
+  // read-only one makes the run read-only whatever the trigger's mode says. A copy may leave off one that no longer exists.
   const [definitionDropped, setDefinitionDropped] = useState(false);
   const definitionName: string | undefined = hostedRoutine || definitionDropped ? undefined : source?.agent_definition || undefined;
   const definition: { name: string; agent?: string; mode?: string } | undefined = definitionName ? asRead?.definition : undefined;

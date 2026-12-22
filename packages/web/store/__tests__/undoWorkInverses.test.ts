@@ -601,7 +601,7 @@ describe("triggers", () => {
       foreignTriggers: {},
     } as any);
     const undo = await undoOfSettled(() => s().editTrigger(TR, { prompt: "digest v2", title: "Digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 7_200_000, run_at: 99 }));
-    expect(undo).toEqual([["editTrigger", [TR, { prompt: "digest", title: "Nightly digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 3_600_000 }]]]);
+    expect(undo).toEqual([["editTrigger", [TR, { prompt: "digest", title: "Nightly digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 }]]]);
     expect(label()).toBe("Edited “Nightly digest”");
     expect(s().agentTasks[TR]).toMatchObject({ prompt: "digest", title: "Nightly digest", interval_ms: 3_600_000 });
   });
@@ -629,7 +629,7 @@ describe("triggers", () => {
       foreignTriggers: {},
     } as any);
     const undo = await undoOfSettled(() => s().editTrigger(TR, { schedule_type: "event", event_filter: { event: "push" } }));
-    expect(undo).toEqual([["editTrigger", [TR, { schedule_type: "recurring", interval_ms: 3_600_000 }]]]);
+    expect(undo).toEqual([["editTrigger", [TR, { schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 }]]]);
     expect(s().agentTasks[TR].schedule_type).toBe("recurring");
   });
 

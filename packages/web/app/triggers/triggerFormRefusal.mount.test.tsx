@@ -180,6 +180,20 @@ test("a refusal of a picked pin goes when the pin changes and comes back when th
   expect(f.alert()).toContain('the definition "auditor" is read-only');
 });
 
+test("a refusal of an edit to a trigger that runs inside a session stays in the form with its words", async () => {
+  const bound = { ...base, _id: TR, originating_conversation_id: "conv1" };
+  const f = await mount({ editTask: bound });
+  const calls: Array<[string, any[]]> = [];
+  answer(async (action, args) => { calls.push([action, args]); throw new Error("[CONVEX M(dispatch:dispatch)] Uncaught Error: A trigger that runs inside a session keeps the account that session runs on, so it takes no account or profile of its own. Remove the pin at handler (../convex/agentTasks.ts:2296:20)"); });
+  await f.pickAgent("codex");
+  await f.click(f.save());
+  await act(async () => { await until(() => f.alert() !== null); });
+  expect(calls[0]![0]).toBe("editTriggerChecked");
+  expect(f.alert()).toContain("runs inside a session");
+  expect(f.alert()).not.toContain("--");
+  expect(f.closed).toEqual([]);
+});
+
 test("a refusal keyed by a pin is keyed by the profile as much as by the account", async () => {
   const profiled = { ...audited, cc_account: undefined, claude_profile: "claude-go" };
   const f = await mount({ editTask: profiled });
