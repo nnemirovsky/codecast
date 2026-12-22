@@ -100,6 +100,7 @@ span ml-auto min-w-0 max-w-[40%] truncate text-meta font-medium text-sol-text-mu
 span shrink-0 inline-flex items-center gap-1 justify-center min-w-[46px] px-1 py-0 rounded text-meta font-semibold tabular-nums border transition-colors bg-sol-amber/[0.08] text-sol-amber/90 border-sol-amber/25
 div flex items-center gap-1.5 min-w-0
 span block min-w-0 flex-1 truncate text-xs leading-snug text-sol-text-dim
+span shrink-0 max-w-[45%] truncate font-mono text-meta text-sol-text-muted
 div flex items-center gap-1.5 min-w-0 text-meta tabular-nums
 span w-[7px] h-[7px] mx-px rounded-full border border-sol-text-dim/50 shrink-0
 span text-sol-text-dim

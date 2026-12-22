@@ -48,6 +48,7 @@ import { fmtClock, fmtDuration, describeTaskCadence, isTaskOverdue, readableTime
 import { triggerEndVerb, triggerEndWords, taskDisplayTitle, taskGist, lastRunHeadline, type TriggerRow, type TriggerHomeGroup, type TaskRow } from "./triggerTasks";
 import { TriggerRunList, useTriggerRuns, type TriggerRun } from "./TriggerRunHistory";
 import { isTriggerEditable } from "../lib/triggerEditable";
+import { triggerRowAgent } from "../lib/triggerRowAgent";
 
 const SCHED_ACCENT: Record<SchedAccent, string> = {
   running: "border-l-sol-green",
@@ -230,6 +231,7 @@ export const TriggerRowItem = memo(function TriggerRowItem({
   const accent = schedAccent(task);
   const title = taskDisplayTitle(task);
   const gist = taskGist(task);
+  const runsOn = isPseudo ? undefined : triggerRowAgent(task);
   const pagePath = `/triggers/${task.short_id ?? task._id}`;
   // Click feedback: an amber wash that fades (keyed so re-clicks re-trigger).
   // Selection alone can't confirm the click — the row's session is often
@@ -383,6 +385,11 @@ export const TriggerRowItem = memo(function TriggerRowItem({
                 <ShortcutTooltip label={gist} hint={task.display_summary ? undefined : "a summary is on its way"}>
                   <span className={`block min-w-0 flex-1 truncate ${page ? "text-xs" : "text-meta"} leading-snug text-sol-text-dim`}>{gist}</span>
                 </ShortcutTooltip>
+                {runsOn && (
+                  <ShortcutTooltip label={runsOn}>
+                    <span data-trigger-runs-on className="shrink-0 max-w-[45%] truncate font-mono text-meta text-sol-text-muted">{runsOn}</span>
+                  </ShortcutTooltip>
+                )}
                 {attached && ago && !isPseudo && wrapTip(
                   <span className={`shrink-0 inline-flex items-center gap-1 text-meta tabular-nums ${outcome.tone}`}>
                     <outcome.Icon className="w-3 h-3" />
