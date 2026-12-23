@@ -1,14 +1,7 @@
-import { triggerAgentLabel, triggerPinLabel, triggerRunCanWrite, triggerSessionBound } from "@codecast/shared/contracts/triggerAgent";
+import { triggerAgentFact, triggerAgentLabel, triggerPinLabel, triggerRunCanWrite, triggerSessionBound } from "@codecast/shared/contracts/triggerAgent";
 
+export { triggerAgentFact };
 type AgentFields = Parameters<typeof triggerAgentLabel>[0] & Parameters<typeof triggerSessionBound>[0];
-
-/** The agent a trigger's spawned runs start, as its page and its confirm ledger say it, or null when the trigger names
- *  none. A trigger that runs inside a session runs as no definition, so one it names does not make an agent. The pin is
- *  a fact of its own (`triggerPinLabel`). */
-export function triggerAgentFact(t: AgentFields): string | null {
-  const definition = triggerSessionBound(t) ? undefined : t.agent_definition;
-  return t.agent_type || definition ? triggerAgentLabel({ ...t, agent_definition: definition, cc_account: undefined, claude_profile: undefined }) : null;
-}
 
 type LedgerRow = AgentFields & Parameters<typeof triggerRunCanWrite>[0] & { schedule_type: string; interval_ms?: number | null; pinned?: boolean; hosted_home?: boolean | null; cc_account?: string | null; claude_profile?: string | null };
 

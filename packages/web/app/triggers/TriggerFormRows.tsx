@@ -27,6 +27,7 @@ export function AgentRow({ agent, locked, onChange, children }: { agent: string;
     <FormRow label={t("Agent")}>
       <SelectBox variant="bare" aria-label={t("Agent")} value={agent} disabled={locked} title={locked ? t("Only its owner can change this") : undefined} onChange={(e) => onChange(e.target.value)} className="disabled:cursor-not-allowed disabled:text-sol-text-muted">
         {triggerAgentOptions().map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+        {!triggerAgentOptions().some((o) => o.id === agent) && <option value={agent}>{agent}</option>}
       </SelectBox>
       {children}
     </FormRow>

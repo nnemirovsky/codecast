@@ -8,13 +8,12 @@ import { toast } from "sonner";
 import { AuthGuard } from "../../components/AuthGuard";
 import { PaneLoader } from "../../components/PaneLoader";
 import { DashboardLayout } from "../../components/DashboardLayout";
-import { fmtDuration, fmtClock } from "../../components/triggerCadence";
+import { fmtDuration } from "../../components/triggerCadence";
 // The `--on <event>` vocabulary is shared with the CLI so the two cannot drift.
 import {
   TRIGGER_EVENT_SHORTHANDS,
   TRIGGER_EVENT_NAMES,
   TRIGGER_EVENT_LABELS,
-  eventFilterForSave,
   isChatTriggerEvent,
   isPageTriggerEvent,
 } from "@codecast/shared/contracts";
@@ -34,7 +33,7 @@ import { useInboxStore, useTrackedStore, filterInboxScopeFromState, type Trigger
 import { runValuesOf, triggerFormFields } from "./triggerFormFields";
 import { formRefusal, pinFieldsForSave, pinOf, readOnlyOffered, type TriggerPin } from "./triggerFormCheck";
 import { agentTakesPin, triggerAgentOptions } from "../../lib/triggerPicks";
-import { deriveInitial, parseDuration, shownValues, type Schedule, type SchedKind, type Touched } from "./triggerSchedule";
+import { CUSTOM_EVENT, cadencePreview, deriveInitial, eventFilterToSave, parseDuration, shownValues, type Schedule, type SchedKind, type Touched } from "./triggerSchedule";
 import { AgentRow, DefinitionRow, FormRow, RunsOnRow } from "./TriggerFormRows";
 import { gestureToast, gestureToastOnceSaved } from "../../store/undoStack";
 import { isRefusedDispatchError } from "../../store/mutativeMiddleware";
@@ -126,8 +125,9 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const t = useT();
   const isEdit = !!editTask;
   // A copy reads its definition as its maker's resolution finds it. A trigger that runs inside a session runs as no definition.
-  const asRead = useMemo(() => editTask ? { ...editTask, definition: triggerDefinitionOf(editTask) } : seedTask && "viewer_definition" in seedTask ? { ...seedTask, definition: seedTask.viewer_definition ?? undefined } : seedTask, [editTask, seedTask]);
-  const init = useMemo(() => deriveInitial(asRead), [asRead]);
+  const asRead = useMemo(() => editTask ? { ...editTask, definition: triggerDefinitionOf(editTask) } : seedTask && "viewer_definition" in seedTask ? { ...seedTask, definition: seedTask.viewer_definition ?? undefined, } : seedTask, [editTask, seedTask]);
+  // A copy of a trigger that runs as a read-only definition private to its owner starts read-only (the copy carries no definition, so nothing else sets it) and the person may untick it.
+  const init = useMemo(() => deriveInitial(!editTask && asRead?.definition_private_mode === "propose" ? { ...asRead, mode: "propose" } : asRead), [asRead, editTask]);
   // What a trigger runs (prompt, agent, read-only, checkout) is its owner's to
   // change; a teammate may still retitle and reschedule it.
   const viewerId = useTrackedStore([(s) => s.currentUser?._id]).currentUser?._id;
@@ -136,6 +136,9 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   // An edit sends only what the person touched. A touch is recorded when they change a field (the cadence is one field) and
   // is taken back when they put the row's own value back. A field they left alone shows the row as it is now.
   const [edits, setEdits] = useState<Touched>({});
+  const liveEdits = useRef(edits); // what the person has typed now, read when a save that took a while answers
+  liveEdits.current = edits;
+  const pressed = useRef(false); // a second press before the first has re-rendered sends nothing
   const touch = <K extends keyof Touched>(k: K, value: Touched[K], same: boolean) => setEdits(({ [k]: _gone, ...rest }) => (same ? rest : { ...rest, [k]: value }));
   const { prompt, title, mode, agent, project, kind, duration, eventKey, scheduleTouched } = shownValues(init, edits);
   const setPrompt = (v: string) => touch("prompt", v, v === init.prompt);
@@ -165,7 +168,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const definitionName: string | undefined = hostedRoutine || bound || definitionDropped ? undefined : source?.agent_definition || undefined;
   const definition: { name: string; agent?: string; mode?: string } | undefined = definitionName ? asRead?.definition : undefined;
   const definitionPrivate = !hostedRoutine && !bound && source?.definition_private === true;
-  const privateMode: string | undefined = definitionPrivate ? source?.definition_private_mode : undefined; // told without the name
+  const privateMode: string | undefined = isEdit && definitionPrivate ? source?.definition_private_mode : undefined;
   const definitionReadOnly = definition?.mode === "propose" || privateMode === "propose";
   const ownRow = !source?.user_id || !viewerId || String(source.user_id) === String(viewerId);
   const pinBefore = pinOf(source); // names reach only the trigger's owner: a teammate's row says "pinned" and no more
@@ -183,7 +186,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const serverReason = refusedBy?.choice === choice ? refusedBy.reason : "";
   const droppedPin = showsPicker ? undefined : triggerPinLabel(picked); // what the save takes off an agent that holds no pin
   const pinLost = !isEdit && showsPicker && !holdsPin && seedTask?.pinned === true; // a teammate's trigger arrives with no names
-  const refusal = hostedRoutine ? null : formRefusal(init, { agent, mode }, { before: pinBefore, after: pin }, { isEdit, storedAgent: editTask?.agent_type });
+  const refusal = formRefusal(init, { agent, mode }, { before: pinBefore, after: pin }, { isEdit, storedAgent: editTask?.agent_type });
   // A mail example only once mail is connected (lane.ts firstAsks' rule).
   const mailAbilities = useLaneMailAbilities();
 
@@ -208,20 +211,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const needsDuration = kind === "in" || kind === "every";
   const valid = prompt.trim().length > 0 && (!needsDuration || parsed !== undefined) && !refusal;
 
-  // A cadence left alone sends nothing, so the form says what the row will do: its own next run, or what Resume does.
-  const rowRun: number | undefined = source?.run_at;
-  const restedPreview = isEdit && !scheduleTouched && needsDuration && parsed !== undefined
-    ? source?.status === "paused"
-      ? rowRun && rowRun > Date.now() ? `paused, resume runs it at ${fmtClock(rowRun)}` : "paused, resume runs it at once"
-      : rowRun ? `${kind === "every" ? `every ${fmtDuration(parsed)}, ` : ""}next run ${fmtClock(rowRun)}` : null
-    : undefined;
-  const preview = restedPreview !== undefined ? restedPreview : !needsDuration
-    ? null
-    : parsed === undefined
-      ? "format: 30m, 2h, 1d"
-      : kind === "in"
-        ? `runs at ${fmtClock(Date.now() + parsed)}`
-        : `every ${fmtDuration(parsed)}, first run ${fmtClock(Date.now() + parsed)}`;
+  const preview = needsDuration ? cadencePreview({ kind, parsed, touched: scheduleTouched, isEdit, status: source?.status, runAt: source?.run_at }) : null;
 
   const press = () => {
     if (!valid || submitting) return;
@@ -230,7 +220,9 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   };
 
   const submit = async () => {
-    if (!valid || submitting) return;
+    if (!valid || submitting || pressed.current) return;
+    pressed.current = true;
+    const sent = edits;
     setSubmitting(true);
     setRefusedBy(null);
     try {
@@ -242,7 +234,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.schedule_type = "event";
         // Keeps a --source or --repo the trigger was armed with; the form
         // offers only the event, and saving must not widen it.
-        args.event_filter = eventFilterForSave(eventKey, (editTask ?? seedTask)?.event_filter);
+        args.event_filter = eventFilterToSave(eventKey, (editTask ?? seedTask)?.event_filter);
       } else if (kind === "every") {
         args.schedule_type = "recurring";
         args.interval_ms = parsed;
@@ -251,7 +243,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         args.schedule_type = "once";
         args.run_at = kind === "in" ? Date.now() + parsed! : Date.now();
       }
-      if (!hostedRoutine) Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit));
+      Object.assign(args, pinFieldsForSave(pinBefore, pin, isEdit)); // a hosted routine has no picker: nothing moves
       // A copy keeps the definition, and with it the read-only it sets. A trigger that named no agent keeps following its definition's.
       if (!isEdit && definitionName) {
         args.agent_definition = definitionName;
@@ -271,13 +263,16 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         await create(args);
         toast.success(kind === "now" ? "Queued, runs within a minute" : "Trigger set");
       }
-      onClose();
+      // Typing that began after the press stays: the form keeps the fields that moved since and drops the ones it saved.
+      if (liveEdits.current === sent) onClose();
+      else setEdits((now) => Object.fromEntries(Object.entries(now).filter(([k, v]) => sent[k as keyof Touched] !== v)));
     } catch (e) {
       // The server's refusal is the sentence to show, whoever the trigger is for, and the form keeps what was typed.
       const reason = serverErrorText(e);
       setRefusedBy({ reason, choice });
       toast.error(isEdit ? "Failed to save" : "Failed to set trigger", reason ? { description: reason } : undefined);
     } finally {
+      pressed.current = false;
       setSubmitting(false);
     }
   };
@@ -296,8 +291,8 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
       ))}
     </div>
   );
-  // Beside the agent, for a client that can hold it (or a run that already is read-only, to turn off).
-  const readOnlyBox = definitionReadOnly ? (
+  // Beside the agent, for a client that can hold it (or a run that already is read-only, to turn off). A bound trigger is a turn of its session: it offers none.
+  const readOnlyBox = bound ? null : definitionReadOnly ? (
     <label className="inline-flex items-center gap-1.5 py-1 text-xs text-sol-text-muted select-none cursor-not-allowed" title={t("The definition sets this, and only it can change it")}>
       <input type="checkbox" checked disabled readOnly className="accent-sol-cyan" />
       {definition ? t("read-only: set by the definition {name}", { name: definition.name }) : t("read-only: set by its definition")}
@@ -377,7 +372,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         )}
         {kind === "on" && (
           <SelectBox variant="bare" value={eventKey} onChange={(e) => setEventKey(e.target.value)}>
-            {TRIGGER_EVENT_NAMES.filter((k) => !(isChatTriggerEvent(k) || isPageTriggerEvent(k)) || k === eventKey).map((k) => (
+            {[...(eventKey === CUSTOM_EVENT ? [CUSTOM_EVENT] : []), ...TRIGGER_EVENT_NAMES.filter((k) => !(isChatTriggerEvent(k) || isPageTriggerEvent(k)) || k === eventKey)].map((k) => (
               <option key={k} value={k}>{TRIGGER_EVENT_LABELS[k] ?? k}</option>
             ))}
           </SelectBox>

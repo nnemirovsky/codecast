@@ -14,7 +14,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import Feather from '@expo/vector-icons/Feather';
 import { api } from '@codecast/convex/convex/_generated/api';
 import { isConvexId } from '@codecast/shared/entities';
-import { triggerAgentLabel, triggerPinLabel, triggerRunCanWrite, triggerSessionBound } from '@codecast/shared/contracts/triggerAgent';
+import { triggerAgentFact, triggerPinLabel, triggerRunCanWrite } from '@codecast/shared/contracts/triggerAgent';
 import { Text as RNText } from '@/components/Themed';
 import { CHROME_FONT_CAP, themedStyles, useTheme } from '@/constants/Theme';
 import { Mono, uiFace } from '@/constants/fonts';
@@ -99,7 +99,7 @@ export default function TriggerScreen() {
     cadence,
     schedule: t.schedule_type,
     intervalMs: t.interval_ms ?? null,
-    agent: t.agent_type || (t.agent_definition && !triggerSessionBound(t)) ? triggerAgentLabel({ ...t, agent_definition: triggerSessionBound(t) ? undefined : t.agent_definition, cc_account: undefined, claude_profile: undefined }) : null,
+    agent: triggerAgentFact(t),
     pin: pinText ?? null,
     project: projectName ?? null,
     applies: triggerRunCanWrite(t),
@@ -209,7 +209,7 @@ export default function TriggerScreen() {
               </RNView>
             ) : <RNText style={styles.vitalValue}>never</RNText>}
           </Vital>
-          <Vital label="Where" sub={t.agent_type || t.agent_definition ? `agent: ${triggerAgentLabel({ ...t, cc_account: undefined, claude_profile: undefined })}` : undefined}>
+          <Vital label="Where" sub={triggerAgentFact(t) ? `agent: ${triggerAgentFact(t)}` : undefined}>
             <RNText style={[styles.vitalValue, projectName && styles.mono]} numberOfLines={1}>{projectName ?? (t.hosted_home ? 'Assistant' : 'none')}</RNText>
           </Vital>
           {pinText ? (

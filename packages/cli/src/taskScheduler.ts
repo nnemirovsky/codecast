@@ -344,9 +344,6 @@ export class TaskScheduler {
       return false;
     }
 
-    // The claimed row is current: an event that fired between the poll and
-    // the claim is on it, not on the polled copy.
-    const prompt = this.buildPrompt({ ...task, pending_events: claimed.pending_events ?? task.pending_events });
     // canServeTask gated the claim; this catches the checkout vanishing between
     // poll and spawn. Fail loudly — never fall back to $HOME, which runs the
     // agent (possibly apply-mode) blind in an unrelated directory.
@@ -393,6 +390,9 @@ export class TaskScheduler {
     const agentType = launched.launch.agent;
     const tmuxSession = `ct-${agentType}-${shortId}`;
 
+    // The claimed row is current: an event that fired between the poll and the claim is on it, not on the polled copy.
+    // The frame's Mode is the one the run has: a definition that is read-only makes the run so, whatever the trigger's own says.
+    const prompt = this.buildPrompt({ ...task, mode: definition?.mode === "propose" ? "propose" : task.mode, pending_events: claimed.pending_events ?? task.pending_events });
     // Write prompt to temp file to avoid shell quoting issues with newlines
     const promptFile = `/tmp/codecast-task-${shortId}.txt`;
     fs.writeFileSync(promptFile, prompt);

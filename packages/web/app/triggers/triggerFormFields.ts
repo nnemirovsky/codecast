@@ -12,9 +12,12 @@ export type TriggerRunValues = { prompt: string; title: string; mode: "propose" 
 
 /** A stored trigger as the form shows it: the starting values an edit is
  *  compared against. A trigger with no agent of its own runs the one its definition names. A new trigger starts in apply mode on claude. */
+/** The agent the form shows: a client it knows, else the stored name itself (a stand-in would make picking that one a no-op), else claude. A hosted routine has no client of its own. */
+const shownAgent = (stored: string | undefined) => triggerClientOf(stored) ?? (stored && stored !== HOSTED_AGENT_TYPE ? stored : "claude");
+
 export function runValuesOf(t: { prompt?: string; title?: string; mode?: string; agent_type?: string; definition?: { agent?: string }; project_path?: string } | undefined): TriggerRunValues {
   if (!t) return { prompt: "", title: "", mode: "apply", agent: "claude", project: "" };
-  return { prompt: t.prompt ?? "", title: t.title ?? "", mode: t.mode === "apply" ? "apply" : "propose", agent: triggerClientOf(t.agent_type ?? t.definition?.agent) ?? "claude", project: t.project_path ?? "" };
+  return { prompt: t.prompt ?? "", title: t.title ?? "", mode: t.mode === "apply" ? "apply" : "propose", agent: shownAgent(t.agent_type ?? t.definition?.agent), project: t.project_path ?? "" };
 }
 
 export function triggerFormFields(init: TriggerRunValues, now: TriggerRunValues, opts: { isEdit: boolean; hosted: boolean }): Record<string, any> {
@@ -28,7 +31,7 @@ export function triggerFormFields(init: TriggerRunValues, now: TriggerRunValues,
   if (prompt !== init.prompt.trim()) out.prompt = prompt;
   if (now.title.trim() !== init.title.trim()) out.title = title;
   if (now.mode !== init.mode) out.mode = now.mode;
-  if (!opts.hosted && now.agent !== init.agent) out.agent_type = now.agent;
-  if (!opts.hosted && project !== init.project.trim()) out.project_path = project;
+  if (now.agent !== init.agent) out.agent_type = now.agent;
+  if (project !== init.project.trim()) out.project_path = project;
   return out;
 }
