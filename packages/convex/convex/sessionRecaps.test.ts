@@ -7,7 +7,7 @@ import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { allModules } from "./testModules.testkit";
 import { CONVERSATION_ROW_TABLES } from "./lib/conversationRows";
-import { RECAP_RATE, RECAP_REFRESH_MESSAGES, RECAP_SCAN_ROWS, claimsWaitingOnPerson } from "./lib/sessionRecap";
+import { RECAP_MIN_SUMMARIES, RECAP_RATE, RECAP_REFRESH_MESSAGES, RECAP_SCAN_ROWS, RECAP_TAIL_ROWS, claimsWaitingOnPerson } from "./lib/sessionRecap";
 import { deleteSessionAsOwner } from "./sessionDelete";
 import { recapRequest } from "./lib/sessionRecap";
 
@@ -199,16 +199,79 @@ describe("session recaps", () => {
         summary: "Raised the retry cap and verified it.", key_changes: ["sync.ts"], outcome_type: "progress", themes: [],
       } as any);
     });
-    bullets = [{ group: "did", text: "Raised the retry cap and verified it", lines: [1] }, { group: "did", text: "Not a summary", lines: [7] }];
+    bullets = [{ group: "did", text: "Raised the retry cap and verified it", lines: [1] }, { group: "did", text: "Nothing cites this", lines: [999] }];
     await s.ask(s.owner, s.solo);
     await settle(s.t);
     const prompt = JSON.parse(bodies[0]).messages[0].content;
     expect(prompt).toContain("Retry cap work: Raised the retry cap and verified it.");
-    expect(prompt).not.toContain("step 100");
     const recap = await s.read(s.owner, s.solo);
     expect(recap).toMatchObject({ status: "ready", mode: "summaries" });
     // Anchored on the last message before the summary was written, with no message number to show.
     expect(recap.bullets).toEqual([{ group: "did", text: "Raised the retry cap and verified it", message_id: s.soloMsgs[4], at: S0 + 3000 }]);
+  });
+
+  test("a long stretch with fewer than four summaries adds the newest messages after the last one, numbered on from them", async () => {
+    const s = await seed(RECAP_SCAN_ROWS + 20);
+    await s.t.run(async (ctx) => {
+      await ctx.db.insert("session_insights", {
+        conversation_id: s.solo, actor_user_id: s.owner, source: "idle", generated_at: S0 + 3500, headline: "Retry cap work",
+        summary: "Raised the retry cap and verified it.", outcome_type: "progress", themes: [],
+      } as any);
+    });
+    // 1 is the summary, 2.. the newest rows after it: number 7 is the sixth of them.
+    bullets = [{ group: "did", text: "Raised the retry cap and verified it", lines: [1] }, { group: "did", text: "Kept stepping through the plan", lines: [7] }];
+    await s.ask(s.owner, s.solo);
+    await settle(s.t);
+    const prompt = JSON.parse(bodies[0]).messages[0].content;
+    expect(prompt).toContain("[msg 1 · summary] Retry cap work");
+    expect(prompt).toContain(`newest ${RECAP_TAIL_ROWS} messages that followed the last summary`);
+    expect(prompt).toContain(`[msg 2 · `);
+    expect(prompt).toContain(`step ${RECAP_SCAN_ROWS + 19}`);
+    expect(prompt).not.toContain("Raised MAX_RETRIES to 8");
+    const recap = await s.read(s.owner, s.solo);
+    expect(recap).toMatchObject({ status: "ready", mode: "summaries" });
+    const second = recap.bullets[1];
+    // The sixth newest row after the summary, in order: its own message, with no number to show.
+    expect(second.text).toBe("Kept stepping through the plan");
+    expect(second).not.toHaveProperty("line");
+    const msgs: any[] = await s.t.run((ctx) => ctx.db.query("messages").withIndex("by_conversation_timestamp", (q) => q.eq("conversation_id", s.solo).gt("timestamp", S0 + 3000)).order("asc").collect());
+    expect(String(second.message_id)).toBe(String(msgs[msgs.length - RECAP_TAIL_ROWS + 5]._id));
+  });
+
+  test("the newest messages that join a few summaries are only those after the last summary", async () => {
+    const s = await seed(RECAP_SCAN_ROWS + 20);
+    const total = RECAP_SCAN_ROWS + 20;
+    await s.t.run(async (ctx) => {
+      // The summary was written ten rows before the end: only those ten followed it.
+      await ctx.db.insert("session_insights", {
+        conversation_id: s.solo, actor_user_id: s.owner, source: "idle", generated_at: S0 + 10_000 + total - 11, headline: "Late summary",
+        summary: "Stepped through most of the plan.", outcome_type: "progress", themes: [],
+      } as any);
+    });
+    bullets = [{ group: "did", text: "Stepped through most of the plan", lines: [1] }];
+    await s.ask(s.owner, s.solo);
+    await settle(s.t);
+    const prompt = JSON.parse(bodies[0]).messages[0].content;
+    expect(prompt).toContain(`step ${total - 1}\n`);
+    expect(prompt).toContain(`step ${total - 10}\n`);
+    // Rows the summary already covers do not come back as its tail.
+    expect(prompt).not.toContain(`step ${total - 30}\n`);
+  });
+
+  test("four stored summaries are enough: no message rows join them", async () => {
+    const s = await seed(RECAP_SCAN_ROWS + 20);
+    await s.t.run(async (ctx) => {
+      for (let i = 0; i < RECAP_MIN_SUMMARIES; i++) {
+        await ctx.db.insert("session_insights", { conversation_id: s.solo, actor_user_id: s.owner, source: "periodic", generated_at: S0 + 2500 + i * 100, summary: `Summary number ${i}.`, outcome_type: "progress", themes: [] } as any);
+      }
+    });
+    bullets = [{ group: "did", text: "Did the fourth thing", lines: [4] }];
+    await s.ask(s.owner, s.solo);
+    await settle(s.t);
+    const prompt = JSON.parse(bodies[0]).messages[0].content;
+    expect(prompt).toContain("Summary number 3.");
+    expect(prompt).not.toContain("step ");
+    expect(prompt).not.toContain("followed the last summary");
   });
 
   test("a long stretch with no stored summary reads its newest messages", async () => {
@@ -459,5 +522,129 @@ describe("session recaps", () => {
     await s.t.mutation((internal as any).sessionDelete.purgeConversationRows, { conversation_id: s.solo });
     const left: any[] = await s.t.run((ctx) => ctx.db.query("session_recaps").collect());
     expect(left.map((r) => String(r.conversation_id))).toEqual([String(s.shared), String(s.shared)]);
+  });
+});
+
+describe("session recaps: why a note failed, and what its bullets may say", () => {
+  const failWith = (status: number, body: unknown) => {
+    globalThis.fetch = (async (url: unknown, init: { body: string }) => {
+      if (String(url).endsWith("/v1/messages")) bodies.push(init.body);
+      return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
+    }) as unknown as typeof fetch;
+  };
+  const failedRow = async (s: Awaited<ReturnType<typeof seed>>): Promise<any> => {
+    await s.ask(s.owner, s.solo);
+    await settle(s.t);
+    return s.t.run((ctx) => ctx.db.query("session_recaps").first());
+  };
+
+  test("each kind of failure keeps its own code and a clipped detail, and forVisit returns neither", async () => {
+    // Built at run time: a key-shaped literal in a fixture is a leak waiting to happen.
+    const key = ["sk", "ant", "z".repeat(24)].join("-");
+    const kinds: Array<[string, () => void]> = [
+      ["BILLING", () => failWith(400, { type: "error", error: { type: "invalid_request_error", message: `Your credit balance is too low to access the API. ${key}` } })],
+      ["RATE_LIMITED", () => failWith(429, { type: "error", error: { type: "rate_limit_error", message: "Slow down" } })],
+      ["REFUSED", () => { globalThis.fetch = (async () => new Response(JSON.stringify({ type: "message", role: "assistant", stop_reason: "refusal", content: [] }))) as unknown as typeof fetch; }],
+      ["MODEL_FAILED", () => failWith(500, "{}")],
+      ["MODEL_FAILED", () => { globalThis.fetch = (async () => { throw new Error("socket closed"); }) as unknown as typeof fetch; }],
+    ];
+    for (const [code, arrange] of kinds) {
+      const s = await seed();
+      arrange();
+      const row = await failedRow(s);
+      expect(row).toMatchObject({ status: "failed", error_code: code });
+      expect(typeof row.error_detail).toBe("string");
+      expect(row.error_detail.length).toBeLessThanOrEqual(200);
+      expect(row.error_detail).not.toContain(key);
+      const seen = await s.read(s.owner, s.solo);
+      expect(seen).toMatchObject({ status: "failed" });
+      expect(Object.keys(seen).sort()).toEqual(["bullets", "mode", "point", "stale", "status"]);
+      expect(JSON.stringify(seen)).not.toContain(row.error_detail);
+    }
+  });
+
+  test("the billing detail names the reason, and an ask that is made again clears the old one", async () => {
+    const s = await seed();
+    failWith(402, { type: "error", error: { type: "billing_error", message: "Your credit balance is too low" } });
+    const row = await failedRow(s);
+    expect(row).toMatchObject({ error_code: "BILLING" });
+    expect(row.error_detail).toContain("credit balance");
+    await s.t.run((ctx) => ctx.db.patch(row._id, { generated_at: Date.now() - 6 * 60_000 }));
+    bullets = [{ group: "did", text: "Raised the retry cap", lines: [2] }];
+    globalThis.fetch = (async (url: unknown, init: { body: string }) => { if (String(url).endsWith("/v1/messages")) bodies.push(init.body); return reply(); }) as unknown as typeof fetch;
+    await s.ask(s.owner, s.solo);
+    const pending: any = await s.t.run((ctx) => ctx.db.get(row._id));
+    expect(pending.status).toBe("pending");
+    expect(pending).not.toHaveProperty("error_code");
+    expect(pending).not.toHaveProperty("error_detail");
+    await settle(s.t);
+    expect(await s.t.run((ctx) => ctx.db.get(row._id))).toMatchObject({ status: "ready" });
+  });
+
+  test("a timer that fails a pending row clears an old detail", async () => {
+    const s = await seed();
+    failWith(402, { type: "error", error: { type: "billing_error", message: "Your credit balance is too low" } });
+    const row = await failedRow(s);
+    await s.t.run((ctx) => ctx.db.patch(row._id, { status: "pending", created_at: 5 }));
+    await s.t.mutation((internal as any).sessionRecaps.expire, { id: row._id, ask: 5 });
+    const expired: any = await s.t.run((ctx) => ctx.db.get(row._id));
+    expect(expired).toMatchObject({ status: "failed", error_code: "TIMEOUT" });
+    expect(expired).not.toHaveProperty("error_detail");
+  });
+
+  test("a bullet that names the reader, the owner or a teammate as waited on is dropped, from the records' own names", async () => {
+    const s = await seed();
+    await s.t.run(async (ctx) => {
+      await ctx.db.patch(s.owner, { name: "Quinn Marlowe" } as any);
+      await ctx.db.patch(s.mate, { name: "Priya Nandakumar", username: "pnanda" } as any);
+      await ctx.db.patch(s.stranger, { name: "Zelda Outsider" } as any);
+    });
+    bullets = [
+      { group: "did", text: "Remaining asks waiting on Quinn", lines: [2] },
+      { group: "did", text: "Asked Priya Nandakumar for a merge decision", lines: [2] },
+      { group: "did", text: "Merged the retry change", lines: [2] },
+      { group: "changed", text: "Needed pnanda's decision on the rollout", lines: [3] },
+      { group: "changed", text: "Waited for the build, asked Zelda about a page", lines: [3] },
+    ];
+    // A shared session: the owner's team is read, so a teammate's name counts, and a stranger's does not.
+    await s.ask(s.owner, s.shared);
+    await settle(s.t);
+    expect((await s.read(s.owner, s.shared)).bullets.map((b: any) => b.text)).toEqual(["Merged the retry change", "Waited for the build, asked Zelda about a page"]);
+  });
+
+  test("a bullet naming the session's owner is dropped when somebody else reads and the owner is on no team list", async () => {
+    const s = await seed();
+    await s.t.run(async (ctx) => {
+      await ctx.db.patch(s.owner, { name: "Quinn Marlowe" } as any);
+      const own = await ctx.db.query("team_memberships").filter((q) => q.eq(q.field("user_id"), s.owner)).collect();
+      for (const row of own) await ctx.db.delete(row._id);
+    });
+    bullets = [
+      { group: "did", text: "Remaining asks waiting on Quinn", lines: [2] },
+      { group: "did", text: "Merged the retry change", lines: [3] },
+    ];
+    await s.ask(s.mate, s.shared);
+    await settle(s.t);
+    expect((await s.read(s.mate, s.shared)).bullets.map((b: any) => b.text)).toEqual(["Merged the retry change"]);
+  });
+
+  test("one message is the source of one bullet, and a repeated did bullet is dropped from changed", async () => {
+    const s = await seed();
+    bullets = [
+      { group: "did", text: "Raised the retry cap from 5 to 8", lines: [2] },
+      { group: "did", text: "Ran the sync tests: all 41 pass", lines: [2, 3] },
+      { group: "changed", text: "Retry cap is now 8 (was 5)", lines: [2] },
+      { group: "changed", text: "Opened pull request 41 against main", lines: [3] },
+    ];
+    await s.ask(s.owner, s.solo);
+    await settle(s.t);
+    const recap = await s.read(s.owner, s.solo);
+    expect(recap.bullets.map((b: any) => [b.group, b.line])).toEqual([["did", 2], ["did", 3]]);
+    expect(new Set(recap.bullets.map((b: any) => b.message_id)).size).toBe(recap.bullets.length);
+    // The prompt says the same rules in few words.
+    const system = JSON.parse(bodies[0]).system;
+    expect(system).toContain("did: what happened");
+    expect(system).toContain("leave changed empty");
+    expect(system).toContain("own message");
   });
 });
