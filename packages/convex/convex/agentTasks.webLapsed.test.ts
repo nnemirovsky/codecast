@@ -55,19 +55,27 @@ describe("an edit that names a time that has passed", () => {
 });
 
 describe("a restore of a schedule", () => {
-  test("a recurring one is armed an interval from now, whatever time the restore names", async () => {
+  test("a recurring one keeps a time that is ahead and takes the next slot of its cadence once it has passed", async () => {
     const { w, id, edit } = await world({ schedule_type: "once", run_at: Date.now() + D });
-    const before = Date.now();
-    expect(await edit({ schedule_type: "recurring", interval_ms: H, run_at: before - 150 * 60_000, restore: true })).toBe(true);
-    const row = await w.row(id);
-    expect(row).toMatchObject({ schedule_type: "recurring", interval_ms: H, status: "scheduled" });
-    expect(row.run_at).toBeGreaterThanOrEqual(before + H);
+    const ahead = Date.now() + 5 * H;
+    expect(await edit({ schedule_type: "recurring", interval_ms: H, run_at: ahead, restore: true })).toBe(true);
+    expect(await w.row(id)).toMatchObject({ schedule_type: "recurring", interval_ms: H, status: "scheduled", run_at: ahead });
+    const missed = Date.now() - 150 * 60_000;
+    await edit({ schedule_type: "recurring", interval_ms: H, run_at: missed, restore: true });
+    expect((await w.row(id)).run_at).toBe(missed + 3 * H);
   });
-  test("a recurring one sent with no time is armed an interval from now too", async () => {
+  test("a recurring one sent with no time is armed an interval from now", async () => {
     const { w, id, edit } = await world({ schedule_type: "once", run_at: Date.now() - 3 * H });
     const before = Date.now();
     await edit({ schedule_type: "recurring", interval_ms: H, restore: true });
     expect((await w.row(id)).run_at).toBeGreaterThanOrEqual(before + H);
+  });
+  test("a restore that names no schedule leaves the time and the status of a once, a recurring and a paused trigger alone", async () => {
+    for (const fields of [{ schedule_type: "once", run_at: Date.now() + 9 * H }, { schedule_type: "recurring", interval_ms: D, run_at: Date.now() + 9 * H }, { status: "paused", schedule_type: "once", run_at: Date.now() + 9 * H }]) {
+      const { w, id, edit } = await world(fields);
+      await edit({ title: "Back", cc_account: "", mode: "apply", restore: true });
+      expect(await w.row(id)).toMatchObject({ ...fields, title: "Back" });
+    }
   });
   test("an event one has no run time", async () => {
     const { w, id, edit } = await world({ schedule_type: "once", run_at: Date.now() + D });

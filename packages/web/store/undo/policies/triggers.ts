@@ -46,8 +46,8 @@ function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record
     out.schedule_type = prior.schedule_type;
     if (prior.schedule_type === "recurring") out.interval_ms = prior.interval_ms;
     if (prior.schedule_type === "event") out.event_filter = prior.event_filter;
-    // Only a once trigger gets its time back. A recurring or event one is armed from now, as the edit that moved it was.
-    if (prior.schedule_type === "once" && typeof prior.run_at === "number") out.run_at = prior.run_at;
+    // The run time it had: a restore keeps it while it is ahead and takes the next slot of the old cadence once it has passed (restoredSchedule).
+    if (prior.schedule_type !== "event" && typeof prior.run_at === "number") out.run_at = prior.run_at;
   }
   return out;
 }
@@ -60,8 +60,8 @@ function formatInterval(ms: number): string {
 
 // The inverse sends the prior value of every field the edit named. A
 // schedule goes back whole: its type with the cadence or event it ran on, and
-// a once trigger's time. run_at is ignored as for setTriggerInterval: the
-// draft and the server arm a recurring one from now.
+// the run time it had. run_at is ignored by the engine as for setTriggerInterval
+// (the draft puts it where the server will).
 const EDIT: UndoPolicyEntry = {
   spec: {
     label: (ctx) => `Edited ${triggerTitle(ctx.before, ctx.args[0] as string)}`,

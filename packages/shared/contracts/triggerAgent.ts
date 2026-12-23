@@ -252,16 +252,26 @@ export const restoreOf = (result: unknown): { restore?: true } => ((result as { 
 
 /** What a restore (an undo, or a redo of an edit) does with a schedule, judged when it is applied (an undo can wait offline).
  *  A plain edit has no such rule: a time a person saves that is already past means "run it". A restore never starts a run.
+ *  - it names no schedule (a title, an agent, a pin): nothing is judged, the row keeps its time and its status.
  *  - once: the time comes back as it is. If it is not ahead, the trigger is paused (`pause`), and Resume runs it.
- *  - recurring or event: no run time comes back. It is armed one interval from now, as the edit that made it was. */
-export function restoredSchedule<A extends { schedule_type?: string; run_at?: number | null }>(
-  task: { status?: string | null; schedule_type: string },
+ *  - recurring: the run time comes back while it is still ahead, and otherwise it is the next slot of the old cadence after
+ *    now (so a hosted routine keeps its time of day). With no time it is armed one interval from now.
+ *  - event: no run time. */
+export function restoredSchedule<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null }>(
+  task: { status?: string | null; schedule_type: string; interval_ms?: number | null },
   args: A,
   now: number = Date.now(),
 ): { args: A; pause: boolean } {
-  if ((args.schedule_type ?? task.schedule_type) !== "once") return { args: { ...args, run_at: undefined }, pause: false };
-  const at = args.run_at ?? now;
-  return { args: { ...args, run_at: at }, pause: at <= now && task.status === "scheduled" };
+  if (args.schedule_type === undefined && args.interval_ms === undefined && args.run_at === undefined) return { args, pause: false };
+  const kind = args.schedule_type ?? task.schedule_type;
+  if (kind === "once") {
+    const at = args.run_at ?? now;
+    return { args: { ...args, run_at: at }, pause: at <= now && task.status === "scheduled" };
+  }
+  const at = args.run_at;
+  const every = args.interval_ms ?? task.interval_ms;
+  if (kind === "event" || typeof at !== "number" || !every) return { args: { ...args, run_at: undefined }, pause: false };
+  return { args: { ...args, run_at: at > now ? at : at + Math.ceil((now - at + 1) / every) * every }, pause: false };
 }
 
 /** The sentence a pin the machine cannot honor fails a run with. */
@@ -282,7 +292,7 @@ const PIN_SAVED_LIST = /no saved account named "[^"]*" on this machine \(saved: 
  *  or profile (and lists the accounts they have saved), and a definition failure names a definition, which is theirs to
  *  know, so those summaries say only that the pin or the definition was not available. A run that did not fail keeps its
  *  summary (`failed` false). A row from before the flag existed (`failed` unset) is worded only for a whole sentence the
- *  daemon or the server writes. Any other failure of a run known to have failed keeps its words and loses only a pin's name, where it is a whole quoted name. */
+ *  daemon or the server writes. Any other failure of a run known to have failed keeps its words and loses only a pin's name, wherever it stands as a whole word. */
 export function runSummaryForOthers(summary: string | null | undefined, pins: { cc_account?: string | null; claude_profile?: string | null } = {}, failed?: boolean | null): string | undefined {
   if (!summary) return summary ?? undefined;
   if (failed === false) return summary;

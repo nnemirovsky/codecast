@@ -220,10 +220,32 @@ describe("restoredSchedule", () => {
     const args = { schedule_type: "once", run_at: NOW - 5 };
     expect(restoredSchedule({ status: "paused", schedule_type: "once" }, args, NOW)).toEqual({ args, pause: false });
   });
-  it("takes the run time off a recurring or event schedule, so it is armed from now, whatever the args hold", () => {
-    expect(restoredSchedule(live, { schedule_type: "recurring", run_at: NOW - 9 }, NOW)).toEqual({ args: { schedule_type: "recurring", run_at: undefined }, pause: false });
-    expect(restoredSchedule({ status: "scheduled", schedule_type: "once" }, { schedule_type: "event", run_at: NOW + 9 }, NOW).args.run_at).toBeUndefined();
-    expect(restoredSchedule(live, { title: "x" } as { schedule_type?: string; run_at?: number }, NOW).args.run_at).toBeUndefined();
+  it("judges nothing for a restore that names no schedule: a title, an agent, a pin or a mode", () => {
+    for (const task of [{ status: "scheduled", schedule_type: "once" }, { status: "paused", schedule_type: "once" }, live, { status: "scheduled", schedule_type: "event" }]) {
+      const args = { title: "x", agent_type: "claude", cc_account: "" } as { schedule_type?: string; interval_ms?: number; run_at?: number };
+      expect(restoredSchedule(task, args, NOW)).toEqual({ args, pause: false });
+      expect(restoredSchedule(task, args, NOW).args).toBe(args);
+    }
+  });
+  it("keeps a recurring run time that is still ahead", () => {
+    const args = { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW + 5 };
+    expect(restoredSchedule(live, args, NOW)).toEqual({ args, pause: false });
+    // more than one interval ahead (a weekly time put back on an hourly cadence) is still ahead
+    const far = { schedule_type: "recurring", interval_ms: 3_600_000, run_at: NOW + 5 * 86_400_000 };
+    expect(restoredSchedule(live, far, NOW)).toEqual({ args: far, pause: false });
+  });
+  it("takes the next slot of the old cadence for a recurring run time that has passed, never now or a run", () => {
+    const every = 3_600_000;
+    for (const at of [NOW, NOW - 1, NOW - 2 * every, NOW - 2 * every - 5]) {
+      const out = restoredSchedule(live, { schedule_type: "recurring", interval_ms: every, run_at: at }, NOW);
+      expect(out.args.run_at! > NOW).toBe(true);
+      expect(out.args.run_at! - at).toBe(Math.ceil((NOW - at + 1) / every) * every);
+      expect(out.pause).toBe(false);
+    }
+  });
+  it("arms a recurring schedule with no run time one interval from now (the server's rule), and an event one has none", () => {
+    expect(restoredSchedule(live, { schedule_type: "recurring", interval_ms: 60_000 }, NOW).args.run_at).toBeUndefined();
+    expect(restoredSchedule(live, { schedule_type: "event", run_at: NOW + 9 }, NOW).args.run_at).toBeUndefined();
   });
 });
 

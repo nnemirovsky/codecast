@@ -66,12 +66,18 @@ test("a plain edit that names a past time on a recurring schedule keeps the time
   expect(d.agentTasks.t1).toMatchObject({ schedule_type: "recurring", run_at: past, status: "scheduled" });
 });
 
-test("a restore starts nothing: a recurring one is armed an interval from now, a once time not ahead pauses a scheduled trigger, a paused one takes the time", () => {
+test("a restore starts nothing: a recurring one keeps a time ahead and takes its next slot after one that passed, a once time not ahead pauses a scheduled trigger, a paused one takes the time", () => {
   const now = Date.now();
   const past = now - 4 * 60_000;
   const recurring = world({ schedule_type: "once", run_at: AHEAD });
   applyTriggerEdit(recurring, "t1", { schedule_type: "recurring", interval_ms: 3_600_000, run_at: past }, true);
-  expect(recurring.agentTasks.t1.run_at).toBeGreaterThanOrEqual(now + 3_600_000);
+  expect(recurring.agentTasks.t1.run_at).toBe(past + 3_600_000); // the next slot of the old cadence
+  const kept = world({ schedule_type: "once", run_at: AHEAD });
+  applyTriggerEdit(kept, "t1", { schedule_type: "recurring", interval_ms: 3_600_000, run_at: AHEAD }, true);
+  expect(kept.agentTasks.t1.run_at).toBe(AHEAD); // a time still ahead comes back as it was
+  const unarmed = world({ schedule_type: "once", run_at: AHEAD });
+  applyTriggerEdit(unarmed, "t1", { schedule_type: "recurring", interval_ms: 3_600_000 }, true);
+  expect(unarmed.agentTasks.t1.run_at).toBeGreaterThanOrEqual(now + 3_600_000);
   const once = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
   applyTriggerEdit(once, "t1", { schedule_type: "once", run_at: past }, true);
   expect(once.agentTasks.t1).toMatchObject({ schedule_type: "once", run_at: past, status: "paused" });
@@ -121,4 +127,13 @@ test("a run time named with a cadence stated again is set as named, and an inter
   const time = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
   applyTriggerEdit(time, "t1", { run_at: AHEAD + 60_000 });
   expect(time.agentTasks.t1).toMatchObject({ interval_ms: DAY, run_at: AHEAD + 60_000 });
+});
+
+test("a restore that names no schedule (a title, an agent, a pin, a mode) leaves the time and the status alone", () => {
+  for (const t of [{ schedule_type: "once", run_at: AHEAD }, { schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD }, { schedule_type: "event" }, { status: "paused", schedule_type: "once", run_at: AHEAD }]) {
+    const d = world(t);
+    const before = { ...d.agentTasks.t1 };
+    runTriggerEdit(d, "t1", { title: "Back", agent_type: "claude", cc_account: "", mode: "apply", restore: true });
+    expect(d.agentTasks.t1).toMatchObject({ ...before, title: "Back" });
+  }
 });
