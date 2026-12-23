@@ -264,8 +264,9 @@ export const PIN_NEVER_FALLS_BACK = "The run was not started on another account:
  *  `could not read agent definition "x" (...)`, and it and the server write `agent definition "x" no longer exists`, and the
  *  refusals name it as `the definition "x" is read-only` or `the limits of the definition "x" cannot hold`.
  *  Matched by their form, never by a name the reader's row happens to know: an owner who points the trigger at another
- *  definition leaves the old name in older failure text. */
-const DEFINITION_NAMED = /definition "[^"]*"/;
+ *  definition leaves the old name in older failure text. The whole sentence is matched, not the word: a run that went
+ *  well and tells of a `definition "x"` in the code it read keeps its summary. */
+const DEFINITION_NAMED = /could not read agent definition "[^"]*"|agent definition "[^"]*" no longer exists|the definition "[^"]*" is read-only|the limits of the definition "[^"]*" cannot hold/;
 export const failureNamesDefinition = (summary: string | null | undefined): boolean => !!summary && DEFINITION_NAMED.test(summary);
 
 /** A failed run's summary as someone other than the trigger's owner reads it. A pin failure names the owner's account

@@ -268,6 +268,9 @@ describe("a failure that names an agent definition, as someone but the owner rea
   it("leaves another failure, and a bare mention of a definition, as they are", () => {
     expect(runSummaryForOthers("Failed: the run timed out")).toBe("Failed: the run timed out");
     expect(failureNamesDefinition("Failed: the definition is read-only")).toBe(false);
+    const wentWell = 'Checked the schema: the type definition "TriggerRow" is unused, and definition "x" was renamed';
+    expect(failureNamesDefinition(wentWell)).toBe(false);
+    expect(runSummaryForOthers(wentWell)).toBe(wentWell);
     expect(failureNamesDefinition(undefined)).toBe(false);
   });
 });
