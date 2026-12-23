@@ -117,7 +117,8 @@ test("a copy of a read-only audit keeps its definition, and a trigger that follo
   const sent = await created(await mount({ seedTask: audit }));
   expect(sent).toMatchObject({ agent_definition: "auditor" });
   expect(sent.agent_type).toBeUndefined();
-  const moved = await mount({ seedTask: audit });
+  // a copy of a read-only original starts read-only, which codex cannot hold: the move to codex is tried on one that could write
+  const moved = await mount({ seedTask: { ...audit, definition: { name: "auditor", agent: "claude", mode: "apply" } } });
   await moved.pickAgent("codex");
   expect(await created(moved)).toMatchObject({ agent_definition: "auditor", agent_type: "codex" });
   const own = await created(await mount({ seedTask: { ...audit, agent_type: "claude" } }));

@@ -136,6 +136,18 @@ test("a paused trigger whose cadence is edited says it stays paused, and an over
   expect(overdue.text()).not.toContain("next run");
 });
 
+test("a paused trigger set to now or to an event says it stays paused, and a live one says nothing", async () => {
+  const paused = await mount({ editTask: { ...base, status: "paused" } });
+  expect(paused.text()).not.toContain("stays paused");
+  for (const kind of ["now", "on event"]) {
+    await act(async () => paused.button(kind)!.click());
+    expect(paused.text()).toContain("stays paused until you resume");
+  }
+  const live = await mount({ editTask: base });
+  await act(async () => live.button("now")!.click());
+  expect(live.text()).not.toContain("stays paused");
+});
+
 test("undoing a read-only tick puts the mode back", async () => {
   const f = await mount({ editTask: base });
   await act(async () => f.box()!.click());
@@ -187,6 +199,28 @@ test("a second press while the first save is under way sends nothing", async () 
   expect(dispatched.filter(([a]) => a === "editTriggerChecked")).toHaveLength(1);
 });
 
+test("two presses in one batch on a plain edit send one edit", async () => {
+  const f = await mount({ editTask: base });
+  await f.type(titleOf(f), "Twice");
+  await act(async () => { const b = f.button("Save changes")!; b.click(); b.click(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  expect(dispatched.filter(([a]) => a === "editTrigger")).toHaveLength(1);
+});
+
+test("a save that answers after the form was replaced closes nothing", async () => {
+  let closed = 0;
+  const f = await mount({ editTask: { ...audit, cc_account: undefined } }, OWNER, () => closed++);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  (useInboxStore.getState() as any)._setDispatch(async (action: string, args: any[]) => { dispatched.push([action, args]); await gate; return true; });
+  await f.pickAgent("codex");
+  await act(async () => f.button("Save changes")!.click());
+  await act(async () => { await mounted.pop()!(); }); // another trigger's form took its place
+  release();
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  expect(closed).toBe(0);
+});
+
 test("typing while an awaited save is under way is kept, and the saved fields are not sent again", async () => {
   let closed = 0;
   const f = await mount({ editTask: { ...audit, cc_account: undefined } }, OWNER, () => closed++);
@@ -207,8 +241,24 @@ test("typing while an awaited save is under way is kept, and the saved fields ar
   expect(sentFields()).toEqual({ title: "Typed meanwhile" });
 });
 
+test("what a save sent is not sent again by the next one, even before the row shows it", async () => {
+  const f = await mount({ editTask: { ...audit, cc_account: undefined } }, OWNER);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  (useInboxStore.getState() as any)._setDispatch(async (action: string, args: any[]) => { dispatched.push([action, args]); await gate; return true; });
+  await f.pickAgent("codex");
+  await act(async () => f.button("Save changes")!.click());
+  await f.type(titleOf(f), "Typed meanwhile");
+  release();
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  (useInboxStore.getState() as any)._setDispatch(async (action: string, args: any[]) => { dispatched.push([action, args]); return true; });
+  await f.save();
+  expect(sentFields()).toEqual({ title: "Typed meanwhile" });
+});
+
 test("a redo of a once time that has passed by then pauses the trigger instead of running it, and says what went to the server", async () => {
   const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: Date.now() + 3_600_000 } });
+  await f.type(titleOf(f), "Soon"); // an edit of the time alone records no undo
   await f.type(cadenceOf(f), "1m");
   await f.save();
   const entry = getUndoHistory().items[0]!.id;

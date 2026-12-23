@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useMutation, useConvex } from "convex/react";
 import { api as _api } from "@codecast/convex/convex/_generated/api";
@@ -126,8 +126,8 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const isEdit = !!editTask;
   // A copy reads its definition as its maker's resolution finds it. A trigger that runs inside a session runs as no definition.
   const asRead = useMemo(() => editTask ? { ...editTask, definition: triggerDefinitionOf(editTask) } : seedTask && "viewer_definition" in seedTask ? { ...seedTask, definition: seedTask.viewer_definition ?? undefined, } : seedTask, [editTask, seedTask]);
-  // A copy of a trigger that runs as a read-only definition private to its owner starts read-only (the copy carries no definition, so nothing else sets it) and the person may untick it.
-  const init = useMemo(() => deriveInitial(!editTask && asRead?.definition_private_mode === "propose" ? { ...asRead, mode: "propose" } : asRead), [asRead, editTask]);
+  // A copy of a trigger whose runs could not write starts read-only, whatever the reason (the reason may not come with the copy), and the person may untick it.
+  const init = useMemo(() => deriveInitial(seedTask && !triggerRunCanWrite(seedTask) ? { ...asRead, mode: "propose" } : asRead), [asRead, seedTask]);
   // What a trigger runs (prompt, agent, read-only, checkout) is its owner's to
   // change; a teammate may still retitle and reschedule it.
   const viewerId = useTrackedStore([(s) => s.currentUser?._id]).currentUser?._id;
@@ -139,6 +139,8 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const liveEdits = useRef(edits); // what the person has typed now, read when a save that took a while answers
   liveEdits.current = edits;
   const pressed = useRef(false); // a second press before the first has re-rendered sends nothing
+  const alive = useRef(true); // a save that answers after another trigger's form replaced this one closes nothing
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const touch = <K extends keyof Touched>(k: K, value: Touched[K], same: boolean) => setEdits(({ [k]: _gone, ...rest }) => (same ? rest : { ...rest, [k]: value }));
   const { prompt, title, mode, agent, project, kind, duration, eventKey, scheduleTouched } = shownValues(init, edits);
   const setPrompt = (v: string) => touch("prompt", v, v === init.prompt);
@@ -211,7 +213,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   const needsDuration = kind === "in" || kind === "every";
   const valid = prompt.trim().length > 0 && (!needsDuration || parsed !== undefined) && !refusal;
 
-  const preview = needsDuration ? cadencePreview({ kind, parsed, touched: scheduleTouched, isEdit, status: source?.status, runAt: source?.run_at }) : null;
+  const preview = cadencePreview({ kind, parsed, touched: scheduleTouched, isEdit, status: source?.status, runAt: source?.run_at });
 
   const press = () => {
     if (!valid || submitting) return;
@@ -264,6 +266,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         toast.success(kind === "now" ? "Queued, runs within a minute" : "Trigger set");
       }
       // Typing that began after the press stays: the form keeps the fields that moved since and drops the ones it saved.
+      if (!alive.current) return;
       if (liveEdits.current === sent) onClose();
       else setEdits((now) => Object.fromEntries(Object.entries(now).filter(([k, v]) => sent[k as keyof Touched] !== v)));
     } catch (e) {
@@ -272,7 +275,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
       setRefusedBy({ reason, choice });
       toast.error(isEdit ? "Failed to save" : "Failed to set trigger", reason ? { description: reason } : undefined);
     } finally {
-      pressed.current = false;
+      setTimeout(() => { pressed.current = false; }); // a save with nothing to await ends inside the batch of its own press
       setSubmitting(false);
     }
   };
@@ -377,6 +380,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
             ))}
           </SelectBox>
         )}
+        {!needsDuration && preview && <span className="text-meta text-sol-text-dim">{preview}</span>}
       </FormRow>
       {hostedRoutine && <FormRow label="Then">{hostedModeChoice}</FormRow>}
       {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent}>{readOnlyBox}</AgentRow>}

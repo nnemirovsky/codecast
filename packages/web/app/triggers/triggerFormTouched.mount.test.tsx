@@ -214,6 +214,18 @@ test("a copy of a trigger whose definition is gone can leave the definition off,
   const copy = await mount({ seedTask: theirs }, mate);
   expect(copy.agent()).toBe("codex");
   expect(copy.text()).not.toContain("set by the definition");
+  // its runs could not write (its maker's definition is read-only), though the copier's own resolution would: the copy starts read-only, and the box is free
+  expect(copy.box()!.checked).toBe(true);
+  expect(copy.box()!.disabled).toBe(false);
+});
+
+test("a copy whose definition the copier has no reading of claims no definition's read-only, names none as gone, and still starts read-only", async () => {
+  const theirs = { ...audit, user_id: "users_other", definition: { name: "auditor", agent: "claude", mode: "propose" }, viewer_definition: null };
+  const copy = await mount({ seedTask: theirs }, mate);
+  expect(copy.text()).not.toContain("set by the definition");
+  expect(copy.text()).not.toContain("no longer exists");
+  expect(copy.box()!.checked).toBe(true);
+  expect(copy.box()!.disabled).toBe(false);
 });
 
 test("a trigger that runs inside a session shows no picker, says whose account it uses, and claims no read-only from a definition", async () => {
@@ -239,26 +251,29 @@ test("undoing a switch of agent puts back the agent that was absent and the pin 
   expect(f.row()).toMatchObject({ agent_type: "codex" });
   expect(f.row().cc_account).toBeUndefined();
   await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
-  expect(sentFields()).toEqual({ agent_type: "", cc_account: "work", restored_at: expect.any(Number) });
+  expect(sentFields()).toEqual({ agent_type: "", cc_account: "work", restore: true });
   expect(f.row().agent_type).toBeUndefined();
   expect(f.row().cc_account).toBe("work");
 });
 
-test("undoing the new time of a paused once trigger whose time had passed puts the old time back", async () => {
+// An edit that moves only a once trigger's time records no undo (run_at is ignored by the policy, as on main), so these edit the title too.
+test("undoing the new time of a paused once trigger whose time had passed puts the old time back and keeps it paused", async () => {
   const past = Date.now() - 3_600_000;
   const f = await mount({ editTask: { ...base, status: "paused", schedule_type: "once", interval_ms: undefined, run_at: past } });
+  await f.type(titleOf(f), "Later");
   await f.type(cadenceOf(f), "5d");
   await f.save();
   expect(f.row().run_at).toBeGreaterThan(Date.now() + 4 * 86_400_000);
   await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
-  expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: past });
+  expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: past, restore: true });
   expect(f.row().run_at).toBe(past);
   expect(f.row().status).toBe("paused");
 });
 
-test("undoing a new time of a once trigger whose old time has passed since pauses it, says nothing ran, and the row shows what the server will store", async () => {
+test("undoing a new time of a once trigger whose old time has passed since pauses it, and the row shows what the server will store", async () => {
   const soon = Date.now() + 5_000;
   const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: soon } });
+  await f.type(titleOf(f), "Later");
   await f.type(cadenceOf(f), "5d");
   await f.save();
   expect(f.row().run_at).toBeGreaterThan(soon + 86_400_000);
@@ -269,17 +284,18 @@ test("undoing a new time of a once trigger whose old time has passed since pause
     setSystemTime();
   }
   await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
-  expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: soon, restored_at: expect.any(Number) });
+  expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: soon, restore: true });
   expect(f.row()).toMatchObject({ schedule_type: "once", run_at: soon, status: "paused" });
 });
 
-test("undoing the edit of a once trigger that was already due leaves it due", async () => {
+test("undoing the edit of a once trigger that was already due pauses it: a restore never starts a run", async () => {
   const past = Date.now() - 3_600_000;
   const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: past } });
+  await f.type(titleOf(f), "Later");
   await f.type(cadenceOf(f), "5d");
   await f.save();
   await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
-  expect(f.row()).toMatchObject({ schedule_type: "once", run_at: past, status: "scheduled" });
+  expect(f.row()).toMatchObject({ schedule_type: "once", run_at: past, status: "paused" });
 });
 
 test("a control the person uses works when the row moved to the value it would have been set to", async () => {

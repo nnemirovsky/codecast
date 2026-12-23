@@ -70,11 +70,12 @@ export function shownValues(live: Initial, edits: Touched): Initial & { schedule
 }
 
 /** What the cadence field says will happen. A cadence left alone says what the row does as it is (its next run, or what Resume
- *  does), a paused trigger whose cadence is edited stays paused and says so, and one whose run time has passed is due, not
+ *  does), a paused trigger whose cadence is edited (or set to now or an event) stays paused and says so, and one whose run time has passed is due, not
  *  "next" at a time behind us. */
 export function cadencePreview(o: { kind: SchedKind; parsed: number | undefined; touched: boolean; isEdit: boolean; status?: string; runAt?: number; now?: number }): string | null {
   const { kind, parsed } = o;
   const now = o.now ?? Date.now();
+  if (kind === "now" || kind === "on") return o.isEdit && o.status === "paused" && o.touched ? "stays paused until you resume" : null;
   if (parsed === undefined) return "format: 30m, 2h, 1d";
   const paused = o.isEdit && o.status === "paused";
   const every = kind === "every" ? `every ${fmtDuration(parsed)}, ` : "";
