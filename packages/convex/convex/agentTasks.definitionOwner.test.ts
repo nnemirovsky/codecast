@@ -3,7 +3,7 @@
 // failed run's summary says, and a paused trigger an edit gave a cadence still waits an interval after it is resumed.
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { api } from "./_generated/api";
-import { failureForArmingSession } from "./lib/agentTaskPins";
+import { failureForArmingSession, readableDefinitions } from "./lib/agentTaskPins";
 import { TOKEN, pinWorld, taskOf } from "./pinWorld.testkit";
 
 setDefaultTimeout(60_000);
@@ -209,4 +209,12 @@ describe("the web's words", () => {
     // its time is not ahead: back on its old time and paused, never started by the undo
     expect(await w.row(live)).toMatchObject({ run_at: past, status: "paused" });
   });
+});
+
+test("a list of rows that name no definition reads nothing of the viewer's memberships", async () => {
+  let reads = 0;
+  const ctx = { db: { query: () => { reads++; throw new Error("no read expected"); }, get: () => { reads++; throw new Error("no read expected"); } } };
+  const found = await readableDefinitions(ctx, "users_viewer" as any, [{ user_id: "users_a" }, { user_id: "users_b", agent_definition: null }, undefined, null]);
+  expect(found.size).toBe(0);
+  expect(reads).toBe(0);
 });

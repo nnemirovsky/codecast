@@ -138,6 +138,7 @@ const sameDefinition = (a: RowDefinition | null | undefined, b: RowDefinition | 
  *  carry no user_id, an edit's snapshots). A definition private to its owner is not named to anyone else. */
 export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users">, rows: Array<{ user_id?: unknown; agent_definition?: string | null } | null | undefined>, ownerId?: Id<"users">): Promise<Map<string, DefinitionView>> {
   const found = new Map<string, DefinitionView>();
+  if (!rows.some((r) => r?.agent_definition)) return found; // no row names one: the viewer's memberships are not read
   const held = await heldKeysFor(ctx as any, viewerId);
   for (const r of rows) {
     const name = r?.agent_definition;
