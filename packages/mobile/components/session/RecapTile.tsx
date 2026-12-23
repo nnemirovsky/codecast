@@ -1,9 +1,11 @@
 // The phone's "Since you looked" tile, right under the "you stopped here" row
 // (web: components/conversation/RecapTile). It shares the web's whole read side:
-// recapDue says whether this visit gets a tile, useRecap holds the note (the
-// dwell, the retry, the stale rewrite, the cached store row, the dropped row),
-// useSessionWaiting lists what waits on the person from the session's own open
-// items, and recapTileView decides what is drawn. Only the drawing is native.
+// recapDue says whether this visit gets a tile, useRecap reads the note from the
+// store (the screen feeds and asks for it, hooks/useSessionVisit), useSessionWaiting
+// lists what waits on the person from the session's own open items, and
+// recapTileView decides what is drawn: one line while the note is written, a note
+// that lands waits for a press, a row that mounts with a note draws it open.
+// Only the drawing is native.
 // A bullet's chip is the Ask sheet's MsgChip inside a MsgJumpProvider, so a tap
 // scrolls the transcript the one way every surface does (hooks/useMessageJump).
 import { useState } from 'react';
@@ -22,9 +24,10 @@ import { useSessionWaiting } from '@codecast/web/hooks/useSessionWaiting';
 import type { QueueItem } from '@codecast/web/lib/decisionQueue';
 import { useInboxStore } from '@codecast/web/store/inboxStore';
 import { recapDue } from '@codecast/web/lib/recapSetting';
-import { recapTileView } from '@codecast/web/lib/recapTileView';
+import { noteKind, recapTileView, type RecapAtMount } from '@codecast/web/lib/recapTileView';
 import { newCountLabel, type StoppedHere } from '@codecast/web/lib/stoppedHere';
 import { MsgChip, MsgJumpProvider } from './MsgChip';
+import { RecapPulse } from './RecapPulse';
 
 type Props = {
   conversationId: string;
@@ -45,38 +48,63 @@ export function RecapTile(props: Props) {
 
 function RecapBody({ conversationId, visit, onJump, onOpenPrompt, open, setOpen }: Props & { open: boolean; setOpen: (open: boolean) => void }) {
   const Theme = useTheme();
-  const recap = useRecap(conversationId, visit.until, open);
+  const recap = useRecap(conversationId, visit.until);
   const waiting = useSessionWaiting(conversationId);
-  // A press on the header keeps the tile: an empty note that goes away by itself must not take what was just pressed with it.
-  const [pressed, setPressed] = useState(false);
-  const view = recapTileView(recap, waiting.length, open, pressed);
+  // A note that was not there when this row mounted waits for a press (recapTileView).
+  const [revealed, setRevealed] = useState(false);
+  const [atMount] = useState<RecapAtMount>(() => ({ note: noteKind(recap), waiting: waiting.length }));
+  const view = recapTileView({ recap, waiting: waiting.length, open, revealed, atMount });
   if (!view.visible) return null;
   const count = newCountLabel(visit);
+  const press = () => {
+    void Haptics.selectionAsync().catch(() => {});
+    if (view.press === 'reveal') {
+      setRevealed(true);
+      if (!open) setOpen(true);
+    } else if (view.press) setOpen(view.press === 'unfold');
+  };
+  const status = view.status && { writing: 'Writing', ready: 'Note ready', empty: 'Nothing new', failed: 'No note' }[view.status];
+  // The header's own corners are the card's less its border, so a pressed fill never squares them off.
+  const corners = view.body ? styles.headerOpen : styles.headerClosed;
+  const content = (
+    <>
+      <View style={styles.chevron}>{view.press ? <Feather name={view.expanded ? 'chevron-down' : 'chevron-right'} size={14} color={Theme.textMuted} /> : null}</View>
+      <Text style={styles.title} numberOfLines={1}>Since you looked</Text>
+      {count ? <Text style={styles.count} numberOfLines={1}>{`${count} new`}</Text> : null}
+      {status ? (
+        <View style={styles.status} testID="recap-status" accessibilityLiveRegion="polite">
+          {view.status === 'writing' ? <RecapPulse /> : null}
+          <Text style={[styles.meta, view.status === 'ready' && { color: Theme.cyan }]} numberOfLines={1}>{status}</Text>
+        </View>
+      ) : null}
+      {waiting.length > 0 ? (
+        <View style={styles.waitingPill} testID="recap-waiting-count"><Text style={styles.waitingText}>{`${waiting.length} waiting`}</Text></View>
+      ) : null}
+    </>
+  );
   return (
     <View style={styles.tile} testID="recap-tile">
-      <Pressable
-        onPress={() => { void Haptics.selectionAsync().catch(() => {}); setPressed(true); setOpen(!open); }}
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        accessibilityLabel="Since you looked"
-        style={styles.header}
-      >
-        <Feather name={open ? 'chevron-down' : 'chevron-right'} size={14} color={Theme.textMuted} />
-        <Text style={styles.title}>Since you looked</Text>
-        {count ? <Text style={styles.meta}>{`${count} new`}</Text> : null}
-        {waiting.length > 0 ? (
-          <View style={styles.waitingPill} testID="recap-waiting-count"><Text style={styles.waitingText}>{`${waiting.length} waiting`}</Text></View>
-        ) : null}
-      </Pressable>
+      {view.press ? (
+        <Pressable
+          onPress={press}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: view.expanded }}
+          accessibilityLabel="Since you looked"
+          style={({ pressed }) => [styles.header, corners, pressed && styles.headerPressed]}
+        >
+          {content}
+        </Pressable>
+      ) : (
+        <View style={[styles.header, corners]} testID="recap-header">{content}</View>
+      )}
       {view.body ? (
         <MsgJumpProvider onJump={onJump}>
           <View style={styles.body}>
-            {waiting.length > 0 ? (
+            {view.waitingGroup ? (
               <Group title="Waiting on you">
                 {waiting.map((item) => <WaitingRow key={item.key} item={item} onOpenPrompt={onOpenPrompt} />)}
               </Group>
             ) : null}
-            {view.skeleton ? <Skeleton /> : null}
             {view.did.length > 0 ? <Group title="What the agent did">{view.did.map((b, i) => <Bullet key={i} bullet={b} />)}</Group> : null}
             {view.changed.length > 0 ? <Group title="What changed">{view.changed.map((b, i) => <Bullet key={i} bullet={b} />)}</Group> : null}
           </View>
@@ -91,15 +119,6 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
     <View style={styles.group} accessibilityLabel={title}>
       <Text style={styles.groupTitle}>{title.toUpperCase()}</Text>
       {children}
-    </View>
-  );
-}
-
-function Skeleton() {
-  return (
-    <View style={styles.skeleton} testID="recap-loading" accessibilityLabel="Loading">
-      <View style={[styles.bar, { width: '75%' }]} />
-      <View style={[styles.bar, { width: '50%' }]} />
     </View>
   );
 }
@@ -134,8 +153,14 @@ function WaitingRow({ item, onOpenPrompt }: { item: QueueItem; onOpenPrompt: () 
 
 const styles = themedStyles((Theme) => StyleSheet.create({
   tile: { marginHorizontal: 12, marginBottom: 12, backgroundColor: Theme.card, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: Theme.borderLight },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingVertical: 10 },
-  title: { fontSize: 14, fontWeight: '600', color: Theme.text },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 40, paddingHorizontal: 12, paddingVertical: 10 },
+  headerOpen: { borderTopLeftRadius: 9, borderTopRightRadius: 9 },
+  headerClosed: { borderRadius: 9 },
+  headerPressed: { backgroundColor: Theme.borderLight },
+  chevron: { width: 14, height: 14 },
+  status: { flexShrink: 1, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  title: { fontSize: 14, fontWeight: '600', color: Theme.text, flexShrink: 0 },
+  count: { fontSize: 12, color: Theme.textMuted, flexShrink: 0 },
   meta: { fontSize: 12, color: Theme.textMuted },
   waitingPill: { marginLeft: 'auto', backgroundColor: Theme.orange + '26', borderRadius: 10, paddingHorizontal: 8, paddingVertical: 1 },
   waitingText: { fontSize: 12, color: Theme.orange },
@@ -143,8 +168,6 @@ const styles = themedStyles((Theme) => StyleSheet.create({
   group: { gap: 8 },
   groupTitle: { fontSize: 11, letterSpacing: 0.6, color: Theme.textMuted },
   bullet: { fontSize: 14, lineHeight: 20, color: Theme.text },
-  skeleton: { gap: 8 },
-  bar: { height: 12, borderRadius: 4, backgroundColor: Theme.borderLight },
   prompt: { gap: 8 },
   promptText: { fontSize: 14, lineHeight: 20, fontWeight: '500', color: Theme.text },
   open: { alignSelf: 'flex-start', borderWidth: 1, borderColor: Theme.borderLight, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7 },
