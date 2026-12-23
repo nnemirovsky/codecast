@@ -198,7 +198,7 @@ export default function TriggerDetailPage() {
   // shared review, and only the review's confirm acts. Pause and cancel stay
   // one press.
   const [reviewing, setReviewing] = useState<null | "runNow" | "resume" | "reactivate">(null);
-  const [editing, setEditing] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null); // the trigger whose form is open: another trigger's page has none open
   const runCost = useRunCost(null);
   const modern = useIsModernStyle();
 
@@ -240,6 +240,7 @@ export default function TriggerDetailPage() {
   }
 
   const t = trigger;
+  const editing = editingId === t._id;
   // Verbs follow view access: whoever can see this page can manage the
   // trigger (founder decision 2026-08-30). The "runs as X" chip stays as
   // provenance for foreign triggers.
@@ -430,7 +431,7 @@ export default function TriggerDetailPage() {
                 {isEditable && (
                   <ShortcutTooltip label="Edit the prompt or cadence">
                     <button
-                      onClick={() => setEditing((v) => !v)}
+                      onClick={() => setEditingId(editing ? null : t._id)}
                       aria-expanded={editing}
                       className={`${verbBtn} border-sol-border/50 text-sol-text-dim hover:bg-sol-bg-alt/60 ${editing ? "bg-sol-bg-alt/60 text-sol-text" : ""}`}
                     >
@@ -444,7 +445,7 @@ export default function TriggerDetailPage() {
             {/* The edit form, here on the trigger's own page. */}
             {editing && isEditable && (
               <div className="mt-4">
-                <TriggerForm editTask={t} onClose={() => setEditing(false)} />
+                <TriggerForm key={t._id} editTask={t} onClose={() => setEditingId(null)} />
               </div>
             )}
 
