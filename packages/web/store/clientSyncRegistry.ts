@@ -890,6 +890,8 @@ export const CLIENT_SYNC_REGISTRY = {
     persistence: { kind: "collection", key: "agentTasks" },
     hydration: { phase: "deferred" },
     localFirst: true,
+    // The draft arms run_at from its own clock and the server may snap it (a hosted trigger), so a lock on it would hold the draft's value for days.
+    unprotectedFields: ["run_at"],
     // A project's new source paints a stub keyed by its client_key; the server row carrying it supersedes it.
     sync: { altKey: "client_key" },
     feeds: ["agentTasks.webList"],
