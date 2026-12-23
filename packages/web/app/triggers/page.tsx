@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useMutation, useConvex } from "convex/react";
 import { api as _api } from "@codecast/convex/convex/_generated/api";
@@ -140,7 +140,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
   liveEdits.current = edits;
   const pressed = useRef(false); // a second press before the first has re-rendered sends nothing
   const alive = useRef(true); // a save that answers after another trigger's form replaced this one closes nothing
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useMountEffect(() => { alive.current = true; return () => { alive.current = false; }; });
   const touch = <K extends keyof Touched>(k: K, value: Touched[K], same: boolean) => setEdits(({ [k]: _gone, ...rest }) => (same ? rest : { ...rest, [k]: value }));
   const { prompt, title, mode, agent, project, kind, duration, eventKey, scheduleTouched } = shownValues(init, edits);
   const setPrompt = (v: string) => touch("prompt", v, v === init.prompt);
