@@ -99,7 +99,7 @@ describe("another run's worktree holding the branch (ct-98893)", () => {
   test("an ended run's clean worktree is released, the branch left as it was, and the branch checks out again", async () => {
     await runTreeOn(OTHER);
     const tip = git(repo, "rev-parse", BRANCH);
-    const notice = await quiet(() => claimRunBranch(repo, "change-ct-3", BRANCH, { task: "ct-3", rewrites: false, live: live(), now: later() }));
+    const notice = await quiet(() => claimRunBranch(repo, "change-ct-3", BRANCH, { task: "ct-3", rewrites: false, live: live(), now: later(), processes: async () => [] }));
     expect(notice).toBe(`Released worktree ${OTHER}, which an ended run left holding ${BRANCH}`);
     expect(fs.existsSync(treeOf(OTHER))).toBe(false);
     expect(git(repo, "rev-parse", BRANCH)).toBe(tip);
@@ -199,10 +199,11 @@ describe("another run's worktree holding the branch (ct-98893)", () => {
 
   test("a freeze over foreign commits refuses before releasing the worktree that holds them", async () => {
     await runTreeOn(OTHER);
-    await expect(claimRunBranch(repo, OURS, BRANCH, { task: "ct-1", rewrites: true, live: live(), now: later() }))
+    // Nothing works in the tree. A real scan on a loaded machine could not be read, and refused on that instead.
+    await expect(claimRunBranch(repo, OURS, BRANCH, { task: "ct-1", rewrites: true, live: live(), now: later(), processes: async () => [] }))
       .rejects.toThrow(`${BRANCH} holds commits no run of ct-1 froze`);
     expect(fs.existsSync(treeOf(OTHER))).toBe(true);
-  });
+  }, 60_000);
 
   test("a worktree whose directory is gone holds nothing: it is pruned and the branch is free", async () => {
     git(repo, "worktree", "add", "-q", path.join(repo, "gone"), BRANCH);
