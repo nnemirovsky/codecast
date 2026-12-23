@@ -3,6 +3,7 @@
 // failed run's summary says, and a paused trigger an edit gave a cadence still waits an interval after it is resumed.
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { api } from "./_generated/api";
+import { failureForArmingSession } from "./lib/agentTaskPins";
 import { TOKEN, pinWorld, taskOf } from "./pinWorld.testkit";
 
 setDefaultTimeout(60_000);
@@ -57,6 +58,17 @@ describe("two definitions of one name", () => {
     expect(mate.definition).toBeUndefined(); // the owner's is private: the team's of that name is not the one that runs
     expect(mate.agent_definition).toBeUndefined();
     expect(mate.definition_private).toBe(true);
+    expect(mate.definition_private_mode).toBe("apply"); // the owner's mode, told without the name
+  });
+
+  test("a teammate is told a private definition makes the run read-only, and not which definition", async () => {
+    const { w, def, task } = await world();
+    await def(`user:${w.ids.user}`, "secretdef", { agent: "claude", mode: "propose" });
+    const id = await task({ agent_definition: "secretdef", agent_type: undefined, mode: "apply" });
+    const mate: any = await w.asMate.query(api.agentTasks.webGet, { id });
+    expect(mate).toMatchObject({ definition_private: true, definition_private_mode: "propose" });
+    expect(JSON.stringify(mate)).not.toContain("secretdef");
+    expect(((await w.as.query(api.agentTasks.webGet, { id })) as any).definition_private_mode).toBeUndefined();
   });
 
   test("a teammate's own definition of that name is not what the owner's trigger runs as", async () => {
@@ -78,6 +90,17 @@ describe("two definitions of one name", () => {
     expect(mate.viewer_definition).toMatchObject({ name: "audit", agent: "codex", mode: "apply" });
     const owner: any = await w.as.query(api.agentTasks.webGet, { id });
     expect(owner.viewer_definition).toBeUndefined();
+  });
+});
+
+describe("a copy that reads the name as its maker does", () => {
+  test("says nothing of a definition of its own when it is the same one", async () => {
+    const { w, team, def, task } = await world();
+    await def(`team:${team}`, "audit", { agent: "claude", mode: "propose" });
+    const id = await task({ agent_definition: "audit", agent_type: undefined });
+    const mate: any = await w.asMate.query(api.agentTasks.webGet, { id });
+    expect(mate.definition).toMatchObject({ name: "audit", mode: "propose" });
+    expect("viewer_definition" in mate).toBe(false);
   });
 });
 
@@ -103,13 +126,31 @@ describe("what a teammate can learn of a pin or a definition", () => {
     expect(said).not.toContain("secretdef");
   });
 
-  test("a failed run's summary does not name a definition the reader cannot read, and the owner's still does", async () => {
+  test("a failed run's summary names no definition to anyone but the owner, even one the trigger no longer names", async () => {
     const { w, task } = await world();
-    const id = await task({ agent_definition: "secretdef", agent_type: "codex", last_run_failed: true, last_run_summary: 'Failed: codex runs cannot be fenced read-only and the definition "secretdef" is read-only: run it as claude' });
-    const mate: any = await w.asMate.query(api.agentTasks.webGet, { id });
-    expect(mate.last_run_summary).toContain("read-only");
-    expect(mate.last_run_summary).not.toContain("secretdef");
-    expect(((await w.as.query(api.agentTasks.webGet, { id })) as any).last_run_summary).toContain("secretdef");
+    const said = [
+      'Failed: codex runs cannot be fenced read-only and the definition "secretdef" is read-only: run it as claude',
+      'Failed: agent definition "olddef" no longer exists. Restore it, or point the trigger at another with cast trigger update',
+    ];
+    for (const [i, summary] of said.entries()) {
+      // the trigger now names another definition, so the name in its older failure is known to no row
+      const id = await task({ agent_definition: "secretdef", agent_type: "codex", last_run_failed: true, last_run_summary: summary, short_id: `tr-${i + 1}` });
+      await w.t.run((ctx: any) => ctx.db.patch(id, { agent_definition: "other" }));
+      const mate: any = await w.asMate.query(api.agentTasks.webGet, { id });
+      expect(mate.last_run_summary).toContain("agent definition this trigger names was not available");
+      expect(mate.last_run_summary).not.toMatch(/secretdef|olddef/);
+      expect(((await w.as.query(api.agentTasks.webGet, { id })) as any).last_run_summary).toBe(summary);
+    }
+  });
+});
+
+describe("the session a trigger arms from, which a team may read", () => {
+  test("is told a definition or a pin was not available, never which", () => {
+    const gone = failureForArmingSession({ cc_account: undefined, claude_profile: undefined }, 'agent definition "secretdef" no longer exists. Restore it');
+    expect(gone).toBe("the agent definition this trigger names was not available");
+    expect(failureForArmingSession({ cc_account: "work" }, "boom on work")).toBe("the account or profile this trigger is pinned to was not available");
+    expect(failureForArmingSession({}, "tmux is not installed")).toBe("tmux is not installed");
+    expect(failureForArmingSession({}, undefined)).toBeUndefined();
   });
 });
 
@@ -132,6 +173,18 @@ describe("the web's words", () => {
     expect((await w.row(bare)).agent_type).toBe("claude");
   });
 
+  test("an empty agent sent with a definition decides on the definition the row will have, not the one it had", async () => {
+    const { w, def, task } = await world();
+    await def(`user:${w.ids.user}`, "d", { mode: "apply" });
+    const plain = await task({ agent_type: "codex", short_id: "tr-1" });
+    const named = await task({ agent_type: "codex", agent_definition: "d", short_id: "tr-2" });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: plain, agent_type: "", agent_definition: "d" });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: named, agent_type: "", agent_definition: "" });
+    expect(await w.row(plain)).toMatchObject({ agent_definition: "d" });
+    expect((await w.row(plain)).agent_type).toBeUndefined();
+    expect((await w.row(named)).agent_type).toBe("claude");
+  });
+
   test("a switch to codex and its undo put the account back with an agent that is absent again", async () => {
     const { w, def, task } = await world();
     await def(`user:${w.ids.user}`, "d", { mode: "apply" });
@@ -142,12 +195,17 @@ describe("the web's words", () => {
     expect((await w.row(id)).agent_type).toBeUndefined();
   });
 
-  test("a once trigger whose time passed goes back to it when its edit is undone", async () => {
+  test("a paused once trigger whose time passed goes back to it when its edit is undone, and a scheduled one is not made due", async () => {
     const { w, task } = await world();
     const past = Date.now() - 3_600_000;
-    const id = await task({ schedule_type: "once", interval_ms: undefined, run_at: past });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: id, schedule_type: "once", run_at: Date.now() + 5 * DAY });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: id, schedule_type: "once", run_at: past });
-    expect((await w.row(id)).run_at).toBe(past);
+    const paused = await task({ status: "paused", schedule_type: "once", interval_ms: undefined, run_at: past });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: Date.now() + 5 * DAY });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: past });
+    expect((await w.row(paused)).run_at).toBe(past);
+    const live = await task({ schedule_type: "once", interval_ms: undefined, run_at: past, short_id: "tr-2" });
+    const later = Date.now() + 5 * DAY;
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: later });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: past });
+    expect((await w.row(live)).run_at).toBe(later);
   });
 });

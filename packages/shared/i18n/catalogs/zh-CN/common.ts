@@ -88,6 +88,7 @@ export const commonZhCN: Record<string, string> = {
   "A definition private to its owner, which does not come with the copy: it may change things": "仅其所有者可见的定义，不会随副本复制：副本可能会更改内容",
   "Its session's own account": "使用其会话自己的账户",
   "read-only: set by the definition {name}": "只读：由定义 {name} 设定",
+  "read-only: set by its definition": "只读：由其定义设定",
   "The definition sets this, and only it can change it": "这由定义设定，只有定义能更改",
   "read-only: claude only": "只读：仅限 claude",
   "read-only: report, don't change anything": "只读：只汇报，不做任何更改",

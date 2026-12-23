@@ -46,7 +46,7 @@ function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record
     out.schedule_type = prior.schedule_type;
     if (prior.schedule_type === "recurring") out.interval_ms = prior.interval_ms;
     if (prior.schedule_type === "event") out.event_filter = prior.event_filter;
-    // The run time it had, a lapsed one too: a once trigger edited after its time passed goes back to it.
+    // The run time it had. One that has passed by the time the undo or a redo is applied is the server's to judge (unlapsedSchedule): it never starts a run.
     if (prior.schedule_type !== "event" && typeof prior.run_at === "number") out.run_at = prior.run_at;
   }
   return out;

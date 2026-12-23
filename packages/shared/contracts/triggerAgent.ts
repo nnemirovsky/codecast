@@ -184,16 +184,28 @@ export function triggerSessionBound(t: { hosted_home?: boolean | null; originati
   return !t.hosted_home && (!!t.originating_conversation_id || !!t.role_id || (!!t.project_id && !t.project_spawn));
 }
 
-/** Whether a trigger's run can change things: the one answer for the form, the confirm sheet, the list, the trigger's page
- *  and the phone. A run is read-only when the trigger says so or the definition it runs as does (`definition.mode`). A
- *  session-bound trigger runs as no definition: only its own mode speaks, which its turn is told (triggerFrame). */
-export function triggerRunCanWrite(t: { mode?: string | null; definition?: { mode?: string | null } | null; hosted_home?: boolean | null; originating_conversation_id?: unknown; role_id?: unknown; project_id?: unknown; project_spawn?: boolean | null }): boolean {
-  return t.mode === "apply" && (triggerSessionBound(t) || t.definition?.mode !== "propose");
+type SessionFields = { hosted_home?: boolean | null; originating_conversation_id?: unknown; role_id?: unknown; project_id?: unknown; project_spawn?: boolean | null };
+
+/** The definition a trigger's runs follow, as the row carries it. A session-bound trigger runs as no definition: its turn
+ *  is the session's own (the agent, the account, the permissions), so what a definition names or limits does not reach it. */
+export function triggerDefinitionOf<D>(t: SessionFields & { definition?: D | null }): D | undefined {
+  return triggerSessionBound(t) ? undefined : t.definition ?? undefined;
 }
 
-/** The agent a trigger's runs land on: the one it names, else the one its definition names. */
-export function triggerAgentOf(t: { agent_type?: string | null; definition?: { agent?: string | null } | null }): string | undefined {
-  return t.agent_type || t.definition?.agent || undefined;
+/** Whether a trigger's run can change things: the one answer for the form, the confirm sheet, the list, the trigger's page
+ *  and the phone. A spawned run is read-only when the trigger says so or the definition it runs as does. A session-bound
+ *  trigger is a turn of its session: the trigger's mode governs spawned runs only (triggerFrame gives a turn the same frame
+ *  either way), so such a run can write. */
+export function triggerRunCanWrite(t: SessionFields & { mode?: string | null; definition?: { mode?: string | null } | null; definition_private_mode?: string | null }): boolean {
+  if (triggerSessionBound(t)) return true;
+  // A definition private to its owner reaches a teammate's row as its mode alone (`definition_private_mode`): what a run does shows in what it does, its name does not.
+  return t.mode === "apply" && t.definition?.mode !== "propose" && t.definition_private_mode !== "propose";
+}
+
+/** The agent a trigger's runs land on: the one it names, else the one its definition names (a session-bound trigger
+ *  follows no definition). */
+export function triggerAgentOf(t: SessionFields & { agent_type?: string | null; definition?: { agent?: string | null } | null }): string | undefined {
+  return t.agent_type || triggerDefinitionOf(t)?.agent || undefined;
 }
 
 /** The pin a trigger's runs launch on, as a short phrase: "account work", "profile claude-go", or undefined. */
@@ -227,28 +239,46 @@ export function scheduleRestated(
   return args.schedule_type === "recurring" ? args.interval_ms === task.interval_ms : args.schedule_type === "once";
 }
 
+/** A web edit's schedule fields without a time that is already past. An edit made from an undo or a redo can carry
+ *  a run time that has passed by the time it is applied (an hourly trigger due in 2 minutes, set to daily, undone
+ *  4 minutes later), and the server stores a past time as due: the edit would start a run nobody asked for.
+ *  A recurring schedule drops the time (the server arms it one interval from now). A once trigger that is scheduled
+ *  keeps the schedule it has, since the only thing a past time can mean for it is "now". A paused one takes the
+ *  time as named: nothing runs until someone resumes it. */
+export function unlapsedSchedule<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null; event_filter?: unknown }>(
+  task: { status?: string | null; schedule_type: string },
+  args: A,
+  now: number = Date.now(),
+): A {
+  if (typeof args.run_at !== "number" || args.run_at > now) return args;
+  const kind = args.schedule_type ?? task.schedule_type;
+  if (kind === "recurring") return { ...args, run_at: undefined };
+  if (kind === "once" && task.status === "scheduled") return { ...args, schedule_type: undefined, interval_ms: undefined, run_at: undefined, event_filter: undefined };
+  return args;
+}
+
 /** The sentence a pin the machine cannot honor fails a run with. */
 export const PIN_NEVER_FALLS_BACK = "The run was not started on another account: a pin is a choice about who pays";
 
+/** The failure words that name an agent definition, with any name between the quotes: the daemon writes
+ *  `could not read agent definition "x" (...)`, and it and the server write `agent definition "x" no longer exists`, and the
+ *  refusals name it as `the definition "x" is read-only` or `the limits of the definition "x" cannot hold`.
+ *  Matched by their form, never by a name the reader's row happens to know: an owner who points the trigger at another
+ *  definition leaves the old name in older failure text. */
+const DEFINITION_NAMED = /definition "[^"]*"/;
+export const failureNamesDefinition = (summary: string | null | undefined): boolean => !!summary && DEFINITION_NAMED.test(summary);
+
 /** A failed run's summary as someone other than the trigger's owner reads it. A pin failure names the owner's account
- *  or profile (and lists the accounts they have saved), which is theirs to know, so those summaries say only that the pin
- *  was not available. Any other summary is returned as it is. */
+ *  or profile (and lists the accounts they have saved), and a definition failure names a definition, which is theirs to
+ *  know, so those summaries say only that the pin or the definition was not available. Any other summary is returned as it is. */
 export function runSummaryForOthers(summary: string | null | undefined, pins: { cc_account?: string | null; claude_profile?: string | null } = {}): string | undefined {
   if (!summary) return summary ?? undefined;
   const names = [pins.cc_account, pins.claude_profile].filter((n): n is string => !!n);
   if (summary.includes(PIN_NEVER_FALLS_BACK) || summary.includes("(saved: ") || names.some((n) => summary.includes(n))) {
     return "Failed: the run was not started because the account or profile this trigger is pinned to was not available. Only the trigger's owner sees which";
   }
+  if (failureNamesDefinition(summary)) return "Failed: the run was not started because the agent definition this trigger names was not available. Only the trigger's owner sees which";
   return summary;
-}
-
-/** A failed run's summary with the name of an agent definition the reader cannot read taken out: the daemon's words name
- *  it (`agent definition "x" no longer exists`), and the name is its owner's to tell. */
-export function scrubDefinitionName(summary: string, name: string): string {
-  const bare = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return summary
-    .replace(new RegExp(`definition "${bare}"`, "g"), "definition (private to its owner)")
-    .replace(new RegExp(`(?<![\\w.-])${bare}(?![\\w.-])`, "g"), "a private definition");
 }
 
 /** Why a run whose agent definition is gone does not start: it may be what made the run read-only. The daemon words its

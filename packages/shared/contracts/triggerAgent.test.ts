@@ -10,10 +10,14 @@ import {
   triggerClientOf,
   triggerNeedsNewDaemon,
   scheduleRestated,
-  scrubDefinitionName,
+  unlapsedSchedule,
+  failureNamesDefinition,
+  definitionGoneReason,
+  runSummaryForOthers,
   triggerRunCanWrite,
   triggerSessionBound,
   triggerAgentOf,
+  triggerDefinitionOf,
 } from "./triggerAgent";
 
 describe("trigger client support", () => {
@@ -194,6 +198,29 @@ describe("scheduleRestated", () => {
   });
 });
 
+describe("unlapsedSchedule", () => {
+  const NOW = 1_000_000;
+  const live = { status: "scheduled", schedule_type: "recurring" };
+  it("leaves a time that is ahead, and an edit that names none, as they are", () => {
+    const ahead = { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW + 1 };
+    expect(unlapsedSchedule(live, ahead, NOW)).toBe(ahead);
+    const none = { title: "x" } as { schedule_type?: string; run_at?: number };
+    expect(unlapsedSchedule(live, none, NOW)).toBe(none);
+  });
+  it("drops a past time from a recurring schedule, whether it is named or the trigger's own kind", () => {
+    expect(unlapsedSchedule(live, { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW }, NOW)).toEqual({ schedule_type: "recurring", interval_ms: 60_000, run_at: undefined });
+    expect(unlapsedSchedule(live, { interval_ms: 60_000, run_at: NOW - 5 }, NOW).run_at).toBeUndefined();
+  });
+  it("leaves a scheduled once trigger's schedule alone, since a past time can only mean now", () => {
+    const out = unlapsedSchedule({ status: "scheduled", schedule_type: "once" }, { schedule_type: "once", run_at: NOW - 5 }, NOW);
+    expect(out).toMatchObject({ schedule_type: undefined, run_at: undefined });
+  });
+  it("lets a paused once trigger take the past time: nothing runs until someone resumes it", () => {
+    const args = { schedule_type: "once", run_at: NOW - 5 };
+    expect(unlapsedSchedule({ status: "paused", schedule_type: "once" }, args, NOW)).toBe(args);
+  });
+});
+
 describe("what a run can do", () => {
   it("is read-only when the trigger says so or its definition does, and writes only when neither does", () => {
     expect(triggerRunCanWrite({ mode: "apply" })).toBe(true);
@@ -201,30 +228,46 @@ describe("what a run can do", () => {
     expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "propose" } })).toBe(false);
     expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "apply" } })).toBe(true);
     expect(triggerRunCanWrite({})).toBe(false);
+    expect(triggerRunCanWrite({ mode: "apply", definition_private_mode: "propose" })).toBe(false); // a private definition, told as its mode alone
+    expect(triggerRunCanWrite({ mode: "apply", definition_private_mode: "apply" })).toBe(true);
   });
-  it("takes only the trigger's own mode for one that runs inside a session, and a hosted routine's home is not one", () => {
+  it("lets a trigger that runs inside a session write whatever its mode says, and a hosted routine's home is not one", () => {
     expect(triggerSessionBound({ originating_conversation_id: "c" })).toBe(true);
     expect(triggerSessionBound({ role_id: "r" })).toBe(true);
     expect(triggerSessionBound({ project_id: "p" })).toBe(true);
     expect(triggerSessionBound({ project_id: "p", project_spawn: true })).toBe(false);
     expect(triggerSessionBound({ hosted_home: true, originating_conversation_id: "c" })).toBe(false);
     expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "propose" }, originating_conversation_id: "c" })).toBe(true);
-    expect(triggerRunCanWrite({ mode: "propose", originating_conversation_id: "c" })).toBe(false);
+    expect(triggerRunCanWrite({ mode: "propose", originating_conversation_id: "c" })).toBe(true);
     expect(triggerRunCanWrite({ mode: "propose", hosted_home: true, originating_conversation_id: "c" })).toBe(false);
   });
   it("runs on the agent the trigger names, else the one its definition names", () => {
     expect(triggerAgentOf({ agent_type: "codex", definition: { agent: "claude" } })).toBe("codex");
     expect(triggerAgentOf({ definition: { agent: "opencode" } })).toBe("opencode");
     expect(triggerAgentOf({})).toBeUndefined();
+    expect(triggerAgentOf({ definition: { agent: "opencode" }, originating_conversation_id: "c" })).toBeUndefined();
+    expect(triggerDefinitionOf({ definition: { mode: "propose" }, role_id: "r" })).toBeUndefined();
+    expect(triggerDefinitionOf({ definition: { mode: "propose" } })).toEqual({ mode: "propose" });
   });
 });
 
-describe("scrubDefinitionName", () => {
-  it("takes the name out of the daemon's words, quoted or not, and leaves other summaries alone", () => {
-    const said = scrubDefinitionName('Failed: the definition "secret.def" is read-only: agent definition "secret.def" no longer exists, as secret.def', "secret.def");
-    expect(said).not.toContain("secret.def");
-    expect(said).toContain("read-only");
-    expect(said).toContain("definition (private to its owner) is read-only");
-    expect(scrubDefinitionName("Failed: the run timed out", "secret.def")).toBe("Failed: the run timed out");
+describe("a failure that names an agent definition, as someone but the owner reads it", () => {
+  const WORDS = 'could not read agent definition "secret.def" (offline), so the run did not start without it';
+  it("is worded without the name whatever the name is and whichever sentence names it", () => {
+    for (const name of ["secret.def", "a b", "x+y(z)", "[a-z]*", "$1"]) {
+      for (const said of [`Failed: ${definitionGoneReason(name)}`, `Failed: codex runs cannot be read-only and the definition "${name}" is read-only`, `Failed: pi takes no tool denylist, so the limits of the definition "${name}" cannot hold`, `Failed: could not read agent definition "${name}" (boom ${name}), so the run did not start without it`]) {
+        expect(failureNamesDefinition(said)).toBe(true);
+        const out = runSummaryForOthers(said)!;
+        expect(out).not.toContain(name);
+        expect(out).toContain("agent definition this trigger names was not available");
+        expect(out).not.toContain("read-only");
+      }
+    }
+    expect(runSummaryForOthers(WORDS)).not.toContain("secret.def");
+  });
+  it("leaves another failure, and a bare mention of a definition, as they are", () => {
+    expect(runSummaryForOthers("Failed: the run timed out")).toBe("Failed: the run timed out");
+    expect(failureNamesDefinition("Failed: the definition is read-only")).toBe(false);
+    expect(failureNamesDefinition(undefined)).toBe(false);
   });
 });

@@ -3,7 +3,7 @@
 // about who pays, so a run never starts on another account because a machine could not read it.
 import { v } from "convex/values";
 import { isHostedAgentType } from "@codecast/shared/contracts";
-import { OLD_DAEMON_PIN_ERROR, definitionGoneReason, type TriggerAgentChoice, type TriggerDefinitionLimits, runSummaryForOthers, scrubDefinitionName, triggerAgentRefusal, triggerClientOf, triggerNeedsNewDaemon, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
+import { OLD_DAEMON_PIN_ERROR, definitionGoneReason, type TriggerAgentChoice, type TriggerDefinitionLimits, failureNamesDefinition, runSummaryForOthers, triggerAgentRefusal, triggerClientOf, triggerNeedsNewDaemon, triggerRefusalOf } from "@codecast/shared/contracts/triggerAgent";
 import type { Doc, Id } from "../_generated/dataModel";
 import { heldKeysFor, workspaceKey } from "./access";
 import { type TaskCtx, parkedRunKept, patchTask, projectRunsInline, rewriterOf } from "./agentTaskRows";
@@ -121,7 +121,8 @@ export type RowDefinition = { name: string; agent?: string; mode?: "apply" | "pr
  *  name, so a viewer's own definition of that name changes nothing about the owner's runs), and is told only when the
  *  viewer can read that very definition: the workspace it lives in is one they hold. `mine` is what the viewer's own
  *  resolution of the name finds, for a copy of the trigger, which is theirs to run. */
-export type DefinitionView = { definition?: RowDefinition; mine?: RowDefinition | null };
+/** `privateMode`: the mode of a definition the viewer cannot read, which they are told without its name. */
+export type DefinitionView = { definition?: RowDefinition; mine?: RowDefinition | null; privateMode?: RowDefinition["mode"] };
 const definitionKey = (owner: unknown, name: string) => `${String(owner)}\u0000${name}`;
 const rowDefinitionOf = (name: string, def: { agent?: string; mode?: string | null }): RowDefinition => ({ name, ...(def.agent ? { agent: def.agent } : {}), ...(def.mode ? { mode: def.mode as RowDefinition["mode"] } : {}) });
 const sameDefinition = (a: RowDefinition | null | undefined, b: RowDefinition | null | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -143,6 +144,7 @@ export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users"
     const theirs = await definitionRowOf(ctx, owner as Id<"users">, name);
     found.set(definitionKey(owner, name), {
       definition: theirs && held.has(theirs.key) ? rowDefinitionOf(name, theirs.row) : undefined,
+      ...(theirs && !held.has(theirs.key) && theirs.row.mode ? { privateMode: theirs.row.mode } : {}),
       mine: mine ? rowDefinitionOf(name, mine) : null,
     });
   }
@@ -151,22 +153,22 @@ export async function readableDefinitions(ctx: { db: any }, viewerId: Id<"users"
 
 /** A trigger row (or an edit snapshot of one) as the viewer reads it: its pins as pinsForViewer words them, its
  *  definition with what it sets (`definition`), and for another person's trigger whose definition the viewer cannot read,
- *  no definition name at all (`definition_private`: there is one, and the failed run's summary is scrubbed of it). A
+ *  no definition name at all (`definition_private`: there is one, and its mode alone as `definition_private_mode`). A
  *  trigger of another person's whose definition the viewer's own resolution reads differently says so (`viewer_definition`,
  *  null when they have none): a copy of it is theirs to run. */
-export function viewerRow<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(row: T, isOwn: boolean, defs: Map<string, DefinitionView>, ownerId?: unknown): T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true } {
+export function viewerRow<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(row: T, isOwn: boolean, defs: Map<string, DefinitionView>, ownerId?: unknown): T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true; definition_private_mode?: RowDefinition["mode"] } {
   const shown = pinsForViewer(row, isOwn);
   const name = shown.agent_definition;
   const view = name ? defs.get(definitionKey(ownerId ?? row.user_id, name)) : undefined;
   if (!name || isOwn) return view?.definition ? { ...shown, definition: view.definition } : shown;
   if (view?.definition) return { ...shown, definition: view.definition, ...(sameDefinition(view.definition, view.mine) ? {} : { viewer_definition: view.mine ?? null }) };
   const { agent_definition: _name, ...rest } = shown;
-  return { ...rest, ...(row.last_run_summary ? { last_run_summary: scrubDefinitionName(row.last_run_summary, name) } : {}), definition_private: true } as unknown as T & { pinned?: true; definition_private?: true };
+  return { ...rest, definition_private: true, ...(view?.privateMode ? { definition_private_mode: view.privateMode } : {}) } as unknown as T & { pinned?: true; definition_private?: true; definition_private_mode?: RowDefinition["mode"] };
 }
 
 /** `viewerRow` for each of `rows`: a row is the viewer's own when it is theirs (`ownerId` names the owner of rows that
  *  carry no user_id, an edit's snapshots). */
-export async function viewerRows<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(ctx: { db: any }, viewerId: Id<"users">, rows: T[], ownerId?: Id<"users">): Promise<Array<T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true }>> {
+export async function viewerRows<T extends { user_id?: unknown; cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; agent_definition?: string | null }>(ctx: { db: any }, viewerId: Id<"users">, rows: T[], ownerId?: Id<"users">): Promise<Array<T & { pinned?: true; definition?: RowDefinition; viewer_definition?: RowDefinition | null; definition_private?: true; definition_private_mode?: RowDefinition["mode"] }>> {
   const defs = await readableDefinitions(ctx, viewerId, rows, ownerId);
   return rows.map((r) => viewerRow(r, String(ownerId ?? r.user_id) === String(viewerId), defs, ownerId));
 }
@@ -258,7 +260,8 @@ export async function refuseEditedAgent(
 
 /** A failed run's detail as the arming session reads it, which a team may see: a pin failure names the owner's
  *  account or profile and the accounts they saved, so it says only that the pin was not available. The trigger's own
- *  log keeps the names (only its owner reads it, `runSummaryForOthers` scrubs it for everyone else). */
+ *  log keeps the names (only its owner reads it, `runSummaryForOthers` words it for everyone else). */
 export function failureForArmingSession(task: Pick<Doc<"agent_tasks">, "cc_account" | "claude_profile">, detail: string | undefined): string | undefined {
+  if (failureNamesDefinition(detail)) return "the agent definition this trigger names was not available";
   return detail && runSummaryForOthers(detail, task) !== detail ? "the account or profile this trigger is pinned to was not available" : detail;
 }

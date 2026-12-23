@@ -36,7 +36,7 @@ import { triggerMatchArgs } from "./lib/triggerMatchArgs";
 import { hostedHomeStamp, hostedOwnerRefusal, hostedRoutineRefusal, hostedWallCadence, type HostedRoutine } from "./assistant/routines";
 import { workspaceOrgEnabledBefore } from "./lib/teamFeatureGuard";
 import { HOSTED_TITLE_MAX_CHARS } from "@codecast/shared/contracts/assistant";
-import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy, scheduleRestated } from "./lib/agentTaskRows";
+import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy, scheduleRestated, unlapsedSchedule } from "./lib/agentTaskRows";
 import { claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
 import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinPatchOf, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, viewerRows, withoutPins } from "./lib/agentTaskPins";
 import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, requireProjectMayWatch } from "./lib/triggerInsert";
@@ -2236,7 +2236,7 @@ export async function applyTaskUpdate(
   }
   if (args.mode !== undefined) patch.mode = args.mode === "apply" ? "apply" : "propose";
   if (patch.mode === "propose" && projectRunsInline(task)) throw new Error("A project trigger's runs are turns in its main session, with that session's permissions, so it cannot be read-only");
-  if (args.agent_type !== undefined) patch.agent_type = args.agent_type || (task.agent_definition ? undefined : "claude"); // "" hands the agent back to the definition that names one
+  if (args.agent_type !== undefined) patch.agent_type = args.agent_type || ((args.agent_definition === undefined ? task.agent_definition : args.agent_definition) ? undefined : "claude"); // "" hands the agent back to the definition the row will name
   // "" or "default" clears the pin — the run goes back to the agent's saved default.
   if (args.model !== undefined) patch.model = args.model && args.model !== "default" ? args.model : undefined;
   if (args.agent_definition !== undefined) patch.agent_definition = args.agent_definition || undefined;
@@ -2421,7 +2421,7 @@ export const webUpdate = mutation({
     if (!task) return false;
     const { task_id: _id, ...rest } = args;
     await requireTriggerConversations(ctx, userId, rest);
-    const result = await applyTaskUpdate(ctx, task, rest, { userId, source: "web", person: true });
+    const result = await applyTaskUpdate(ctx, task, unlapsedSchedule(task, rest), { userId, source: "web", person: true }); // a redo or an undo may name a time already past
     return result.ok;
   },
 });

@@ -1,5 +1,5 @@
 import type { TriggerScopeFilter } from "@codecast/shared/contracts";
-import { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";
+import { scheduleRestated, unlapsedSchedule } from "@codecast/shared/contracts/triggerAgent";
 import { isTriggerEditable } from "../lib/triggerEditable";
 
 /** The fields the triggers page's form edits (agentTasks.webUpdate's args). */
@@ -21,10 +21,12 @@ export type TriggerEdit = {
 // Mirrors the server's applyTaskUpdate on the draft. The stored
 // event_filter is the server's to write (it resolves the project's repo),
 // so an event schedule only clears the cadence fields here.
-export function applyTriggerEdit(draft: { agentTasks: Record<string, any>; foreignTriggers: Record<string, any> }, taskId: string, fields: TriggerEdit): boolean {
+export function applyTriggerEdit(draft: { agentTasks: Record<string, any>; foreignTriggers: Record<string, any> }, taskId: string, edit: TriggerEdit): boolean {
   const t = draft.agentTasks[taskId] ?? draft.foreignTriggers[taskId];
   if (t && !isTriggerEditable(t.status)) return false;
   if (!t) return true;
+  // A redo or an undo can name a run time that has passed by now: the server does not take it, so neither does the draft.
+  const fields = unlapsedSchedule(t, edit);
   if (fields.title !== undefined) t.title = fields.title.trim() || t.title;
   if (fields.prompt?.trim()) t.prompt = fields.prompt.trim();
   if (fields.mode !== undefined) t.mode = fields.mode === "apply" ? "apply" : "propose";

@@ -458,4 +458,4 @@ export async function recordPrecheckSkip(
 }
 
 // The edit that states the schedule a live trigger already has keeps its next run: one rule for the server and the form.
-export { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";
+export { scheduleRestated, unlapsedSchedule } from "@codecast/shared/contracts/triggerAgent";
