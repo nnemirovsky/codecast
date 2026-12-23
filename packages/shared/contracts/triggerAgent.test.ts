@@ -202,36 +202,28 @@ describe("scheduleRestated", () => {
 
 describe("restoredSchedule", () => {
   const NOW = 1_000_000;
-  const EDITED = NOW - 500;
-  const live = { status: "scheduled", schedule_type: "recurring", interval_ms: 60_000 };
-  it("leaves a time that is ahead, and a restore that names none, as they are", () => {
-    const ahead = { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW + 1 };
-    expect(restoredSchedule(live, ahead, EDITED, NOW)).toEqual({ args: ahead, pause: false });
-    const none = { title: "x" } as { schedule_type?: string; run_at?: number };
-    expect(restoredSchedule(live, none, EDITED, NOW).args).toBe(none);
+  const live = { status: "scheduled", schedule_type: "recurring" };
+  it("brings a once time back as it is when it is ahead", () => {
+    const args = { schedule_type: "once", run_at: NOW + 1 };
+    expect(restoredSchedule(live, args, NOW)).toEqual({ args, pause: false });
   });
-  it("arms a recurring schedule one interval from now when its time was ahead at the edit and has passed", () => {
-    const out = restoredSchedule(live, { schedule_type: "recurring", interval_ms: 60_000, run_at: EDITED + 10 }, EDITED, NOW);
-    expect(out).toEqual({ args: { schedule_type: "recurring", interval_ms: 60_000, run_at: undefined }, pause: false });
+  it("pauses a scheduled trigger whose once time is not ahead, however long ago it was due, and keeps the time", () => {
+    for (const run_at of [NOW, NOW - 1, NOW - 86_400_000]) {
+      const args = { schedule_type: "once", run_at };
+      expect(restoredSchedule(live, args, NOW)).toEqual({ args, pause: true });
+    }
   });
-  it("arms a recurring schedule that was overdue at the edit on its own next slot", () => {
-    const at = EDITED - 150_000;
-    const out = restoredSchedule(live, { interval_ms: 60_000, run_at: at }, EDITED, NOW);
-    expect(out.args.run_at).toBe(at + 3 * 60_000);
-    expect(out.args.run_at! > NOW).toBe(true);
-    expect(out.pause).toBe(false);
-  });
-  it("pauses a once trigger whose time was ahead at the edit and has passed, with its old schedule back", () => {
-    const args = { schedule_type: "once", run_at: EDITED + 10 };
-    expect(restoredSchedule({ status: "scheduled", schedule_type: "recurring" }, args, EDITED, NOW)).toEqual({ args, pause: true });
-  });
-  it("brings back a once time that was already due at the edit, as it was", () => {
-    const args = { schedule_type: "once", run_at: EDITED - 5 };
-    expect(restoredSchedule({ status: "scheduled", schedule_type: "once" }, args, EDITED, NOW)).toEqual({ args, pause: false });
+  it("takes a missing once time as now, so a redo of 'now' pauses instead of running", () => {
+    expect(restoredSchedule(live, { schedule_type: "once" }, NOW)).toEqual({ args: { schedule_type: "once", run_at: NOW }, pause: true });
   });
   it("keeps a paused once trigger paused without pausing it again", () => {
-    const args = { schedule_type: "once", run_at: EDITED + 10 };
-    expect(restoredSchedule({ status: "paused", schedule_type: "once" }, args, EDITED, NOW)).toEqual({ args, pause: false });
+    const args = { schedule_type: "once", run_at: NOW - 5 };
+    expect(restoredSchedule({ status: "paused", schedule_type: "once" }, args, NOW)).toEqual({ args, pause: false });
+  });
+  it("takes the run time off a recurring or event schedule, so it is armed from now, whatever the args hold", () => {
+    expect(restoredSchedule(live, { schedule_type: "recurring", run_at: NOW - 9 }, NOW)).toEqual({ args: { schedule_type: "recurring", run_at: undefined }, pause: false });
+    expect(restoredSchedule({ status: "scheduled", schedule_type: "once" }, { schedule_type: "event", run_at: NOW + 9 }, NOW).args.run_at).toBeUndefined();
+    expect(restoredSchedule(live, { title: "x" } as { schedule_type?: string; run_at?: number }, NOW).args.run_at).toBeUndefined();
   });
 });
 
@@ -305,7 +297,10 @@ describe("a failure that names an agent definition, as someone but the owner rea
     // a pin's name counts only as a whole quoted name, in a run that failed
     const goodRun = 'Reviewed 3 files for "work" and one for the work queue';
     expect(runSummaryForOthers(goodRun, { cc_account: "work" }, false)).toBe(goodRun);
-    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, true)).toContain("pinned");
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, true)).toBe('Reviewed 3 files for "…" and one for the work queue');
+    // a failure that is none of the known sentences keeps its words and loses only the name
+    expect(runSummaryForOthers('Failed: step "work" exited 1', { cc_account: "work" }, true)).toBe('Failed: step "…" exited 1');
+    expect(runSummaryForOthers('Failed: step "build" exited 1', { cc_account: "work" }, true)).toBe('Failed: step "build" exited 1');
     expect(runSummaryForOthers("Failed: network went away while reading the work queue", { cc_account: "work" }, true)).toBe("Failed: network went away while reading the work queue");
     expect(runSummaryForOthers(saved, { cc_account: "acme-billing" }, false)).toBe(saved);
     // a row from before the flag is worded only for a whole sentence, never for a name it happens to quote

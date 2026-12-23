@@ -96,6 +96,12 @@ describe("a teammate reads no account or profile name of a trigger", () => {
     const shared: any = await w.t.query(api.publicShare.getSharedTrigger, { share_token: "sharetoken1" });
     expect(shared.last_run_summary).toContain("pinned to was not available");
     expect(leaks(shared)).toEqual([]);
+    // a link's reader gets the failure flag as the row has it: a failed run that quotes the name loses it, a good one is kept
+    const quoted = 'step "work-account" exited 1';
+    await w.t.run((ctx: any) => ctx.db.patch(id, { last_run_failed: true, last_run_summary: quoted }));
+    expect(leaks(await w.t.query(api.publicShare.getSharedTrigger, { share_token: "sharetoken1" }))).toEqual([]);
+    await w.t.run((ctx: any) => ctx.db.patch(id, { last_run_failed: false }));
+    expect(((await w.t.query(api.publicShare.getSharedTrigger, { share_token: "sharetoken1" })) as any).last_run_summary).toBe(quoted);
   });
 
   test("the run's conversation drops the account name for a teammate and keeps it for its owner", async () => {
@@ -227,4 +233,18 @@ describe("what the owner's daemon is handed of the last run, which a team may re
       expect(out).not.toContain("secret-audit");
     });
   }
+});
+
+describe("a mention of a trigger in a message a team may read", () => {
+  test("words its failed run as anyone but the owner reads it, and leaves a good run's summary", async () => {
+    const w = await pinWorld([]);
+    const say = async (short_id: string, fields: Record<string, unknown>) => {
+      await w.t.run((ctx: any) => ctx.db.insert("agent_tasks", taskOf(w.ids.user, { short_id, cc_account: "work-account", ...fields })));
+      const out = await w.as.query(api.docs.expandMentions, { mentions: [{ type: "trigger", shortId: short_id }] } as any);
+      return JSON.stringify(out);
+    };
+    expect(leaks(await say("tr-7", { last_run_failed: true, last_run_summary: FAILED }))).toEqual([]);
+    expect(await say("tr-8", { last_run_failed: true, last_run_summary: 'Failed: could not read agent definition "secret-audit" (offline)' })).not.toContain("secret-audit");
+    expect(await say("tr-9", { last_run_failed: false, last_run_summary: 'Done: touched "work-account" notes' })).toContain("work-account");
+  });
 });

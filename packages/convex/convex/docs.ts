@@ -3,6 +3,7 @@ import { refuseArtifactBodyWrite, requireArtifactEditor } from "./lib/liveArtifa
 import { ARTIFACT_SPECS, isArtifactDocType } from "@codecast/shared/artifacts";
 import { makeFunctionReference } from "convex/server";
 import { ensureLiveSearch } from "./liveSearch";
+import { forTranscript } from "./lib/agentTaskPins";
 import { FOREIGN_PLAN_CAPS, foreignProse, referenceGuidance, foreignTaskSource } from "@codecast/shared/tasks";
 import type { RegisteredQuery } from "convex/server";
 import { resolveActor } from "./lib/actor";
@@ -2050,8 +2051,9 @@ export const expandMentions = query({
             md += `\`${trig.short_id}\` | ${cadence} | Status: **${trig.status}**`;
             if (trig.run_count) md += ` | ${trig.run_count} run${trig.run_count === 1 ? "" : "s"}`;
             md += `\n\n#### Prompt\n\n${trig.prompt.slice(0, 2000)}${trig.prompt.length > 2000 ? "\n\n… (truncated)" : ""}\n\n`;
-            if (trig.last_run_summary) {
-              md += `#### Last run${trig.last_run_failed ? " (FAILED)" : ""}\n\n${trig.last_run_summary.slice(0, 1000)}\n\n`;
+            const last = forTranscript(trig).last_run_summary; // the message may reach a team: its failure is worded as anyone but the owner reads it
+            if (last) {
+              md += `#### Last run${trig.last_run_failed ? " (FAILED)" : ""}\n\n${last.slice(0, 1000)}\n\n`;
             }
             md += `> \`cast trigger log ${trig.short_id}\` for the last run's conversation\n---\n`;
             results.push({ type: "trigger", shortId: mention.shortId, markdown: md });

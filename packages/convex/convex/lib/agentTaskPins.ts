@@ -223,7 +223,7 @@ export async function refuseTaskAgentFor(
   const found = choice.agent_definition ? await definitionOf(ctx, userId, choice.agent_definition) : undefined;
   // The definition is read as its owner reads it (the run uses that), but a refusal names it only to someone who may read
   // that very definition: a role's seat runner is not the owner and may not.
-  const named = !found || !reader || String(reader) === String(userId) || !!(await readableDefinitions(ctx, reader, [{ user_id: userId, agent_definition: choice.agent_definition }])).get(definitionKey(userId, choice.agent_definition!))?.definition;
+  const named = !found || !reader || !!(await readableDefinitions(ctx, reader, [{ user_id: userId, agent_definition: choice.agent_definition }])).get(definitionKey(userId, choice.agent_definition!))?.definition;
   const definition = found && !named ? { ...found, name: undefined } : found;
   refuseTaskAgent({ ...choice, agent_type: choice.agent_type || definition?.agent, storedAgent: choice.agent_type, definition }, plain);
 }

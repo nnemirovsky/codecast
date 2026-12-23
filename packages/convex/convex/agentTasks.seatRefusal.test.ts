@@ -58,3 +58,11 @@ test("the account that runs a role trigger's seat is refused without the owner's
   expect(seat).toContain("read-only");
   expect(seat).not.toContain("secret-audit");
 });
+
+test("the owner who is refused for a change to their own trigger is told the definition's name", async () => {
+  const w = await world();
+  await w.t.mutation(anyApi.agentDefinitions.upsert, { api_token: "samvit-token", name: "secret-audit", description: "d", mode: "propose" });
+  await w.t.run((ctx: any) => ctx.db.patch(w.task, { agent_definition: "secret-audit", agent_type: "claude" }));
+  const own = await asUser(w.t, w.samvit).mutation(anyApi.agentTasks.webUpdate, { task_id: w.task, agent_type: "codex" }).then(() => "no refusal", (x: any) => String(x.message));
+  expect(own).toContain("secret-audit");
+});
