@@ -191,3 +191,40 @@ describe("the raw reads a pinned run's conversation has", () => {
     expect(projectAction({ ...row, patch: { title: "x", cc_account: "fleet" } }, mate).patch).toEqual({ title: "x", cc_account: "fleet" });
   });
 });
+
+describe("what the owner's daemon is handed of the last run, which a team may read in the next run's transcript", () => {
+  const claim = (w: any, id: any) => w.t.mutation(api.agentTasks.claimTask, { api_token: TOKEN, task_id: id, daemon_id: "d1", run_pins: true });
+  const due = (w: any) => w.t.query(api.agentTasks.getDueTasks, { api_token: TOKEN, limit: 5 });
+  const summaryOf = async (extra: Record<string, unknown>, viaDue = false) => {
+    const w = await pinWorld([]);
+    const id = await w.t.run((ctx: any) => ctx.db.insert("agent_tasks", taskOf(w.ids.user, { cc_account: "work-account", ...extra })));
+    if (viaDue) return ((await due(w)) as any[]).find((t) => t._id === id)?.last_run_summary;
+    return (await claim(w, id))?.last_run_summary;
+  };
+
+  for (const viaDue of [false, true]) {
+    const door = viaDue ? "the poll" : "the claim";
+    test(`${door}: a failure that names the account or the accounts saved is worded without them`, async () => {
+      const out = await summaryOf({ last_run_failed: true, last_run_summary: FAILED }, viaDue);
+      expect(out).toContain("pinned to was not available");
+      expect(leaks(out)).toEqual([]);
+    });
+    test(`${door}: a row from before the flag is worded only for the whole sentence, and a good run keeps its summary`, async () => {
+      expect(leaks(await summaryOf({ last_run_summary: FAILED }, viaDue))).toEqual([]);
+      const good = 'Checked "work-account" settings in the docs and fixed the typo';
+      expect(await summaryOf({ last_run_failed: false, last_run_summary: good }, viaDue)).toBe(good);
+      expect(await summaryOf({ last_run_summary: good }, viaDue)).toBe(good);
+    });
+    test(`${door}: a failed run that quotes the account's whole name is worded, a good one is not`, async () => {
+      const said = 'Failed: unknown account "work-account" here';
+      expect(leaks(await summaryOf({ last_run_failed: true, last_run_summary: said }, viaDue))).toEqual([]);
+      expect(await summaryOf({ last_run_failed: false, last_run_summary: said }, viaDue)).toBe(said);
+      expect(await summaryOf({ last_run_summary: said }, viaDue)).toBe(said);
+    });
+    test(`${door}: a definition's name does not reach the run either`, async () => {
+      const said = 'Failed: could not read agent definition "secret-audit" (offline), so the run did not start without it';
+      const out = await summaryOf({ last_run_failed: true, last_run_summary: said }, viaDue);
+      expect(out).not.toContain("secret-audit");
+    });
+  }
+});

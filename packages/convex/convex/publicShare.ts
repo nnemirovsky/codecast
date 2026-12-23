@@ -419,7 +419,7 @@ export const getSharedTrigger = query({
       event: t.event_filter?.event_type ?? null,
       run_count: t.run_count,
       last_run_at: t.last_run_at ?? null,
-      last_run_summary: runSummaryForOthers(t.last_run_summary, t) ?? null,
+      last_run_summary: runSummaryForOthers(t.last_run_summary, t, t.last_run_failed) ?? null,
       last_run_failed: t.last_run_failed ?? false,
       created_at: t.created_at,
       user: await author(ctx, t.user_id),

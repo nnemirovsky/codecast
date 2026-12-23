@@ -40,10 +40,10 @@ export function refusePinInSession(t: {
  *  conversation keeps the same to its owner), so the names go, a bare `pinned` says there is one, and a failed run's
  *  summary that names them is worded without. The owner's own row is returned as it is. Every path that returns a
  *  trigger or one of its edit snapshots goes through this. */
-export function pinsForViewer<T extends { cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null }>(row: T, isOwn: boolean): T & { pinned?: true } {
+export function pinsForViewer<T extends { cc_account?: string | null; claude_profile?: string | null; last_run_summary?: string | null; last_run_failed?: boolean | null }>(row: T, isOwn: boolean): T & { pinned?: true } {
   if (isOwn) return row;
   const { cc_account: _account, claude_profile: _profile, ...rest } = row;
-  const summary = runSummaryForOthers(row.last_run_summary, row);
+  const summary = runSummaryForOthers(row.last_run_summary, row, row.last_run_failed);
   const hidden = { ...rest, ...(row.last_run_summary ? { last_run_summary: summary } : {}) };
   return (_account || _profile ? { ...hidden, pinned: true } : hidden) as unknown as T & { pinned?: true };
 }
@@ -94,7 +94,14 @@ export async function claimView(ctx: TaskCtx, task: Doc<"agent_tasks">) {
   const definition = task.agent_definition ? await definitionOf(ctx, task.user_id, task.agent_definition) : undefined;
   const agent = task.agent_type ?? definition?.agent;
   const kept = await parkedRunKept(ctx, task, triggerClientOf(agent));
-  return { row: { ...task, parked_run_session_uuid: kept ? task.parked_run_session_uuid : undefined, ...kept }, agent, definition };
+  return { row: { ...forTranscript(task), parked_run_session_uuid: kept ? task.parked_run_session_uuid : undefined, ...kept }, agent, definition };
+}
+
+/** A trigger as the daemon builds a run's frame from it. The frame names the previous run and goes into a transcript a
+ *  team may read, so the last run's failure is worded as anyone but the owner reads it: no saved account, no definition
+ *  name (the owner's own trigger log keeps them). Worded here, where the claim is built, so an older daemon is covered too. */
+export function forTranscript<T extends { last_run_summary?: string | null; last_run_failed?: boolean | null; cc_account?: string | null; claude_profile?: string | null }>(task: T): T {
+  return task.last_run_summary ? { ...task, last_run_summary: runSummaryForOthers(task.last_run_summary, task, task.last_run_failed) } : task;
 }
 
 /** A claim by a daemon that did not say it honors pins, of a trigger the newer clients made (its agent, possibly the one its
@@ -211,8 +218,13 @@ export async function refuseTaskAgentFor(
   userId: Id<"users">,
   choice: { agent_type?: string | null; mode?: string | null; cc_account?: string | null; claude_profile?: string | null; agent_definition?: string | null; existing?: boolean },
   plain = false,
+  reader?: Id<"users">,
 ): Promise<void> {
-  const definition = choice.agent_definition ? await definitionOf(ctx, userId, choice.agent_definition) : undefined;
+  const found = choice.agent_definition ? await definitionOf(ctx, userId, choice.agent_definition) : undefined;
+  // The definition is read as its owner reads it (the run uses that), but a refusal names it only to someone who may read
+  // that very definition: a role's seat runner is not the owner and may not.
+  const named = !found || !reader || String(reader) === String(userId) || !!(await readableDefinitions(ctx, reader, [{ user_id: userId, agent_definition: choice.agent_definition }])).get(definitionKey(userId, choice.agent_definition!))?.definition;
+  const definition = found && !named ? { ...found, name: undefined } : found;
   refuseTaskAgent({ ...choice, agent_type: choice.agent_type || definition?.agent, storedAgent: choice.agent_type, definition }, plain);
 }
 
@@ -255,7 +267,7 @@ export async function refuseEditedAgent(
   // before the question would tell a teammate whether a guess at the pin or the definition was right. The owner's own
   // restated value changes nothing and is not an edit.
   if (actor.person) await assertMayRewrite(ctx, task, keys, actor.userId);
-  await refuseTaskAgentFor(ctx, task.user_id, { ...task, ...patch, existing: !["agent_type", "mode", "agent_definition"].some((k) => k in patch) } as never, actor.source === "web");
+  await refuseTaskAgentFor(ctx, task.user_id, { ...task, ...patch, existing: !["agent_type", "mode", "agent_definition"].some((k) => k in patch) } as never, actor.source === "web", actor.userId);
 }
 
 /** A failed run's detail as the arming session reads it, which a team may see: a pin failure names the owner's
@@ -263,5 +275,5 @@ export async function refuseEditedAgent(
  *  log keeps the names (only its owner reads it, `runSummaryForOthers` words it for everyone else). */
 export function failureForArmingSession(task: Pick<Doc<"agent_tasks">, "cc_account" | "claude_profile">, detail: string | undefined): string | undefined {
   if (failureNamesDefinition(detail)) return "the agent definition this trigger names was not available";
-  return detail && runSummaryForOthers(detail, task) !== detail ? "the account or profile this trigger is pinned to was not available" : detail;
+  return detail && runSummaryForOthers(detail, task, true) !== detail ? "the account or profile this trigger is pinned to was not available" : detail;
 }
