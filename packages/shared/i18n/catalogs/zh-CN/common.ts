@@ -85,6 +85,7 @@ export const commonZhCN: Record<string, string> = {
   "no longer exists": "已不存在",
   "Leave it off": "不使用它",
   "A definition private to its owner": "仅其所有者可见的定义",
+  "From a definition private to its owner": "来自仅其所有者可见的定义",
   "A definition private to its owner, which does not come with the copy: it may change things": "仅其所有者可见的定义，不会随副本复制：副本可能会更改内容",
   "Its session's own account": "使用其会话自己的账户",
   "read-only: set by the definition {name}": "只读：由定义 {name} 设定",

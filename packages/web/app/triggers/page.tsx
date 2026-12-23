@@ -265,9 +265,9 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         await create(args);
         toast.success(kind === "now" ? "Queued, runs within a minute" : "Trigger set");
       }
-      // Typing that began after the press stays: the form keeps the fields that moved since and drops the ones it saved.
+      // A create always closes, so a second press cannot make a second trigger. An edit keeps typing that began after the press: the fields that moved since stay and the ones it saved go.
       if (!alive.current) return;
-      if (liveEdits.current === sent) onClose();
+      if (!isEdit || liveEdits.current === sent) onClose();
       else setEdits((now) => Object.fromEntries(Object.entries(now).filter(([k, v]) => sent[k as keyof Touched] !== v)));
     } catch (e) {
       // The server's refusal is the sentence to show, whoever the trigger is for, and the form keeps what was typed.
@@ -383,7 +383,7 @@ export function TriggerForm({ onClose, editTask, seedTask, embedded }: {
         {!needsDuration && preview && <span className="text-meta text-sol-text-dim">{preview}</span>}
       </FormRow>
       {hostedRoutine && <FormRow label="Then">{hostedModeChoice}</FormRow>}
-      {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent}>{readOnlyBox}</AgentRow>}
+      {!hostedRoutine && <AgentRow agent={agent} locked={runLocked} onChange={setAgent} fromPrivate={isEdit && definitionPrivate && !editTask.agent_type}>{readOnlyBox}</AgentRow>}
       {definitionName && <DefinitionRow name={definitionName} found={!!definition || !ownRow} onDrop={!isEdit && !definition && ownRow ? () => setDefinitionDropped(true) : undefined} />}
       {definitionPrivate && !definitionName && <DefinitionRow privateToOwner copy={!isEdit} />}
       {!hostedRoutine && (

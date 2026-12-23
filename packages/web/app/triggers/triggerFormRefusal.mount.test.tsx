@@ -274,6 +274,25 @@ test("a trigger set from the form shows the server's reason in the form, whoever
   expect(f.prompt().value).toBe("Run the suite");
 });
 
+test("a trigger set while the person keeps typing closes the form when it is made, and a second press makes no second one", async () => {
+  const f = await mount({});
+  await f.typeInto(f.prompt(), "Run the suite");
+  let made = 0;
+  let answerCreate: () => void = () => {};
+  (convex as any).mutation = () => { made++; return new Promise((r) => { answerCreate = () => r("tr_new"); }); };
+  await f.click(f.button("Set trigger"));
+  const confirm = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Set trigger") && !f.host.contains(b));
+  await act(async () => (confirm as HTMLButtonElement).click());
+  await f.typeInto(f.prompt(), "Run the suite, then the lint"); // typing while the create is on its way
+  const again = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Set trigger")); // a second press, on whichever button still offers it
+  if (again) await act(async () => (again as HTMLButtonElement).click());
+  expect(made).toBe(1);
+  await act(async () => { answerCreate(); });
+  await until(() => f.closed.length > 0);
+  expect(f.closed).toEqual([1]);
+  expect(made).toBe(1);
+});
+
 test("a teammate sees that the trigger is pinned and no name, has no control to remove it, and is told why the form is locked", async () => {
   const mate = { ...base, cc_account: undefined, pinned: true };
   const f = await mount({ editTask: mate }, "users_mate");

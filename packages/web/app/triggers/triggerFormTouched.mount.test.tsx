@@ -181,6 +181,18 @@ test("a teammate's trigger whose definition is private says so, names none, and 
   expect((await created(copy)).agent_definition).toBeUndefined();
 });
 
+test("a teammate's trigger that takes its agent from a private definition does not claim Claude, and one that names its agent shows it", async () => {
+  const hidden = { ...audit, agent_type: undefined, agent_definition: undefined, definition: undefined, definition_private: true };
+  const edit = await mount({ editTask: hidden }, mate);
+  const select = edit.host.querySelector('select[aria-label="Agent"]') as HTMLSelectElement;
+  expect(select.disabled).toBe(true);
+  expect(select.textContent).toBe("From a definition private to its owner");
+  expect(select.textContent).not.toContain("Claude");
+  expect(select.textContent).not.toContain("auditor");
+  const named = await mount({ editTask: { ...hidden, agent_type: "codex" } }, mate);
+  expect((named.host.querySelector('select[aria-label="Agent"]') as HTMLSelectElement).value).toBe("codex");
+});
+
 test("a teammate's trigger whose private definition is read-only is read-only for the edit, and a copy starts read-only with the box free, with no name", async () => {
   const hidden = { ...audit, agent_definition: undefined, definition: undefined, definition_private: true, definition_private_mode: "propose", mode: "apply" };
   const edit = await mount({ editTask: hidden }, mate);

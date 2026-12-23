@@ -21,8 +21,17 @@ export function FormRow({ label, children, className = "" }: { label: string; ch
 
 /** Which agent runs the trigger: every agent a trigger can run, in the new-session picker's order and names. `children`
  *  sit beside it (the read-only box). */
-export function AgentRow({ agent, locked, onChange, children }: { agent: string; locked: boolean; onChange: (agent: string) => void; children?: React.ReactNode }) {
+export function AgentRow({ agent, locked, onChange, fromPrivate, children }: { agent: string; locked: boolean; onChange: (agent: string) => void; fromPrivate?: boolean; children?: React.ReactNode }) {
   const t = useT();
+  // The trigger names no agent and its definition, private to its owner, does: that agent is not the viewer's to read, and "Claude" would be a guess.
+  if (fromPrivate) return (
+    <FormRow label={t("Agent")}>
+      <SelectBox variant="bare" aria-label={t("Agent")} value="" disabled onChange={() => {}} className="disabled:cursor-not-allowed disabled:text-sol-text-muted">
+        <option value="">{t("From a definition private to its owner")}</option>
+      </SelectBox>
+      {children}
+    </FormRow>
+  );
   return (
     <FormRow label={t("Agent")}>
       <SelectBox variant="bare" aria-label={t("Agent")} value={agent} disabled={locked} title={locked ? t("Only its owner can change this") : undefined} onChange={(e) => onChange(e.target.value)} className="disabled:cursor-not-allowed disabled:text-sol-text-muted">
