@@ -185,11 +185,10 @@ export function triggerSessionBound(t: { hosted_home?: boolean | null; originati
 }
 
 /** Whether a trigger's run can change things: the one answer for the form, the confirm sheet, the list, the trigger's page
- *  and the phone. A run is read-only when the trigger says so or the definition it runs as does (`definition.mode`), and a
- *  session-bound trigger is a turn of its session, which no fence of the trigger's holds. */
+ *  and the phone. A run is read-only when the trigger says so or the definition it runs as does (`definition.mode`). A
+ *  session-bound trigger runs as no definition: only its own mode speaks, which its turn is told (triggerFrame). */
 export function triggerRunCanWrite(t: { mode?: string | null; definition?: { mode?: string | null } | null; hosted_home?: boolean | null; originating_conversation_id?: unknown; role_id?: unknown; project_id?: unknown; project_spawn?: boolean | null }): boolean {
-  if (triggerSessionBound(t)) return true;
-  return t.mode === "apply" && t.definition?.mode !== "propose";
+  return t.mode === "apply" && (triggerSessionBound(t) || t.definition?.mode !== "propose");
 }
 
 /** The agent a trigger's runs land on: the one it names, else the one its definition names. */

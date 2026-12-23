@@ -202,13 +202,14 @@ describe("what a run can do", () => {
     expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "apply" } })).toBe(true);
     expect(triggerRunCanWrite({})).toBe(false);
   });
-  it("is never fenced for a trigger that runs inside a session, and a hosted routine's home is not one", () => {
+  it("takes only the trigger's own mode for one that runs inside a session, and a hosted routine's home is not one", () => {
     expect(triggerSessionBound({ originating_conversation_id: "c" })).toBe(true);
     expect(triggerSessionBound({ role_id: "r" })).toBe(true);
     expect(triggerSessionBound({ project_id: "p" })).toBe(true);
     expect(triggerSessionBound({ project_id: "p", project_spawn: true })).toBe(false);
     expect(triggerSessionBound({ hosted_home: true, originating_conversation_id: "c" })).toBe(false);
     expect(triggerRunCanWrite({ mode: "apply", definition: { mode: "propose" }, originating_conversation_id: "c" })).toBe(true);
+    expect(triggerRunCanWrite({ mode: "propose", originating_conversation_id: "c" })).toBe(false);
     expect(triggerRunCanWrite({ mode: "propose", hosted_home: true, originating_conversation_id: "c" })).toBe(false);
   });
   it("runs on the agent the trigger names, else the one its definition names", () => {
