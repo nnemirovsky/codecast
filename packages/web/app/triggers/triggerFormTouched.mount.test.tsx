@@ -181,6 +181,20 @@ test("a teammate's trigger whose definition is private says so, names none, and 
   expect((await created(copy)).agent_definition).toBeUndefined();
 });
 
+test("a teammate's trigger whose private definition is read-only shows read-only and the sheet does not say it applies changes, with no name", async () => {
+  const hidden = { ...audit, agent_definition: undefined, definition: undefined, definition_private: true, definition_private_mode: "propose", mode: "apply" };
+  const edit = await mount({ editTask: hidden }, mate);
+  expect(edit.text()).toContain("read-only: set by its definition");
+  expect(edit.text()).not.toContain("auditor");
+  expect(edit.box()!.checked).toBe(true);
+  expect(edit.box()!.disabled).toBe(true);
+  const copy = await mount({ seedTask: hidden }, mate);
+  await act(async () => copy.button("Set trigger")!.click());
+  expect(copy.sheet()).not.toContain("Applies changes");
+  const open = await mount({ editTask: { ...hidden, definition_private_mode: "apply" } }, mate);
+  expect(open.text()).not.toContain("read-only: set by its definition");
+});
+
 test("a copy of a trigger whose definition is gone can leave the definition off, and a copy is read as its maker reads the name", async () => {
   const gone = await mount({ seedTask: { ...audit, definition: undefined } });
   expect(gone.text()).toContain("no longer exists");
@@ -222,13 +236,90 @@ test("undoing a switch of agent puts back the agent that was absent and the pin 
   expect(f.row().cc_account).toBe("work");
 });
 
-test("undoing the new time of a once trigger whose time had passed puts the old time back", async () => {
+test("undoing the new time of a paused once trigger whose time had passed puts the old time back", async () => {
   const past = Date.now() - 3_600_000;
-  const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: past } });
+  const f = await mount({ editTask: { ...base, status: "paused", schedule_type: "once", interval_ms: undefined, run_at: past } });
   await f.type(cadenceOf(f), "5d");
   await f.save();
   expect(f.row().run_at).toBeGreaterThan(Date.now() + 4 * 86_400_000);
   await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
   expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: past });
   expect(f.row().run_at).toBe(past);
+  expect(f.row().status).toBe("paused");
+});
+
+test("a control the person uses works when the row moved to the value it would have been set to", async () => {
+  const f = await mount({ editTask: { ...base, mode: "propose" } });
+  await f.push({ ...base, mode: "apply" });
+  expect(f.box()!.checked).toBe(false);
+  await act(async () => f.box()!.click()); // read-only on: the run could write, and now it cannot
+  await f.save();
+  expect(sentFields()).toEqual({ mode: "propose" });
+
+  const login = await mount({ editTask: base });
+  await login.push({ ...base, cc_account: "work" });
+  await login.pickRunsOn(""); // the machine's own login, though the row now names an account
+  await login.save();
+  expect(sentFields()).toEqual({ cc_account: "" });
+
+  const agent = await mount({ editTask: base });
+  await agent.push({ ...base, agent_type: "codex" });
+  await agent.pickAgent("claude");
+  await agent.save();
+  expect(sentFields()).toEqual({ agent_type: "claude" });
+
+  const named = await mount({ editTask: base });
+  await named.push({ ...base, title: "Moved" });
+  await named.type(titleOf(named), "Daily sweep"); // the title it opened with, which is not the row's now
+  await named.save();
+  expect(sentFields()).toEqual({ title: "Daily sweep" });
+});
+
+test("putting the row's own value back is no edit, and an untouched cadence shows the row's own next run", async () => {
+  const f = await mount({ editTask: base });
+  await f.type(titleOf(f), "Other");
+  await f.type(titleOf(f), "Daily sweep");
+  await f.type(cadenceOf(f), "2d");
+  await f.type(cadenceOf(f), "1d");
+  await f.push({ ...base, title: "Moved" });
+  expect(titleOf(f).value).toBe("Moved"); // put back: the field is untouched again and shows the row
+  await f.save();
+  expect(dispatched.length === 0 || (!("schedule_type" in sentFields()) && !("title" in sentFields()))).toBe(true);
+
+  const g = await mount({ editTask: { ...base, run_at: Date.now() + 3 * 3_600_000 } });
+  expect(g.text()).toContain("next run");
+  expect(g.text()).not.toContain("first run");
+  await g.type(cadenceOf(g), "2d");
+  expect(g.text()).toContain("first run");
+});
+
+test("a paused trigger says what Resume will do when its cadence is left alone", async () => {
+  const lapsed = await mount({ editTask: { ...base, status: "paused", run_at: Date.now() - 3_600_000 } });
+  expect(lapsed.text()).toContain("resume runs it at once");
+  const ahead = await mount({ editTask: { ...base, status: "paused", run_at: Date.now() + 3_600_000 } });
+  expect(ahead.text()).toContain("resume runs it at");
+  expect(ahead.text()).not.toContain("at once");
+});
+
+test("a trigger that runs inside a session follows no definition for its agent, its row or its read-only", async () => {
+  const f = await mount({ editTask: { ...audit, originating_conversation_id: "conv1", definition: { name: "auditor", agent: "codex", mode: "propose" } } });
+  expect(f.agent()).toBe("claude");
+  expect(f.label("Runs as")).toBeUndefined();
+  expect(f.text()).not.toContain("auditor");
+  expect(f.text()).not.toContain("claude only");
+});
+
+test("only the owner's copy can leave a missing definition off, a hosted routine runs as no definition, and only an edit is bound to its session", async () => {
+  const gone = { ...audit, definition: undefined };
+  expect((await mount({ seedTask: gone })).button("Leave it off")).toBeDefined();
+  expect((await mount({ seedTask: gone }, mate)).button("Leave it off")).toBeUndefined();
+  const hosted = await mount({ editTask: { ...audit, hosted_home: true } });
+  expect(hosted.label("Runs as")).toBeUndefined();
+  expect(hosted.text()).not.toContain("auditor");
+  const bound = { ...audit, originating_conversation_id: "conv1" };
+  const edit = await mount({ editTask: bound });
+  expect(edit.label("Runs as")).toBeUndefined();
+  const copy = await mount({ seedTask: bound });
+  expect(copy.label("Runs as")).toBeDefined();
+  expect(copy.text()).toContain("auditor");
 });

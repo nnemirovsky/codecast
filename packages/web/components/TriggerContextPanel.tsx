@@ -44,6 +44,7 @@ import { RailChip, RailDetail, railChipClass } from "./ContextRail";
 
 import { useWatchEffect } from "../hooks/useWatchEffect";
 import { LivePulseDot } from "./SessionActivityLine";
+import { TriggerReadOnlyChip } from "./triggers/TriggerReadOnlyChip";
 const api = _api as any;
 
 // The standing intent behind a session, surfaced where the user actually looks:
@@ -697,13 +698,7 @@ function TriggerDetail({
           </ShortcutTooltip>
         )}
         {/* Apply is the norm and unmarked; read-only is the exception worth a chip. */}
-        {primary.mode !== "apply" && (
-          <ShortcutTooltip label="Read-only run — investigates and reports, changes nothing" hint="file-editing tools are disabled">
-            <span className="px-1.5 py-px rounded border font-medium border-sol-cyan/40 text-sol-cyan/90 bg-sol-cyan/10">
-              read-only
-            </span>
-          </ShortcutTooltip>
-        )}
+        <TriggerReadOnlyChip task={primary} hint="file-editing tools are disabled" />
       </div>
 
       {(primary.last_run_at || primary.last_run_summary) && (

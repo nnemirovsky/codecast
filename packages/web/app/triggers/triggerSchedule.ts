@@ -54,13 +54,11 @@ export function deriveInitial(t: any | undefined) {
 }
 
 type Initial = ReturnType<typeof deriveInitial>;
+export type Schedule = Pick<Initial, "kind" | "duration" | "eventKey">;
+/** What the person has changed in the form, by field: the cadence is one field, and so is the pin. */
+export type Touched = Partial<Pick<Initial, "prompt" | "title" | "mode" | "agent" | "project">> & { schedule?: Schedule; pin?: { cc_account?: string; claude_profile?: string } };
 
-/** What the form shows of each field: the person's value once they have touched it (it differs from what the form opened
- *  with, `mount`), else the row as it is now (`live`). The cadence is one field: its kind and the duration or event that
- *  kind reads. */
-export function shownValues(mount: Initial, state: Initial, live: Initial): Initial & { scheduleTouched: boolean } {
-  const scheduleTouched = state.kind !== mount.kind || (state.kind === "on" ? state.eventKey !== mount.eventKey : state.duration !== mount.duration);
-  const pick = <K extends keyof Initial>(k: K): Initial[K] => (state[k] !== mount[k] ? state[k] : live[k]);
-  const sched = <K extends "kind" | "duration" | "eventKey">(k: K): Initial[K] => (scheduleTouched ? state[k] : live[k]);
-  return { prompt: pick("prompt"), title: pick("title"), mode: pick("mode"), agent: pick("agent"), project: pick("project"), kind: sched("kind"), duration: sched("duration"), eventKey: sched("eventKey"), scheduleTouched };
+/** What the form shows of each field: the person's value once they have touched it, else the row as it is now (`live`). */
+export function shownValues(live: Initial, edits: Touched): Initial & { scheduleTouched: boolean } {
+  return { ...live, ...(edits.prompt !== undefined && { prompt: edits.prompt }), ...(edits.title !== undefined && { title: edits.title }), ...(edits.mode && { mode: edits.mode }), ...(edits.agent !== undefined && { agent: edits.agent }), ...(edits.project !== undefined && { project: edits.project }), ...edits.schedule, scheduleTouched: !!edits.schedule };
 }

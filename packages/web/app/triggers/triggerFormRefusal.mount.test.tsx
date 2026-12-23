@@ -379,6 +379,7 @@ test("an open page updates when the agent, the pin or the definition of its trig
   expect(sig({ ...named, definition: { ...named.definition, mode: "apply" } })).not.toBe(sig(named));
   expect(sig({ ...named, definition: { ...named.definition, agent: "codex" } })).not.toBe(sig(named));
   expect(sig({ definition_private: true })).not.toBe(sig({}));
+  expect(sig({ definition_private: true, definition_private_mode: "propose" })).not.toBe(sig({ definition_private: true }));
   expect(sig({ viewer_definition: null })).not.toBe(sig({}));
   expect(sig({ viewer_definition: { name: "auditor", agent: "codex" } })).not.toBe(sig({ viewer_definition: null }));
   expect(sig({ originating_conversation_id: "c" })).not.toBe(sig({}));

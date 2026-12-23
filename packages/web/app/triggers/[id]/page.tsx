@@ -16,7 +16,8 @@
 import { useMemo, useState } from "react";
 import { ShareControl } from "../../../components/ShareControl";
 import { policyTeamOf } from "@codecast/shared/contracts";
-import { triggerAgentLabel, triggerPinLabel, triggerRunCanWrite } from "@codecast/shared/contracts/triggerAgent";
+import { triggerAgentFact, triggerLedgerFacts } from "../../../components/triggers/triggerFacts";
+import { TriggerReadOnlyChip } from "../../../components/triggers/TriggerReadOnlyChip";
 import { TriggerRunsOn } from "../../../components/triggers/TriggerRunsOn";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -274,17 +275,7 @@ export default function TriggerDetailPage() {
     setConfirmingCancel(false);
   };
 
-  const ledgerFacts = {
-    title,
-    cadence: describeTaskCadence(t),
-    schedule: t.schedule_type,
-    intervalMs: t.interval_ms ?? null,
-    agent: t.agent_type || t.agent_definition ? triggerAgentLabel({ ...t, cc_account: undefined, claude_profile: undefined }) : null,
-    pin: triggerPinLabel(t) ?? (t.pinned ? "Pinned by its owner" : null),
-    project: projectName ?? null,
-    applies: triggerRunCanWrite(t),
-    hosted: t.hosted_home === true,
-  };
+  const ledgerFacts = triggerLedgerFacts(t, { title, cadence: describeTaskCadence(t), project: projectName ?? null });
   const reviewLedger =
     reviewing === "runNow" ? triggerRunNowLedger(ledgerFacts, runCost)
     : reviewing === "resume" ? triggerArmLedger(ledgerFacts, "Paused", null, runCost)
@@ -354,13 +345,7 @@ export default function TriggerDetailPage() {
                 <div className={`${modern ? "" : "mt-1.5 "}flex items-center gap-2 flex-wrap text-meta`}>
                   <StatusChip task={t} now={now} />
                   <span className="text-sol-text-dim">{describeTaskCadence(t)}</span>
-                  {!triggerRunCanWrite(t) && (
-                    <ShortcutTooltip label="Read-only run — investigates and reports, changes nothing">
-                      <span className="px-1.5 py-px rounded border font-medium border-sol-cyan/40 text-sol-cyan/90 bg-sol-cyan/10">
-                        read-only
-                      </span>
-                    </ShortcutTooltip>
-                  )}
+                  <TriggerReadOnlyChip task={t} />
                   {isForeign && (
                     <ShortcutTooltip label="This trigger runs under a different account; anyone who can see it can manage it">
                       <span className="inline-flex items-center gap-1 px-1.5 py-px rounded border border-sol-violet/40 bg-sol-violet/10 text-sol-violet">
@@ -608,7 +593,7 @@ export default function TriggerDetailPage() {
               </StatCell>
               <StatCell
                 label="Where"
-                sub={t.agent_type || t.agent_definition ? `agent: ${triggerAgentLabel({ ...t, cc_account: undefined, claude_profile: undefined })}` : undefined}
+                sub={triggerAgentFact(t) ? `agent: ${triggerAgentFact(t)}` : undefined}
               >
                 {projectName ? (
                   <span className="inline-flex items-center gap-1.5 font-mono text-xs">
