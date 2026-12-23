@@ -148,7 +148,7 @@ describe("the session a trigger arms from, which a team may read", () => {
   test("is told a definition or a pin was not available, never which", () => {
     const gone = failureForArmingSession({ cc_account: undefined, claude_profile: undefined }, 'agent definition "secretdef" no longer exists. Restore it');
     expect(gone).toBe("the agent definition this trigger names was not available");
-    expect(failureForArmingSession({ cc_account: "work" }, "boom on work")).toBe("the account or profile this trigger is pinned to was not available");
+    expect(failureForArmingSession({ cc_account: "work" }, "no such account \"work\" here")).toBe("the account or profile this trigger is pinned to was not available");
     expect(failureForArmingSession({}, "tmux is not installed")).toBe("tmux is not installed");
     expect(failureForArmingSession({}, undefined)).toBeUndefined();
   });
@@ -195,17 +195,18 @@ describe("the web's words", () => {
     expect((await w.row(id)).agent_type).toBeUndefined();
   });
 
-  test("a paused once trigger whose time passed goes back to it when its edit is undone, and a scheduled one is not made due", async () => {
+  test("an undo of a once trigger's time: a paused one takes it back, a scheduled one whose time passed is paused", async () => {
     const { w, task } = await world();
     const past = Date.now() - 3_600_000;
     const paused = await task({ status: "paused", schedule_type: "once", interval_ms: undefined, run_at: past });
     await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: Date.now() + 5 * DAY });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: past });
-    expect((await w.row(paused)).run_at).toBe(past);
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: past, restored_at: past + 1 });
+    expect(await w.row(paused)).toMatchObject({ run_at: past, status: "paused" });
     const live = await task({ schedule_type: "once", interval_ms: undefined, run_at: past, short_id: "tr-2" });
     const later = Date.now() + 5 * DAY;
     await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: later });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: past });
-    expect((await w.row(live)).run_at).toBe(later);
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: past, restored_at: past - 1 });
+    // it was ahead when the edit was made, no longer is: back on its old time and paused, never started by the undo
+    expect(await w.row(live)).toMatchObject({ run_at: past, status: "paused" });
   });
 });

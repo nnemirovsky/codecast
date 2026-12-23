@@ -1,7 +1,7 @@
 // The draft's edit of a trigger mirrors the server's applyTaskUpdate: a schedule stated as it already is keeps the next
 // run, and one that differs works it out again, so the row does not jump while the server answers.
 import { expect, test } from "bun:test";
-import { applyTriggerEdit } from "../triggerEdit";
+import { applyTriggerEdit, runTriggerEdit } from "../triggerEdit";
 
 const DAY = 86_400_000;
 const world = (t: Record<string, unknown>) => ({ agentTasks: { t1: { status: "scheduled", ...t } } as Record<string, any>, foreignTriggers: {} });
@@ -47,21 +47,58 @@ test("a one-off whose kind is stated again keeps its time", () => {
   expect(d.agentTasks.t1.run_at).toBe(AHEAD);
 });
 
-test("a redo or an undo naming a time that has passed starts nothing: a recurring one is armed an interval from now, a scheduled once keeps its schedule, a paused one takes the time", () => {
+test("a plain edit naming a time that has passed (the form's \"now\") is applied as it is, from every kind of schedule", () => {
+  const now = Date.now() - 20;
+  for (const t of [{ schedule_type: "once", run_at: AHEAD }, { schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD }, { schedule_type: "event", run_at: undefined }]) {
+    const d = world(t);
+    applyTriggerEdit(d, "t1", { schedule_type: "once", run_at: now });
+    expect(d.agentTasks.t1).toMatchObject({ schedule_type: "once", run_at: now, status: "scheduled" });
+  }
+  const paused = world({ status: "paused", schedule_type: "once", run_at: AHEAD });
+  applyTriggerEdit(paused, "t1", { schedule_type: "once", run_at: now });
+  expect(paused.agentTasks.t1).toMatchObject({ status: "paused", run_at: now });
+});
+
+test("a plain edit that names a past time on a recurring schedule keeps the time as named", () => {
+  const past = Date.now() - 150 * 60_000;
+  const d = world({ schedule_type: "once", run_at: AHEAD });
+  applyTriggerEdit(d, "t1", { schedule_type: "recurring", interval_ms: 3_600_000, run_at: past });
+  expect(d.agentTasks.t1).toMatchObject({ schedule_type: "recurring", run_at: past, status: "scheduled" });
+});
+
+test("a restore naming a time that has passed starts nothing: a recurring one is armed an interval from now, a scheduled once is paused, a paused one takes the time", () => {
   const now = Date.now();
   const past = now - 4 * 60_000;
-  const recurring = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
-  applyTriggerEdit(recurring, "t1", { schedule_type: "recurring", interval_ms: 3_600_000, run_at: past });
+  const edited = past - 60_000;
+  const recurring = world({ schedule_type: "once", run_at: AHEAD });
+  applyTriggerEdit(recurring, "t1", { schedule_type: "recurring", interval_ms: 3_600_000, run_at: past }, edited);
   expect(recurring.agentTasks.t1.run_at).toBeGreaterThanOrEqual(now + 3_600_000);
-  const once = world({ schedule_type: "once", run_at: AHEAD });
-  applyTriggerEdit(once, "t1", { schedule_type: "once", run_at: past });
-  expect(once.agentTasks.t1.run_at).toBe(AHEAD);
-  const kind = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
-  applyTriggerEdit(kind, "t1", { schedule_type: "once", run_at: past });
-  expect(kind.agentTasks.t1).toMatchObject({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
+  const once = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
+  applyTriggerEdit(once, "t1", { schedule_type: "once", run_at: past }, edited);
+  expect(once.agentTasks.t1).toMatchObject({ schedule_type: "once", run_at: past, status: "paused" });
+  const due = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
+  applyTriggerEdit(due, "t1", { schedule_type: "once", run_at: past }, past + 1);
+  expect(due.agentTasks.t1).toMatchObject({ schedule_type: "once", run_at: past, status: "scheduled" });
   const paused = world({ status: "paused", schedule_type: "once", run_at: AHEAD });
-  applyTriggerEdit(paused, "t1", { schedule_type: "once", run_at: past });
+  applyTriggerEdit(paused, "t1", { schedule_type: "once", run_at: past }, edited);
   expect(paused.agentTasks.t1).toMatchObject({ status: "paused", run_at: past });
+});
+
+test("an edit sent again (a redo) is a restore, and says so to the server in its answer", () => {
+  const past = Date.now() - 4 * 60_000;
+  const fields = { schedule_type: "once" as const, run_at: Date.now() + 60_000 };
+  const d = world({ schedule_type: "recurring", interval_ms: DAY, run_at: AHEAD });
+  expect(runTriggerEdit(d, "t1", fields)).toBe(true);
+  expect(d.agentTasks.t1.status).toBe("scheduled");
+  // the time passes, then the same fields come back from the redo stack
+  fields.run_at = past;
+  const answer = runTriggerEdit(d, "t1", fields);
+  expect(answer).toMatchObject({ restored_at: expect.any(Number) });
+  expect(d.agentTasks.t1.status).toBe("scheduled");
+  // an undo carries its own time and answers plainly
+  const undo = runTriggerEdit(d, "t1", { schedule_type: "once", run_at: past, restored_at: past - 5 });
+  expect(undo).toBe(true);
+  expect(d.agentTasks.t1.status).toBe("paused");
 });
 
 test("an empty agent hands the agent back to the definition the row names, and is claude for a row with none", () => {

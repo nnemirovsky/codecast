@@ -74,6 +74,7 @@ import { writeObjectShareLink } from "./publicShare";
 import { setWeeklyCardEnabledFor, setWeeklyCardOptionsFor } from "./weeklyCards";
 import { deleteSessionAsOwner } from "./sessionDelete";
 import { reactivateTasksCanceledOnKill } from "./lib/agentTaskRows";
+import { restoredAtOf } from "@codecast/shared/contracts/triggerAgent";
 import { canAccessDoc } from "./docs";
 import { requireArtifactEditor } from "./lib/liveArtifactAccess";
 import { applyAsWebUser } from "./liveArtifacts";
@@ -2788,8 +2789,8 @@ const SIDE_EFFECTS: Record<string, HandlerFn> = {
   // The triggers page's edit form, and its undo with the prior values. A
   // trigger that ran or ended in the meantime refuses the edit; throwing makes
   // the refusal permanent, so the client takes its optimistic edit back.
-  editTrigger: async (ctx, userId, [taskId, fields]: [string, Record<string, unknown>]) => {
-    const ok = await (ctx as any).runMutation(api.agentTasks.webUpdate, { ...fields, task_id: taskId });
+  editTrigger: async (ctx, userId, [taskId, fields]: [string, Record<string, unknown>], result) => {
+    const ok = await (ctx as any).runMutation(api.agentTasks.webUpdate, { ...fields, ...restoredAtOf(result), task_id: taskId });
     if (ok === false) throw new Error("This trigger can no longer be edited: it is running or finished");
     return ok;
   },

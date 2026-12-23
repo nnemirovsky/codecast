@@ -36,9 +36,9 @@ import { triggerMatchArgs } from "./lib/triggerMatchArgs";
 import { hostedHomeStamp, hostedOwnerRefusal, hostedRoutineRefusal, hostedWallCadence, type HostedRoutine } from "./assistant/routines";
 import { workspaceOrgEnabledBefore } from "./lib/teamFeatureGuard";
 import { HOSTED_TITLE_MAX_CHARS } from "@codecast/shared/contracts/assistant";
-import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy, scheduleRestated, unlapsedSchedule } from "./lib/agentTaskRows";
+import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire, parkedRunDroppedBy, scheduleRestated, restoredUpdate } from "./lib/agentTaskRows";
 import { claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
-import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, copiedWithPins, pinPatchOf, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, viewerRows, withoutPins } from "./lib/agentTaskPins";
+import { PIN_ARG_VALIDATORS, assertMayRewrite, claimView, failureForArmingSession, forTranscript, copiedWithPins, pinPatchOf, refuseEditedAgent, refusedForOldDaemon, refusePinInSession, refuseTaskAgentFor, viewerRows, withoutPins } from "./lib/agentTaskPins";
 import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, requireProjectMayWatch } from "./lib/triggerInsert";
 export { refreshArmedTriggerKind, patchTask, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill }; // 10 min
 const LEASE_DURATION_MS = 5 * 60 * 1000; // 5 min
@@ -979,7 +979,7 @@ export const getDueTasks = query({
       if (await roleTriggerHeld(ctx, task)) continue;
       if (projectRunsInline(task)) continue;
       window.set(device, taken + 1);
-      dueTasks.push(task.parked_run_session_uuid ? (await claimView(ctx, task)).row : task); // a daemon that launches from this poll reads the claim's answer
+      dueTasks.push(task.parked_run_session_uuid ? (await claimView(ctx, task)).row : forTranscript(task)); // a daemon that launches from this poll reads the claim's answer
     }
     return dueTasks;
   },
@@ -2413,16 +2413,15 @@ const TASK_UPDATE_ARG_VALIDATORS = {
 };
 
 export const webUpdate = mutation({
-  args: { task_id: v.id("agent_tasks"), ...TASK_UPDATE_ARG_VALIDATORS },
+  args: { task_id: v.id("agent_tasks"), restored_at: v.optional(v.number()), ...TASK_UPDATE_ARG_VALIDATORS },
   handler: async (ctx, args) => {
     const userId = await getAuthUserId(ctx);
     if (!userId) throw new Error("Unauthorized");
     const task = await getManageableTask(ctx, args.task_id, userId);
     if (!task) return false;
-    const { task_id: _id, ...rest } = args;
+    const { task_id: _id, restored_at, ...rest } = args;
     await requireTriggerConversations(ctx, userId, rest);
-    const result = await applyTaskUpdate(ctx, task, unlapsedSchedule(task, rest), { userId, source: "web", person: true }); // a redo or an undo may name a time already past
-    return result.ok;
+    return (await restoredUpdate(task, rest, restored_at, (a) => applyTaskUpdate(ctx, task, a, { userId, source: "web", person: true }), async () => { await applyPause(ctx, (await ctx.db.get(task._id))!); })).ok; // an undo or a redo names the time of the edit it restores
   },
 });
 

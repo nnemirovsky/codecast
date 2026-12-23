@@ -9,6 +9,7 @@ import { armedTriggerKindFor } from "../dormancy";
 import { runParentOf, triggerPrecheckErrored } from "@codecast/shared/contracts";
 import { hostedHomeStamp } from "../assistant/routines";
 import { makePermanent } from "./accessKeys";
+import { restoredSchedule } from "@codecast/shared/contracts/triggerAgent";
 import { nextCadenceRun } from "@platform/assistant/cadence";
 
 export type TaskCtx = { db: any; scheduler?: { runAfter: (delayMs: number, fn: any, args: any) => Promise<unknown> } };
@@ -458,4 +459,22 @@ export async function recordPrecheckSkip(
 }
 
 // The edit that states the schedule a live trigger already has keeps its next run: one rule for the server and the form.
-export { scheduleRestated, unlapsedSchedule } from "@codecast/shared/contracts/triggerAgent";
+export { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";
+
+/** A web edit that takes back (an undo) or does again (a redo) an earlier one: `restoredAt` is when that edit was made.
+ *  A schedule time that has passed since is judged when this is applied (restoredSchedule), so a restore never starts a
+ *  run by itself, and one that has to stop the trigger does it in the same write. A plain edit (no `restoredAt`) is
+ *  applied as it is: a time a person saves that is already past means "run it". */
+export async function restoredUpdate<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null }, R extends { ok: boolean }>(
+  task: Doc<"agent_tasks">,
+  args: A,
+  restoredAt: number | undefined,
+  apply: (args: A) => Promise<R>,
+  pause: () => Promise<unknown>,
+): Promise<R> {
+  if (restoredAt === undefined) return await apply(args);
+  const restored = restoredSchedule(task, args, restoredAt, Date.now());
+  const result = await apply(restored.args);
+  if (result.ok && restored.pause) await pause();
+  return result;
+}

@@ -223,6 +223,14 @@ export function triggerAgentLabel(t: { agent_type?: string | null; model?: strin
   return `${agent}/${t.model || "default"}${pin ? ` (${pin})` : ""}`;
 }
 
+/** The agent a trigger's spawned runs start, as its page, its confirm ledger and the phone say it, or null when the trigger
+ *  names none. A trigger that runs inside a session runs as no definition, so one it names does not make an agent. The pin
+ *  is a fact of its own (`triggerPinLabel`). */
+export function triggerAgentFact(t: Parameters<typeof triggerAgentLabel>[0] & Parameters<typeof triggerSessionBound>[0]): string | null {
+  const definition = triggerSessionBound(t) ? undefined : t.agent_definition;
+  return t.agent_type || definition ? triggerAgentLabel({ ...t, agent_definition: definition, cc_account: undefined, claude_profile: undefined }) : null;
+}
+
 /** An edit that states the schedule a live trigger already has (`--every 1d` on a daily trigger, a form that sends its
  *  cadence back with a new title) changes nothing about it: the next run keeps its time. It counts only for a trigger
  *  that is `scheduled` with a run time still ahead, because that is the only run time worth keeping: a paused or
@@ -239,22 +247,33 @@ export function scheduleRestated(
   return args.schedule_type === "recurring" ? args.interval_ms === task.interval_ms : args.schedule_type === "once";
 }
 
-/** A web edit's schedule fields without a time that is already past. An edit made from an undo or a redo can carry
- *  a run time that has passed by the time it is applied (an hourly trigger due in 2 minutes, set to daily, undone
- *  4 minutes later), and the server stores a past time as due: the edit would start a run nobody asked for.
- *  A recurring schedule drops the time (the server arms it one interval from now). A once trigger that is scheduled
- *  keeps the schedule it has, since the only thing a past time can mean for it is "now". A paused one takes the
- *  time as named: nothing runs until someone resumes it. */
-export function unlapsedSchedule<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null; event_filter?: unknown }>(
-  task: { status?: string | null; schedule_type: string },
+/** The `restored_at` a store action answers with when it is a redo: the dispatch sends it along with the edit's fields. */
+export const restoredAtOf = (result: unknown): { restored_at?: number } =>
+  typeof (result as { restored_at?: unknown } | null)?.restored_at === "number" ? { restored_at: (result as { restored_at: number }).restored_at } : {};
+
+/** What a restore (an undo, or a redo of an edit) does with a schedule whose time is no longer ahead when it is applied.
+ *  A plain edit has no such rule: a time a person saves that is already past means "run it". A restore must never start
+ *  a run by itself, and it is judged when it is applied, not when it was made (an undo can wait offline).
+ *  `editedAt` is when the edit being taken back (or done again) was made, so a time at or before it was already due then.
+ *  - recurring: armed one interval from now, or at its own next slot when it was overdue already when the edit was made.
+ *  - once, its time was ahead when the edit was made and has passed since: the old schedule comes back and the trigger
+ *    is paused (`pause`), so it neither stays on the new schedule nor runs by itself. Resume runs it.
+ *  - once, already due when the edit was made: it comes back due, as it was. A paused one takes the time and stays paused. */
+export function restoredSchedule<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null }>(
+  task: { status?: string | null; schedule_type: string; interval_ms?: number | null },
   args: A,
+  editedAt: number,
   now: number = Date.now(),
-): A {
-  if (typeof args.run_at !== "number" || args.run_at > now) return args;
+): { args: A; pause: boolean } {
+  const at = args.run_at;
+  if (typeof at !== "number" || at > now) return { args, pause: false };
   const kind = args.schedule_type ?? task.schedule_type;
-  if (kind === "recurring") return { ...args, run_at: undefined };
-  if (kind === "once" && task.status === "scheduled") return { ...args, schedule_type: undefined, interval_ms: undefined, run_at: undefined, event_filter: undefined };
-  return args;
+  if (kind === "recurring") {
+    const every = args.interval_ms ?? task.interval_ms;
+    if (at > editedAt || !every) return { args: { ...args, run_at: undefined }, pause: false };
+    return { args: { ...args, run_at: at + Math.ceil((now - at + 1) / every) * every }, pause: false };
+  }
+  return { args, pause: kind === "once" && task.status === "scheduled" && at > editedAt };
 }
 
 /** The sentence a pin the machine cannot honor fails a run with. */
@@ -269,13 +288,18 @@ export const PIN_NEVER_FALLS_BACK = "The run was not started on another account:
 const DEFINITION_NAMED = /could not read agent definition "[^"]*"|agent definition "[^"]*" no longer exists|the definition "[^"]*" is read-only|the limits of the definition "[^"]*" cannot hold/;
 export const failureNamesDefinition = (summary: string | null | undefined): boolean => !!summary && DEFINITION_NAMED.test(summary);
 
+const PIN_SAVED_LIST = /no saved account named "[^"]*" on this machine \(saved: /;
+
 /** A failed run's summary as someone other than the trigger's owner reads it. A pin failure names the owner's account
  *  or profile (and lists the accounts they have saved), and a definition failure names a definition, which is theirs to
- *  know, so those summaries say only that the pin or the definition was not available. Any other summary is returned as it is. */
-export function runSummaryForOthers(summary: string | null | undefined, pins: { cc_account?: string | null; claude_profile?: string | null } = {}): string | undefined {
+ *  know, so those summaries say only that the pin or the definition was not available. A run that did not fail keeps its
+ *  summary (`failed` false). A row from before the flag existed (`failed` unset) is worded only for a whole sentence the
+ *  daemon or the server writes, and a pin's name counts only as a whole quoted name, in a run known to have failed. */
+export function runSummaryForOthers(summary: string | null | undefined, pins: { cc_account?: string | null; claude_profile?: string | null } = {}, failed?: boolean | null): string | undefined {
   if (!summary) return summary ?? undefined;
+  if (failed === false) return summary;
   const names = [pins.cc_account, pins.claude_profile].filter((n): n is string => !!n);
-  if (summary.includes(PIN_NEVER_FALLS_BACK) || summary.includes("(saved: ") || names.some((n) => summary.includes(n))) {
+  if (summary.includes(PIN_NEVER_FALLS_BACK) || PIN_SAVED_LIST.test(summary) || (failed === true && names.some((n) => summary.includes(`"${n}"`)))) {
     return "Failed: the run was not started because the account or profile this trigger is pinned to was not available. Only the trigger's owner sees which";
   }
   if (failureNamesDefinition(summary)) return "Failed: the run was not started because the agent definition this trigger names was not available. Only the trigger's owner sees which";

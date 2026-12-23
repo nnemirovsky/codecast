@@ -6,12 +6,13 @@
 import { api } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { setClearSessionsOnPrFor } from "./prSessionClear";
+import { restoredAtOf } from "@codecast/shared/contracts/triggerAgent";
 
 type Ctx = { db: any; runMutation?: (fn: any, args: any) => Promise<any> };
 type PhoneKinds = { text_decisions?: boolean; text_blocked?: boolean; text_deploy_failed?: boolean; text_from_team?: boolean };
 const PHONE_KINDS = ["text_decisions", "text_blocked", "text_deploy_failed", "text_from_team"] as const;
 
-export const SETTINGS_SIDE_EFFECTS: Record<string, (ctx: Ctx, userId: unknown, args: any) => Promise<any>> = {
+export const SETTINGS_SIDE_EFFECTS: Record<string, (ctx: Ctx, userId: unknown, args: any, result?: unknown) => Promise<any>> = {
   // Settings › Voice (store setVoiceIdEnabled / deleteMyVoiceprints).
   setVoiceIdEnabled: async (ctx, _userId, [enabled]: [boolean]) => ctx.runMutation!(api.voiceprints.setVoiceIdEnabled, { enabled: !!enabled }),
   deleteMyVoiceprints: async (ctx) => ctx.runMutation!(api.voiceprints.deleteMyVoiceprints, {}),
@@ -37,8 +38,8 @@ export const SETTINGS_SIDE_EFFECTS: Record<string, (ctx: Ctx, userId: unknown, a
   setTelemetryOptOut: async (ctx, _userId, [enabled]: [boolean]) => ctx.runMutation!(api.users.setTelemetryOptOut, { enabled: !!enabled }),
   // The trigger form's edit when only the server can judge it (store editTriggerChecked): the form waits for this answer.
   // Same write and same undo as dispatch's editTrigger.
-  editTriggerChecked: async (ctx, _userId, [taskId, fields]: [string, Record<string, unknown>]) => {
-    const ok = await ctx.runMutation!(api.agentTasks.webUpdate, { ...fields, task_id: taskId });
+  editTriggerChecked: async (ctx, _userId, [taskId, fields]: [string, Record<string, unknown>], result?: unknown) => {
+    const ok = await ctx.runMutation!(api.agentTasks.webUpdate, { ...fields, ...restoredAtOf(result), task_id: taskId });
     if (ok === false) throw new Error("This trigger can no longer be edited: it is running or finished");
     return ok;
   },

@@ -451,7 +451,7 @@ export { threadRowId } from "./threadTypes";
 import type { ThreadsCursor } from "./threadTypes";
 import type { CallRoomFlags, GuestWaiting, LiveRoom, RoomKnock } from "./callRoomTypes";
 import { sessionNotifyKey, type SessionNotifyItem, type SessionNotifyLevel } from "./sessionNotifyTypes";
-import { applyTriggerEdit, type TriggerEdit } from "./triggerEdit";
+import { runTriggerEdit, type TriggerEdit } from "./triggerEdit";
 import { computeChipCounts, getProjectName } from "./chipCounts";
 import { detailRowsToEvict, isDetailKey, isDetailPinned, pullRequestDetailRow, taskCommentsRow, thinPullRequestRow, thinTaskRow, type DetailKey, type PullRequestDetailRow, type TaskCommentsRow } from "../lib/detailRows";
 export type { ThreadsCursor } from "./threadTypes";
@@ -7455,7 +7455,7 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSlice
   setTriggerInterval: (taskId: string, intervalMs: number) => void;
   // The triggers page's edit form: prompt, title and schedule in one gesture.
   // False when the trigger already ran or ended (the server refuses those).
-  editTrigger: (taskId: string, fields: TriggerEdit) => boolean;
+  editTrigger: (taskId: string, fields: TriggerEdit) => boolean | { restored_at: number };
   /** The same edit, for a caller that needs the server's verdict: rejects with the refusal. */
   editTriggerChecked: (taskId: string, fields: TriggerEdit) => Promise<unknown>;
   // Remove rows from a NON-localFirst collection without planting tombstones —
@@ -11144,11 +11144,11 @@ const inboxStoreConfig = (set: any, get: any) => ({
     if (t.status === "scheduled") t.run_at = Math.max(Date.now(), last + intervalMs);
   }),
   editTrigger: action(function (this: Draft, taskId: string, fields: TriggerEdit) {
-    return applyTriggerEdit(this, taskId, fields);
+    return runTriggerEdit(this, taskId, fields);
   }),
   // A definition's limits on the client are the server's to judge, so the form waits for its answer. A refusal takes the painted edit back.
   editTriggerChecked: asyncAction(function (this: Draft, taskId: string, fields: TriggerEdit) {
-    applyTriggerEdit(this, taskId, fields);
+    return runTriggerEdit(this, taskId, fields);
   }),
   dropRows: sync(function (this: Draft, key: string, ids: string[]) {
     const coll = (this as any)[key];

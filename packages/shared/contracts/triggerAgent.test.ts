@@ -10,10 +10,12 @@ import {
   triggerClientOf,
   triggerNeedsNewDaemon,
   scheduleRestated,
-  unlapsedSchedule,
+  restoredSchedule,
+  triggerAgentFact,
   failureNamesDefinition,
   definitionGoneReason,
   runSummaryForOthers,
+  PIN_NEVER_FALLS_BACK,
   triggerRunCanWrite,
   triggerSessionBound,
   triggerAgentOf,
@@ -198,26 +200,48 @@ describe("scheduleRestated", () => {
   });
 });
 
-describe("unlapsedSchedule", () => {
+describe("restoredSchedule", () => {
   const NOW = 1_000_000;
-  const live = { status: "scheduled", schedule_type: "recurring" };
-  it("leaves a time that is ahead, and an edit that names none, as they are", () => {
+  const EDITED = NOW - 500;
+  const live = { status: "scheduled", schedule_type: "recurring", interval_ms: 60_000 };
+  it("leaves a time that is ahead, and a restore that names none, as they are", () => {
     const ahead = { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW + 1 };
-    expect(unlapsedSchedule(live, ahead, NOW)).toBe(ahead);
+    expect(restoredSchedule(live, ahead, EDITED, NOW)).toEqual({ args: ahead, pause: false });
     const none = { title: "x" } as { schedule_type?: string; run_at?: number };
-    expect(unlapsedSchedule(live, none, NOW)).toBe(none);
+    expect(restoredSchedule(live, none, EDITED, NOW).args).toBe(none);
   });
-  it("drops a past time from a recurring schedule, whether it is named or the trigger's own kind", () => {
-    expect(unlapsedSchedule(live, { schedule_type: "recurring", interval_ms: 60_000, run_at: NOW }, NOW)).toEqual({ schedule_type: "recurring", interval_ms: 60_000, run_at: undefined });
-    expect(unlapsedSchedule(live, { interval_ms: 60_000, run_at: NOW - 5 }, NOW).run_at).toBeUndefined();
+  it("arms a recurring schedule one interval from now when its time was ahead at the edit and has passed", () => {
+    const out = restoredSchedule(live, { schedule_type: "recurring", interval_ms: 60_000, run_at: EDITED + 10 }, EDITED, NOW);
+    expect(out).toEqual({ args: { schedule_type: "recurring", interval_ms: 60_000, run_at: undefined }, pause: false });
   });
-  it("leaves a scheduled once trigger's schedule alone, since a past time can only mean now", () => {
-    const out = unlapsedSchedule({ status: "scheduled", schedule_type: "once" }, { schedule_type: "once", run_at: NOW - 5 }, NOW);
-    expect(out).toMatchObject({ schedule_type: undefined, run_at: undefined });
+  it("arms a recurring schedule that was overdue at the edit on its own next slot", () => {
+    const at = EDITED - 150_000;
+    const out = restoredSchedule(live, { interval_ms: 60_000, run_at: at }, EDITED, NOW);
+    expect(out.args.run_at).toBe(at + 3 * 60_000);
+    expect(out.args.run_at! > NOW).toBe(true);
+    expect(out.pause).toBe(false);
   });
-  it("lets a paused once trigger take the past time: nothing runs until someone resumes it", () => {
-    const args = { schedule_type: "once", run_at: NOW - 5 };
-    expect(unlapsedSchedule({ status: "paused", schedule_type: "once" }, args, NOW)).toBe(args);
+  it("pauses a once trigger whose time was ahead at the edit and has passed, with its old schedule back", () => {
+    const args = { schedule_type: "once", run_at: EDITED + 10 };
+    expect(restoredSchedule({ status: "scheduled", schedule_type: "recurring" }, args, EDITED, NOW)).toEqual({ args, pause: true });
+  });
+  it("brings back a once time that was already due at the edit, as it was", () => {
+    const args = { schedule_type: "once", run_at: EDITED - 5 };
+    expect(restoredSchedule({ status: "scheduled", schedule_type: "once" }, args, EDITED, NOW)).toEqual({ args, pause: false });
+  });
+  it("keeps a paused once trigger paused without pausing it again", () => {
+    const args = { schedule_type: "once", run_at: EDITED + 10 };
+    expect(restoredSchedule({ status: "paused", schedule_type: "once" }, args, EDITED, NOW)).toEqual({ args, pause: false });
+  });
+});
+
+describe("triggerAgentFact", () => {
+  it("names the agent a trigger's spawned runs start, and none for a bound trigger's definition", () => {
+    expect(triggerAgentFact({ agent_type: "codex" })).toContain("codex");
+    expect(triggerAgentFact({ agent_definition: "auditor" })).toContain("as auditor");
+    expect(triggerAgentFact({ agent_definition: "auditor", originating_conversation_id: "c" })).toBeNull();
+    expect(triggerAgentFact({ agent_type: "codex", agent_definition: "auditor", role_id: "r" })).toContain("codex");
+    expect(triggerAgentFact({})).toBeNull();
   });
 });
 
@@ -272,5 +296,20 @@ describe("a failure that names an agent definition, as someone but the owner rea
     expect(failureNamesDefinition(wentWell)).toBe(false);
     expect(runSummaryForOthers(wentWell)).toBe(wentWell);
     expect(failureNamesDefinition(undefined)).toBe(false);
+  });
+  it("words a failed run's pin failure for others, and leaves a good run that quotes a name alone", () => {
+    const saved = 'Failed: no saved account named "acme-billing" on this machine (saved: home, work)';
+    expect(runSummaryForOthers(saved, { cc_account: "acme-billing" })).not.toContain("acme-billing");
+    expect(runSummaryForOthers(saved, {}, true)).not.toContain("acme-billing");
+    expect(runSummaryForOthers(`Failed: ${PIN_NEVER_FALLS_BACK}`, {}, true)).toContain("pinned");
+    // a pin's name counts only as a whole quoted name, in a run that failed
+    const goodRun = 'Reviewed 3 files for "work" and one for the work queue';
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, false)).toBe(goodRun);
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, true)).toContain("pinned");
+    expect(runSummaryForOthers("Failed: network went away while reading the work queue", { cc_account: "work" }, true)).toBe("Failed: network went away while reading the work queue");
+    expect(runSummaryForOthers(saved, { cc_account: "acme-billing" }, false)).toBe(saved);
+    // a row from before the flag is worded only for a whole sentence, never for a name it happens to quote
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" })).toBe(goodRun);
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, null)).toBe(goodRun);
   });
 });

@@ -3,6 +3,7 @@
 // The verbs run without their drafts: the overlay puts the status back, and
 // run_at is the server's to recompute.
 import type { UndoCtx } from "@platform/engine";
+import { editedAtOf } from "../../triggerEdit";
 import type { UndoPolicy, UndoPolicyEntry } from "../policy";
 import { quoted } from "../labels";
 import { call, cellsOf, rowIds } from "./work";
@@ -46,7 +47,7 @@ function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record
     out.schedule_type = prior.schedule_type;
     if (prior.schedule_type === "recurring") out.interval_ms = prior.interval_ms;
     if (prior.schedule_type === "event") out.event_filter = prior.event_filter;
-    // The run time it had. One that has passed by the time the undo or a redo is applied is the server's to judge (unlapsedSchedule): it never starts a run.
+    // The run time it had. One that has passed by the time the undo is applied is judged as a restore (restoredSchedule): it never starts a run.
     if (prior.schedule_type !== "event" && typeof prior.run_at === "number") out.run_at = prior.run_at;
   }
   return out;
@@ -70,8 +71,11 @@ const EDIT: UndoPolicyEntry = {
       if (!ctx.changes.some((c) => c.id === id && (TRIGGER_STORES as readonly string[]).includes(c.store))) return [];
       const prior = triggerRow(ctx.before, id);
       if (!prior) return [];
-      return [{ action: "editTrigger", args: [id, priorTriggerFields(prior, fields)] }];
+      // The undo says what it is, and when the edit it takes back was made: the server judges a time that has passed by then.
+      return [{ action: "editTrigger", args: [id, { ...priorTriggerFields(prior, fields), restored_at: editedAtOf(fields) }] }];
     },
+    // A redo whose time has passed pauses the trigger (the restore's rule), a write the forward edit never made: it is not a reason to refuse the redo.
+    ignoreFields: ["status"],
   },
 };
 

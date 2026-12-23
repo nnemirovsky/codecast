@@ -2,7 +2,7 @@
 // the trigger while the form is open is shown as it is and is neither undone nor restated by a save of something else.
 // A session-bound trigger has no picker and no read-only claim, a copy reads its definition as its maker does, and the
 // sheet of a read-only copy does not say it applies changes.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { getUndoHistory, undoEntry, _resetUndoStacks } from "@platform/engine";
 import { installModernDom } from "../../test-helpers/modernDom";
 
@@ -181,16 +181,24 @@ test("a teammate's trigger whose definition is private says so, names none, and 
   expect((await created(copy)).agent_definition).toBeUndefined();
 });
 
-test("a teammate's trigger whose private definition is read-only shows read-only and the sheet does not say it applies changes, with no name", async () => {
+test("a teammate's trigger whose private definition is read-only is read-only for the edit, and a copy starts read-only with the box free, with no name", async () => {
   const hidden = { ...audit, agent_definition: undefined, definition: undefined, definition_private: true, definition_private_mode: "propose", mode: "apply" };
   const edit = await mount({ editTask: hidden }, mate);
   expect(edit.text()).toContain("read-only: set by its definition");
   expect(edit.text()).not.toContain("auditor");
   expect(edit.box()!.checked).toBe(true);
   expect(edit.box()!.disabled).toBe(true);
+  // a copy carries no definition, so it can write unless it is told not to: it starts read-only, as its original is, and the box is free
   const copy = await mount({ seedTask: hidden }, mate);
+  expect(copy.box()!.checked).toBe(true);
+  expect(copy.box()!.disabled).toBe(false);
+  expect(copy.text()).not.toContain("read-only: set by its definition");
   await act(async () => copy.button("Set trigger")!.click());
   expect(copy.sheet()).not.toContain("Applies changes");
+  await act(async () => copy.box()!.click());
+  expect(copy.box()!.checked).toBe(false);
+  expect(copy.sheet()).toContain("Applies changes");
+  expect((await created(copy)).mode).toBe("apply");
   const open = await mount({ editTask: { ...hidden, definition_private_mode: "apply" } }, mate);
   expect(open.text()).not.toContain("read-only: set by its definition");
 });
@@ -231,7 +239,7 @@ test("undoing a switch of agent puts back the agent that was absent and the pin 
   expect(f.row()).toMatchObject({ agent_type: "codex" });
   expect(f.row().cc_account).toBeUndefined();
   await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
-  expect(sentFields()).toEqual({ agent_type: "", cc_account: "work" });
+  expect(sentFields()).toEqual({ agent_type: "", cc_account: "work", restored_at: expect.any(Number) });
   expect(f.row().agent_type).toBeUndefined();
   expect(f.row().cc_account).toBe("work");
 });
@@ -246,6 +254,32 @@ test("undoing the new time of a paused once trigger whose time had passed puts t
   expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: past });
   expect(f.row().run_at).toBe(past);
   expect(f.row().status).toBe("paused");
+});
+
+test("undoing a new time of a once trigger whose old time has passed since pauses it, says nothing ran, and the row shows what the server will store", async () => {
+  const soon = Date.now() + 5_000;
+  const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: soon } });
+  await f.type(cadenceOf(f), "5d");
+  await f.save();
+  expect(f.row().run_at).toBeGreaterThan(soon + 86_400_000);
+  setSystemTime(new Date(soon + 1000));
+  try {
+    await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
+  } finally {
+    setSystemTime();
+  }
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  expect(sentFields()).toMatchObject({ schedule_type: "once", run_at: soon, restored_at: expect.any(Number) });
+  expect(f.row()).toMatchObject({ schedule_type: "once", run_at: soon, status: "paused" });
+});
+
+test("undoing the edit of a once trigger that was already due leaves it due", async () => {
+  const past = Date.now() - 3_600_000;
+  const f = await mount({ editTask: { ...base, schedule_type: "once", interval_ms: undefined, run_at: past } });
+  await f.type(cadenceOf(f), "5d");
+  await f.save();
+  await act(async () => { undoEntry(getUndoHistory().items[0]!.id); });
+  expect(f.row()).toMatchObject({ schedule_type: "once", run_at: past, status: "scheduled" });
 });
 
 test("a control the person uses works when the row moved to the value it would have been set to", async () => {
@@ -319,6 +353,9 @@ test("only the owner's copy can leave a missing definition off, a hosted routine
   const bound = { ...audit, originating_conversation_id: "conv1" };
   const edit = await mount({ editTask: bound });
   expect(edit.label("Runs as")).toBeUndefined();
+  // its turns are the session's, so no read-only is offered whatever the trigger's own mode says
+  expect((await mount({ editTask: { ...bound, mode: "propose" } })).box()).toBeNull();
+  expect((await mount({ editTask: { ...base, mode: "propose", originating_conversation_id: "conv1" } })).box()).toBeNull();
   const copy = await mount({ seedTask: bound });
   expect(copy.label("Runs as")).toBeDefined();
   expect(copy.text()).toContain("auditor");

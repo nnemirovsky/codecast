@@ -601,7 +601,7 @@ describe("triggers", () => {
       foreignTriggers: {},
     } as any);
     const undo = await undoOfSettled(() => s().editTrigger(TR, { prompt: "digest v2", title: "Digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 7_200_000, run_at: 99 }));
-    expect(undo).toEqual([["editTrigger", [TR, { prompt: "digest", title: "Nightly digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 }]]]);
+    expect(undo).toEqual([["editTrigger", [TR, { prompt: "digest", title: "Nightly digest", mode: "propose", agent_type: "claude", project_path: "", schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 , restored_at: expect.any(Number) }]]]);
     expect(label()).toBe("Edited “Nightly digest”");
     expect(s().agentTasks[TR]).toMatchObject({ prompt: "digest", title: "Nightly digest", interval_ms: 3_600_000 });
   });
@@ -612,7 +612,7 @@ describe("triggers", () => {
       foreignTriggers: {},
     } as any);
     const undo = await undoOfSettled(() => s().editTrigger(TR, { agent_type: "codex", cc_account: "" }));
-    expect(undo).toEqual([["editTrigger", [TR, { agent_type: "claude", cc_account: "work" }]]]);
+    expect(undo).toEqual([["editTrigger", [TR, { agent_type: "claude", cc_account: "work" , restored_at: expect.any(Number) }]]]);
     expect(s().agentTasks[TR]).toMatchObject({ agent_type: "claude", cc_account: "work" });
     useInboxStore.setState({ agentTasks: { [TR]: { ...s().agentTasks[TR], cc_account: undefined, claude_profile: "claude-go" } } } as any);
     _resetUndoStacks();
@@ -629,7 +629,7 @@ describe("triggers", () => {
       foreignTriggers: {},
     } as any);
     const undo = await undoOfSettled(() => s().editTrigger(TR, { schedule_type: "event", event_filter: { event: "push" } }));
-    expect(undo).toEqual([["editTrigger", [TR, { schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 }]]]);
+    expect(undo).toEqual([["editTrigger", [TR, { schedule_type: "recurring", interval_ms: 3_600_000, run_at: 10 , restored_at: expect.any(Number) }]]]);
     expect(s().agentTasks[TR].schedule_type).toBe("recurring");
   });
 
