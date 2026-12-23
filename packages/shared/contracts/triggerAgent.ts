@@ -301,8 +301,8 @@ export function runSummaryForOthers(summary: string | null | undefined, pins: { 
     return "Failed: the run was not started because the account or profile this trigger is pinned to was not available. Only the trigger's owner sees which";
   }
   if (failureNamesDefinition(summary)) return "Failed: the run was not started because the agent definition this trigger names was not available. Only the trigger's owner sees which";
-  // Any other failure keeps its words and loses only the owner's name, where it stands as a whole quoted name.
-  return failed === true ? names.reduce((out, n) => out.split(`"${n}"`).join('"…"'), summary) : summary;
+  // Any other failure keeps its words and loses only the owner's name, wherever it stands as a whole word ("network" and "worked" keep theirs).
+  return failed === true ? names.reduce((out, n) => out.replace(new RegExp(`(?<!\\w)${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!\\w)`, "g"), "…"), summary) : summary;
 }
 
 /** Why a run whose agent definition is gone does not start: it may be what made the run read-only. The daemon words its

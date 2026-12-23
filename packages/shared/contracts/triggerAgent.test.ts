@@ -319,11 +319,16 @@ describe("a failure that names an agent definition, as someone but the owner rea
     // a pin's name counts only as a whole quoted name, in a run that failed
     const goodRun = 'Reviewed 3 files for "work" and one for the work queue';
     expect(runSummaryForOthers(goodRun, { cc_account: "work" }, false)).toBe(goodRun);
-    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, true)).toBe('Reviewed 3 files for "…" and one for the work queue');
+    expect(runSummaryForOthers(goodRun, { cc_account: "work" }, true)).toBe('Reviewed 3 files for "…" and one for the … queue');
     // a failure that is none of the known sentences keeps its words and loses only the name
     expect(runSummaryForOthers('Failed: step "work" exited 1', { cc_account: "work" }, true)).toBe('Failed: step "…" exited 1');
     expect(runSummaryForOthers('Failed: step "build" exited 1', { cc_account: "work" }, true)).toBe('Failed: step "build" exited 1');
-    expect(runSummaryForOthers("Failed: network went away while reading the work queue", { cc_account: "work" }, true)).toBe("Failed: network went away while reading the work queue");
+    // the name goes wherever it stands as a whole word: unquoted, in a path, in a message, and a name with a dot or a dash
+    expect(runSummaryForOthers("Failed: account work is not logged in", { cc_account: "work" }, true)).toBe("Failed: account … is not logged in");
+    expect(runSummaryForOthers("Failed: ENOENT: open '/Users/a/.codecast/cc-accounts/work/creds.json'", { cc_account: "work" }, true)).toBe("Failed: ENOENT: open '/Users/a/.codecast/cc-accounts/…/creds.json'");
+    expect(runSummaryForOthers("Failed: network error, the job worked and rework: work.", { cc_account: "work" }, true)).toBe("Failed: network error, the job worked and rework: ….");
+    expect(runSummaryForOthers("Failed: acme.io-billing x, acme-io-billing", { claude_profile: "acme.io-billing" }, true)).toBe("Failed: … x, acme-io-billing");
+    expect(runSummaryForOthers("Failed: network went away while reading the work queue", { cc_account: "work" }, true)).toBe("Failed: network went away while reading the … queue");
     expect(runSummaryForOthers(saved, { cc_account: "acme-billing" }, false)).toBe(saved);
     // a row from before the flag is worded only for a whole sentence, never for a name it happens to quote
     expect(runSummaryForOthers(goodRun, { cc_account: "work" })).toBe(goodRun);
