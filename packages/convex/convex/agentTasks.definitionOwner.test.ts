@@ -200,13 +200,13 @@ describe("the web's words", () => {
     const past = Date.now() - 3_600_000;
     const paused = await task({ status: "paused", schedule_type: "once", interval_ms: undefined, run_at: past });
     await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: Date.now() + 5 * DAY });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: past, restored_at: past + 1 });
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: paused, schedule_type: "once", run_at: past, restore: true });
     expect(await w.row(paused)).toMatchObject({ run_at: past, status: "paused" });
     const live = await task({ schedule_type: "once", interval_ms: undefined, run_at: past, short_id: "tr-2" });
     const later = Date.now() + 5 * DAY;
     await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: later });
-    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: past, restored_at: past - 1 });
-    // it was ahead when the edit was made, no longer is: back on its old time and paused, never started by the undo
+    await w.as.mutation(api.agentTasks.webUpdate, { task_id: live, schedule_type: "once", run_at: past, restore: true });
+    // its time is not ahead: back on its old time and paused, never started by the undo
     expect(await w.row(live)).toMatchObject({ run_at: past, status: "paused" });
   });
 });

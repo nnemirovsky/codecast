@@ -17,38 +17,33 @@ export type TriggerEdit = {
   interval_ms?: number;
   run_at?: number;
   event_filter?: TriggerScopeFilter;
-  /** An undo names the time of the edit it takes back. A redo is the same edit sent again, and the action adds it (see runTriggerEdit). */
-  restored_at?: number;
+  /** An undo says so. A redo is the same edit sent again, and the action answers with it (see runTriggerEdit). */
+  restore?: boolean;
 };
 
 type TriggerDraft = { agentTasks: Record<string, any>; foreignTriggers: Record<string, any> };
-/** When each edit's fields were first sent: the same object sent again is a redo (the undo stack replays its recorded args). */
-const firstSent = new WeakMap<object, number>();
-/** When the edit that sent these fields was made (the undo policy names it in the restore it builds). */
-export const editedAtOf = (fields: object): number => firstSent.get(fields) ?? Date.now();
+/** The fields already sent once: the same object sent again is a redo (the undo stack replays its recorded args). */
+const sent = new WeakSet<object>();
 
-/** What an edit action does: apply it to the draft, and answer with when the edit it restores was made, if it is a restore.
- *  An undo names that itself (`restored_at`). A redo is the original fields sent again. A trigger a restore leaves paused says so. */
-export function runTriggerEdit(draft: TriggerDraft, taskId: string, fields: TriggerEdit): boolean | { restored_at: number } {
-  const earlier = firstSent.get(fields);
-  if (earlier === undefined) firstSent.set(fields, Date.now());
-  const restoredAt = fields.restored_at ?? earlier;
-  const row = draft.agentTasks[taskId] ?? draft.foreignTriggers[taskId];
-  const was = row?.status;
-  const ok = applyTriggerEdit(draft, taskId, fields, restoredAt);
-  if (ok && was === "scheduled" && row?.status === "paused") noticeRestorePaused();
-  return restoredAt !== undefined && fields.restored_at === undefined ? { restored_at: restoredAt } : ok;
+/** What an edit action does: apply it to the draft, and answer `{ restore: true }` when it is a redo, which the dispatch
+ *  sends along with the fields (an undo carries the flag itself). A restore that leaves a schedule paused says so. */
+export function runTriggerEdit(draft: TriggerDraft, taskId: string, fields: TriggerEdit): boolean | { restore: true } {
+  const restore = !!fields.restore || sent.has(fields);
+  sent.add(fields);
+  const ok = applyTriggerEdit(draft, taskId, fields, restore);
+  if (ok && restore && fields.schedule_type && (draft.agentTasks[taskId] ?? draft.foreignTriggers[taskId])?.status === "paused") noticeRestorePaused();
+  return restore && !fields.restore ? { restore: true } : ok;
 }
 
 // Mirrors the server's applyTaskUpdate on the draft. The stored
 // event_filter is the server's to write (it resolves the project's repo),
 // so an event schedule only clears the cadence fields here.
-export function applyTriggerEdit(draft: TriggerDraft, taskId: string, edit: TriggerEdit, restoredAt?: number): boolean {
+export function applyTriggerEdit(draft: TriggerDraft, taskId: string, edit: TriggerEdit, restore = false): boolean {
   const t = draft.agentTasks[taskId] ?? draft.foreignTriggers[taskId];
   if (t && !isTriggerEditable(t.status)) return false;
   if (!t) return true;
-  // A plain edit applies as it is: a time the person saves that is already past means "run it". A restore is judged now.
-  const restored = restoredAt === undefined ? { args: edit, pause: false } : restoredSchedule(t, edit, restoredAt);
+  // A plain edit applies as it is: a time the person saves that is already past means "run it". A restore never starts a run (restoredSchedule).
+  const restored = restore ? restoredSchedule(t, edit) : { args: edit, pause: false };
   const fields = restored.args;
   if (fields.title !== undefined) t.title = fields.title.trim() || t.title;
   if (fields.prompt?.trim()) t.prompt = fields.prompt.trim();

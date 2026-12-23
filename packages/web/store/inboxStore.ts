@@ -7455,7 +7455,7 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSlice
   setTriggerInterval: (taskId: string, intervalMs: number) => void;
   // The triggers page's edit form: prompt, title and schedule in one gesture.
   // False when the trigger already ran or ended (the server refuses those).
-  editTrigger: (taskId: string, fields: TriggerEdit) => boolean | { restored_at: number };
+  editTrigger: (taskId: string, fields: TriggerEdit) => boolean | { restore: true };
   /** The same edit, for a caller that needs the server's verdict: rejects with the refusal. */
   editTriggerChecked: (taskId: string, fields: TriggerEdit) => Promise<unknown>;
   // Remove rows from a NON-localFirst collection without planting tombstones —

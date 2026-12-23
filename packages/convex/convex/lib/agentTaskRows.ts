@@ -461,20 +461,19 @@ export async function recordPrecheckSkip(
 // The edit that states the schedule a live trigger already has keeps its next run: one rule for the server and the form.
 export { scheduleRestated } from "@codecast/shared/contracts/triggerAgent";
 
-/** A web edit that takes back (an undo) or does again (a redo) an earlier one: `restoredAt` is when that edit was made.
- *  A schedule time that has passed since is judged when this is applied (restoredSchedule), so a restore never starts a
- *  run by itself, and one that has to stop the trigger does it in the same write. A plain edit (no `restoredAt`) is
- *  applied as it is: a time a person saves that is already past means "run it". */
-export async function restoredUpdate<A extends { schedule_type?: string; interval_ms?: number | null; run_at?: number | null }, R extends { ok: boolean }>(
+/** A web edit that takes back (an undo) or does again (a redo) an earlier one says so with `restore`. Its schedule is
+ *  judged when it is applied (restoredSchedule), so a restore never starts a run by itself, and one that has to stop the
+ *  trigger does it in the same write. A plain edit is applied as it is: a time a person saves that is already past means "run it". */
+export async function restoredUpdate<A extends { schedule_type?: string; run_at?: number | null }, R extends { ok: boolean }>(
   task: Doc<"agent_tasks">,
   args: A,
-  restoredAt: number | undefined,
+  restore: boolean | undefined,
   apply: (args: A) => Promise<R>,
   pause: () => Promise<unknown>,
 ): Promise<R> {
-  if (restoredAt === undefined) return await apply(args);
-  const restored = restoredSchedule(task, args, restoredAt, Date.now());
+  if (!restore) return await apply(args);
+  const restored = restoredSchedule(task, args, Date.now());
   const result = await apply(restored.args);
-  if (result.ok && restored.pause) await pause();
+  if (restored.pause) await pause(); // set only for a scheduled trigger, whose edit the server never refuses
   return result;
 }

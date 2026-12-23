@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { tActive } from "@codecast/shared/i18n";
 
-/** A restore that finds the trigger's time already past leaves it paused, which the person would not guess from the row. */
+/** A restore that leaves a schedule paused (its time passed, or it was paused already) says so: it will not run until resumed. */
 export function noticeRestorePaused(): void {
-  toast(tActive("Paused: its time passed. Resume runs it now"), { id: "trigger-restore-paused" });
+  toast(tActive("Restored, and paused. Resume runs it"), { id: "trigger-restore-paused" });
 }

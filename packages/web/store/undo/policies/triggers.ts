@@ -3,7 +3,6 @@
 // The verbs run without their drafts: the overlay puts the status back, and
 // run_at is the server's to recompute.
 import type { UndoCtx } from "@platform/engine";
-import { editedAtOf } from "../../triggerEdit";
 import type { UndoPolicy, UndoPolicyEntry } from "../policy";
 import { quoted } from "../labels";
 import { call, cellsOf, rowIds } from "./work";
@@ -47,8 +46,8 @@ function priorTriggerFields(prior: any, edited: Record<string, unknown>): Record
     out.schedule_type = prior.schedule_type;
     if (prior.schedule_type === "recurring") out.interval_ms = prior.interval_ms;
     if (prior.schedule_type === "event") out.event_filter = prior.event_filter;
-    // The run time it had. One that has passed by the time the undo is applied is judged as a restore (restoredSchedule): it never starts a run.
-    if (prior.schedule_type !== "event" && typeof prior.run_at === "number") out.run_at = prior.run_at;
+    // Only a once trigger gets its time back. A recurring or event one is armed from now, as the edit that moved it was.
+    if (prior.schedule_type === "once" && typeof prior.run_at === "number") out.run_at = prior.run_at;
   }
   return out;
 }
@@ -61,8 +60,8 @@ function formatInterval(ms: number): string {
 
 // The inverse sends the prior value of every field the edit named. A
 // schedule goes back whole: its type with the cadence or event it ran on, and
-// the run time it had. run_at is not ignored here: an edit that moves only a
-// once trigger's time changes nothing else, and would record no undo.
+// a once trigger's time. run_at is ignored as for setTriggerInterval: the
+// draft and the server arm a recurring one from now.
 const EDIT: UndoPolicyEntry = {
   spec: {
     label: (ctx) => `Edited ${triggerTitle(ctx.before, ctx.args[0] as string)}`,
@@ -71,11 +70,11 @@ const EDIT: UndoPolicyEntry = {
       if (!ctx.changes.some((c) => c.id === id && (TRIGGER_STORES as readonly string[]).includes(c.store))) return [];
       const prior = triggerRow(ctx.before, id);
       if (!prior) return [];
-      // The undo says what it is, and when the edit it takes back was made: the server judges a time that has passed by then.
-      return [{ action: "editTrigger", args: [id, { ...priorTriggerFields(prior, fields), restored_at: editedAtOf(fields) }] }];
+      // The undo says what it is: a restore never starts a run (restoredSchedule).
+      return [{ action: "editTrigger", args: [id, { ...priorTriggerFields(prior, fields), restore: true }] }];
     },
     // A redo whose time has passed pauses the trigger (the restore's rule), a write the forward edit never made: it is not a reason to refuse the redo.
-    ignoreFields: ["status"],
+    ignoreFields: ["run_at", "status"],
   },
 };
 

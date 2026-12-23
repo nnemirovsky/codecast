@@ -2413,15 +2413,15 @@ const TASK_UPDATE_ARG_VALIDATORS = {
 };
 
 export const webUpdate = mutation({
-  args: { task_id: v.id("agent_tasks"), restored_at: v.optional(v.number()), ...TASK_UPDATE_ARG_VALIDATORS },
+  args: { task_id: v.id("agent_tasks"), restore: v.optional(v.boolean()), ...TASK_UPDATE_ARG_VALIDATORS },
   handler: async (ctx, args) => {
     const userId = await getAuthUserId(ctx);
     if (!userId) throw new Error("Unauthorized");
     const task = await getManageableTask(ctx, args.task_id, userId);
     if (!task) return false;
-    const { task_id: _id, restored_at, ...rest } = args;
+    const { task_id: _id, restore, ...rest } = args;
     await requireTriggerConversations(ctx, userId, rest);
-    return (await restoredUpdate(task, rest, restored_at, (a) => applyTaskUpdate(ctx, task, a, { userId, source: "web", person: true }), async () => { await applyPause(ctx, (await ctx.db.get(task._id))!); })).ok; // an undo or a redo names the time of the edit it restores
+    return (await restoredUpdate(task, rest, restore, (a) => applyTaskUpdate(ctx, task, a, { userId, source: "web", person: true }), async () => { await applyPause(ctx, (await ctx.db.get(task._id))!); })).ok; // an undo or a redo says so
   },
 });
 

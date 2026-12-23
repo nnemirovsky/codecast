@@ -113,5 +113,5 @@ export const commonZhCN: Record<string, string> = {
   "Couldn't download. Try again": "无法下载，请重试",
   "Download": "下载",
   "Save {name}": "保存 {name}",
-  "Paused: its time passed. Resume runs it now": "已暂停：时间已过。继续将立即运行",
+  "Restored, and paused. Resume runs it": "已恢复，并已暂停。继续将运行",
 };
