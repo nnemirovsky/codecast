@@ -20,6 +20,7 @@
 //
 // Kept free of electron so it is unit-testable (serverPages.test.js).
 const { originOf, resolveAccessFor } = require("../accessHeaders");
+const { handOver, cookieHeaderFor, setCookiesOf } = require("./proxyCookies");
 
 const CODECAST_PAGE_ORIGIN = "https://a.codecast.sh";
 const MAX_HOPS = 5;
@@ -37,8 +38,11 @@ const SERVER_WORDS = {
   proxy: "The access proxy refused the request. Check Access Headers.",
   unreachable: "Codecast could not reach your server.",
   "other-server": "A page with this name is installed from another server.",
-  "mac-server": "Installing apps from your own server is not available on a Mac yet.",
   "headers-gone": "The access headers for this server are gone. Add them in Access Headers.",
+  "no-cookie": "Your proxy sets no cookie when it lets the headers in, and an app on a Mac stays signed in to a proxy only through its cookie. Turn on the proxy's session cookie, or use Codecast on Windows.",
+  "cookie-refused": "Your proxy refuses the page when it gets only its cookie, and asks for the access headers on every request. An app on a Mac cannot send them with its files, so turn that off in the proxy (Cloudflare calls it Strict service token authentication), or use Codecast on Windows.",
+  "cookie-domain": "Your proxy sets its cookie for more than the page host, so the app could use it to open the rest of your server. Set the cookie for the page host alone, not its parent domain.",
+  "cookie-gone": "The proxy stopped accepting this app's cookie. Check Access Headers, then try again.",
   "own-origin-now": "This server now needs access headers, and this app opens from the server's own address. Set ARTIFACT_EDGE_URL to a host of its own, then install the app again.",
 };
 
@@ -220,6 +224,75 @@ function createPageFetch({ base, getAccess, fetchImpl = fetch }) {
   };
 }
 
+/**
+ * Whether `res` is the page host answering for `slug`, not the proxy's own
+ * page: Codecast's locked answer (the proxy let the request through), or the
+ * ?app=1 JSON naming this very slug.
+ */
+async function isPageAnswer(res, slug) {
+  if (await isCodecastLocked(res)) return true;
+  if (!res.ok) return false;
+  try {
+    const body = await res.clone().json();
+    return !!body && typeof body === "object" && body.slug === slug;
+  } catch {
+    return false;
+  }
+}
+
+const GATE_KEYS = ["k", "e", "m"];
+const gateQs = (gate) => GATE_KEYS.filter((k) => gate && gate[k]).map((k) => `&${k}=${encodeURIComponent(gate[k])}`).join("");
+
+/**
+ * The cookies an access proxy sets for an installed app on a Mac
+ * (proxyCookies.js has the rules): the page host is asked once with the saved
+ * headers, the cookies of that exchange are taken, and then it is asked again
+ * with those cookies alone, which must get the page. Returns {cookies, host}.
+ * Throws a PageError: headers-gone or own-origin-now (the app may not reach its
+ * page now), unreachable, proxy (the proxy refused the headers), no-cookie (it
+ * set none), cookie-domain (a cookie for more than the page host) or
+ * cookie-refused (it refuses the page without the headers, the strict setting).
+ * The headers go to the page's exact origin through createPageFetch, never after
+ * a redirect to another origin; the second request carries none.
+ * `getAccess()` is accessOfPage's answer, `convex` the Convex address saved for
+ * the server (a host of the backend), both read fresh.
+ */
+async function exchangeProxyCookies({ page, slug, gate, getAccess, convex, fetchImpl = fetch, now = Date.now }) {
+  const url = new URL(`${page.base}/${slug}?app=1${gateQs(gate)}`);
+  const pageHost = url.hostname;
+  const reach = async (get, init) => {
+    try {
+      return await get(url.href, { cache: "no-store", ...init });
+    } catch (err) {
+      throw err instanceof PageError ? err : new PageError("unreachable");
+    }
+  };
+  const seen = [];
+  const collecting = async (u, init) => {
+    const res = await fetchImpl(u, init);
+    seen.push(...setCookiesOf(res));
+    return res;
+  };
+  const withHeaders = createPageFetch({ base: page.base, getAccess, fetchImpl: collecting });
+  const first = await reach(withHeaders);
+  if (!(await isPageAnswer(first, slug))) throw new PageError("proxy");
+  const backendHosts = [...backendOrigins({ server: page.server, convex })].map((o) => new URL(o).hostname);
+  const handed = handOver(seen, { pageHost, backendHosts, requestPath: url.pathname, now: now() });
+  if (handed.problem) throw new PageError(handed.problem);
+  if (handed.cookies.length === 0) throw new PageError("no-cookie");
+  // The cookie alone, with no headers at all, must be enough for the page.
+  const alone = createPageFetch({ base: page.base, getAccess: () => ({ state: "ok", pairs: null }), fetchImpl });
+  let second;
+  try {
+    second = await reach(alone, { headers: { Cookie: cookieHeaderFor(handed.cookies, url.pathname) } });
+  } catch (err) {
+    if (err instanceof PageError && err.code === "proxy") throw new PageError("cookie-refused");
+    throw err;
+  }
+  if (!(await isPageAnswer(second, slug))) throw new PageError("cookie-refused");
+  return { cookies: handed.cookies, host: pageHost };
+}
+
 /** The host and path a consent sheet shows for a page: where it opens from, with the slug. */
 function pageAddressOf(base, slug) {
   const url = new URL(base);
@@ -239,6 +312,19 @@ function createServerPages({ server, settings, vault, defaultOrigin = CODECAST_P
     plan: (slug) => (server ? planPage({ server, slug, access: accessFor(server), fetchImpl, defaultOrigin }) : Promise.resolve(null)),
     /** accessOfPage for a record's page, from the headers saved for the page's own server. */
     accessOf: (page) => accessOfPage(page, accessFor(page.server)),
+    /**
+     * The proxy's cookies for `slug` on `page` (exchangeProxyCookies), asked with the headers
+     * saved for the page's own server now. A new install passes its plan before it is recorded.
+     */
+    cookies: ({ page, slug, gate }) =>
+      exchangeProxyCookies({
+        page,
+        slug,
+        gate,
+        getAccess: () => accessOfPage(page, accessFor(page.server)),
+        convex: accessFor(page.server).convex,
+        fetchImpl,
+      }),
     /** fetch for a record's page, or null for a codecast.sh record. */
     fetchFor: (record) => {
       const page = record && record.page;
@@ -259,6 +345,8 @@ module.exports = {
   planPage,
   accessOfPage,
   createPageFetch,
+  exchangeProxyCookies,
+  isPageAnswer,
   isCodecastLocked,
   pageAddressOf,
   createServerPages,
