@@ -68,7 +68,7 @@ function rig({ record = { slug: SLUG, name: "Vitals", page: { base: PAGES, serve
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "machost-proxy-"));
   const socketPath = path.join(dir, "apps.sock");
   const logs = [];
-  const state = { access: "ok", clock: 1_000_000, asks: 0, headersOpened: [], answer };
+  const state = { access: "ok", clock: 1_000_000, asks: 0, headersOpened: [], answer, locked: false };
   const records = { [SLUG]: record, plain: { slug: "plain", name: "Plain" } };
   const host = createMacHost({
     socketPath, hostVersion: "1.2.3", shimBinaryPath: "/usr/bin/true", root: path.join(dir, "Apps"),
@@ -76,6 +76,7 @@ function rig({ record = { slug: SLUG, name: "Vitals", page: { base: PAGES, serve
     registry: { get: (slug) => records[slug] || null },
     proxyCookies: async (slug) => { state.asks += 1; return state.answer(slug); },
     pageAccess: () => ({ state: state.access, pairs: null }),
+    pageLocked: async () => state.locked,
     openAccessHeaders: (slug) => state.headersOpened.push(slug),
     now: () => state.clock,
     log: (...a) => logs.push(a.join(" ")),
@@ -155,6 +156,58 @@ test("one retry after a refusal gets a fresh exchange, a second within ten minut
     assert.equal((await shim.host("proxy-retry")).value.state, "proxy");
     assert.equal(r.state.asks, 3);
   });
+});
+
+test("a 403 that is Codecast's own team gate is no refusal of the proxy: no exchange, no retry spent", async () => {
+  const r = rig();
+  await withShim(r, async (shim) => {
+    r.state.locked = true;
+    assert.deepEqual((await shim.host("proxy-retry", { kind: "page", status: 403 })).value, { state: "locked" });
+    assert.equal(r.state.asks, 0);
+    // A file's 403 is never the gate, and a 401 is never Codecast's.
+    r.state.locked = false;
+    assert.equal((await shim.host("proxy-retry", { kind: "file", status: 403 })).value.state, "ok");
+    r.state.locked = true;
+    assert.equal((await shim.host("proxy-retry", { kind: "page", status: 401 })).value.state, "proxy", "the retry was spent on the file");
+  });
+});
+
+test("a shim that connects after the headers went hears it at once, and one that was stopped hears when it may open again", async () => {
+  const r = rig();
+  r.state.access = "headers-gone";
+  r.state.answer = async () => { throw new PageError("headers-gone"); };
+  await r.host.serve();
+  const first = fakeShim(r.socketPath, SLUG);
+  await first.ready;
+  try {
+    await first.host("report", {});
+    const gone = await first.nextEvent("host-access");
+    assert.equal(gone.state, "headers-gone");
+    assert.equal(gone.headers, true);
+    await first.close();
+    // Back while the headers are still gone: told again, whatever it held.
+    const second = fakeShim(r.socketPath, SLUG);
+    await second.ready;
+    await second.host("report", {});
+    assert.equal((await second.nextEvent("host-access")).state, "headers-gone");
+    await second.close();
+    // Back with the headers saved again, after being told they were gone: told it may open.
+    r.state.access = "ok";
+    const third = fakeShim(r.socketPath, SLUG);
+    await third.ready;
+    await third.host("report", {});
+    assert.deepEqual(await third.nextEvent("host-access"), { state: "ok" });
+    await third.close();
+    // Nothing to say to a shim that connects with all well and was told nothing.
+    const fourth = fakeShim(r.socketPath, SLUG);
+    await fourth.ready;
+    await fourth.host("report", {});
+    assert.equal(fourth.events.filter((e) => e.event === "host-access").length, 0);
+    await fourth.close();
+  } finally {
+    await r.host.stop();
+    fs.rmSync(r.dir, { recursive: true, force: true });
+  }
 });
 
 test("editing the headers gives a refusal that was final another try", async () => {

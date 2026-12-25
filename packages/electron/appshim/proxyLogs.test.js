@@ -1,0 +1,60 @@
+// Run: node --test packages/electron/appshim/proxyLogs.test.js
+//
+// The shim has no Swift compiler here, so this reads its sources: the cookie of an
+// app behind an access proxy may reach no log line, no print and no debug dump.
+// Debug.swift (the SIGUSR handlers) and every other file are held to it.
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const SOURCES = path.join(__dirname, "Sources");
+const files = fs.readdirSync(SOURCES).filter((f) => f.endsWith(".swift"));
+const LOG = /\b(shimLog|print|NSLog|debugPrint|os_log|Logger|log)\s*\(/;
+
+test("no log, print or debug line in the shim names a cookie, but the count", () => {
+  assert.ok(files.includes("Debug.swift") && files.includes("ProxyPage.swift"));
+  const offenders = [];
+  for (const file of files) {
+    fs.readFileSync(path.join(SOURCES, file), "utf8").split("\n").forEach((line, i) => {
+      if (!LOG.test(line) || /^\s*(\/\/|\/\/\/)/.test(line)) return;
+      if (/cookie/i.test(line) && !line.includes("ProxyCookies.summary(cookies)")) offenders.push(`${file}:${i + 1}: ${line.trim()}`);
+    });
+  }
+  assert.deepEqual(offenders, []);
+});
+
+test("the only cookie a log line may carry is the count, which holds no value", () => {
+  const swift = fs.readFileSync(path.join(SOURCES, "ProxyCookies.swift"), "utf8");
+  const summary = swift.match(/static func summary\([^)]*\) -> String \{([^}]*)\}/);
+  assert.ok(summary, "summary exists");
+  assert.match(summary[1], /count/);
+  assert.doesNotMatch(summary[1], /\.value|\.name|\.domain/);
+});
+
+test("the debug dump writes pictures of the shim's own windows and never the cookie store", () => {
+  const debug = fs.readFileSync(path.join(SOURCES, "Debug.swift"), "utf8");
+  assert.doesNotMatch(debug, /httpCookieStore|HTTPCookie|websiteDataStore|document\.cookie/);
+});
+
+test("nothing that writes to disk in the shim touches the cookie or its store", () => {
+  for (const file of files) {
+    const text = fs.readFileSync(path.join(SOURCES, file), "utf8");
+    if (!/\.write\(|\.write\(to|UserDefaults|FileManager|Data\(contentsOf|\.writeToFile|NSKeyedArchiver/.test(text)) continue;
+    for (const line of text.split("\n")) {
+      if (/^\s*\/\//.test(line)) continue;
+      if (/(write|UserDefaults|archive)/i.test(line) && /(cookie|proxy\.held|proxyDataStore)/i.test(line)) assert.fail(`${file}: ${line.trim()}`);
+    }
+  }
+});
+
+test("the shim's web views use the store that writes nothing, and only apps behind a proxy do", () => {
+  const page = fs.readFileSync(path.join(SOURCES, "ProxyPage.swift"), "utf8");
+  assert.match(page, /static let proxyDataStore = WKWebsiteDataStore\.nonPersistent\(\)/);
+  assert.match(page, /conf\.websiteDataStore = Self\.proxyDataStore/);
+  const main = fs.readFileSync(path.join(SOURCES, "main.swift"), "utf8");
+  // Apps from codecast.sh keep the store they have: the only way main.swift reaches the in-memory store is the proxy flag.
+  assert.match(main, /if config\.proxyCookie \{ configureProxy\(conf\) \}/);
+  assert.doesNotMatch(main, /websiteDataStore|nonPersistent/);
+  assert.match(main, /proxyCookie: \(info\["CodecastProxyCookie"\] as\? NSNumber\)\?\.boolValue \?\? false/, "no key in the plist, no proxy mode");
+});

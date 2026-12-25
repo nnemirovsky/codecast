@@ -48,6 +48,7 @@
 //   onStatus(slug)          a shim connected, went away or reported
 //   proxyCookies(slug)      -> {cookies, host} the access proxy's cookie for an app of a
 //                           self-hosted server (host.js; throws a serverPages PageError)
+//   pageLocked(slug)        -> whether a 403 of the page is Codecast's own team gate, not the proxy
 //   pageAccess(slug)        -> {state, pairs} what the app may do now (headers saved or gone)
 //   openAccessHeaders(slug) opens Codecast > Access Headers for the app's server
 //   now()                   the clock (ms), for the retry rule
@@ -117,6 +118,7 @@ function createMacHost(deps) {
     log = () => {},
     registry = null,
     proxyCookies = null,
+    pageLocked = null,
     pageAccess = () => ({ state: "ok", pairs: null }),
     openAccessHeaders = () => {},
     now = Date.now,
@@ -178,6 +180,18 @@ function createMacHost(deps) {
     return { state, title: `${record.name || slug} cannot open`, detail: SERVER_WORDS[state] || "Codecast could not get the proxy's cookie.", headers: false };
   }
 
+  const isProxyApp = (slug) => {
+    const record = recordOf(slug);
+    return !!(record && record.page && record.page.proxy);
+  };
+
+  /** What an app of a proxy is to be told about its access now: {state:"ok"} or the stop with its words. Null for any other app. */
+  function accessNotice(slug) {
+    if (!isProxyApp(slug)) return null;
+    const state = accessStateOf(pageAccess(slug).state);
+    return state === "ok" ? { state } : stopFor(slug, state);
+  }
+
   const accessStateOf = (state) => (state === "headers-gone" || state === "own-origin" ? state : "ok");
 
   async function askProxy(slug) {
@@ -201,7 +215,9 @@ function createMacHost(deps) {
     return exchanging.get(slug);
   }
 
-  async function proxyRetry(slug) {
+  async function proxyRetry(slug, data) {
+    // Codecast's own team gate answers 403 too: that is the page, not the proxy, and no retry.
+    if (data && data.kind === "page" && data.status === 403 && typeof pageLocked === "function" && (await pageLocked(slug).catch(() => false))) return { state: "locked" };
     const last = retried.get(slug);
     if (last !== undefined && now() - last < RETRY_WINDOW_MS) return stopFor(slug, "proxy");
     retried.set(slug, now());
@@ -219,6 +235,12 @@ function createMacHost(deps) {
     if (!conns.has(slug)) conns.set(slug, new Set());
     conns.get(slug).add(conn);
     conn.send({ event: "host-state", data: { signedIn: !!signedIn() } });
+    // A shim that was away while the headers went hears it now, whatever it held.
+    const access = accessNotice(slug);
+    if (access && (access.state !== "ok" || (accessSeen.get(slug) || "ok") !== "ok")) {
+      accessSeen.set(slug, access.state === "ok" ? "ok" : access.state);
+      conn.send({ event: "host-access", data: access });
+    }
     onStatus(slug);
   }
 
@@ -237,7 +259,7 @@ function createMacHost(deps) {
       case "proxy-cookies":
         return proxyAnswer(slug);
       case "proxy-retry":
-        return proxyRetry(slug);
+        return proxyRetry(slug, data);
       case "access-headers":
         await openAccessHeaders(slug);
         return null;
@@ -344,12 +366,10 @@ function createMacHost(deps) {
     // The headers were edited: a refusal that was final is worth another try.
     retried.clear();
     for (const slug of conns.keys()) {
-      const record = recordOf(slug);
-      if (!record || !record.page || !record.page.proxy) continue;
-      const state = accessStateOf(pageAccess(slug).state);
-      if ((accessSeen.get(slug) || "ok") === state) continue;
-      accessSeen.set(slug, state);
-      emit(slug, "host-access", state === "ok" ? { state } : stopFor(slug, state));
+      const notice = accessNotice(slug);
+      if (!notice || (accessSeen.get(slug) || "ok") === notice.state) continue;
+      accessSeen.set(slug, notice.state);
+      emit(slug, "host-access", notice);
     }
   }
 
