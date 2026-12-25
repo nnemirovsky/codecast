@@ -32,6 +32,7 @@ const cookieLine = (extra = "") => `CAS=${COOKIE}; Path=/; HttpOnly; Secure${ext
  *   parent    the same, with Domain=example.com (the backend's parent domain)
  *   none      lets the headers in and sets no cookie
  *   strict    wants the headers on every request: the cookie alone is refused
+ *   notice    answers the cookie alone with a 200 page of its own, not the app's
  * Every request is recorded with its headers.
  */
 function proxy({ mode = "host", cookie = cookieLine(), page = () => json(INFO) } = {}) {
@@ -41,6 +42,7 @@ function proxy({ mode = "host", cookie = cookieLine(), page = () => json(INFO) }
     calls.push({ url, headers, redirect: init.redirect });
     const lets = headers.get("x-proxy-secret") === TOKEN;
     const withCookie = headers.get("cookie") === `CAS=${COOKIE}`;
+    if (!lets && withCookie && mode === "notice") return new Response("<html>please accept the terms</html>", { status: 200, headers: { "content-type": "text/html" } });
     if (!lets && !(withCookie && mode !== "strict")) return new Response("sign in", { status: 302, headers: { location: "https://login.example.com/sign-in" } });
     const res = page(url);
     if (lets && mode !== "none") res.headers.append("set-cookie", mode === "parent" ? cookieLine("; Domain=example.com") : cookie);
@@ -125,6 +127,12 @@ test("a proxy that sets no cookie cannot be used: the install says so", async ()
   assert.equal(await codeOf(ask(pagesOver(p))), "no-cookie");
   assert.equal(p.calls.length, 1);
   assert.match(SERVER_WORDS["no-cookie"], /sets no cookie/);
+});
+
+test("a proxy that answers the cookie alone with a page of its own is refused, not installed", async () => {
+  const p = proxy({ mode: "notice" });
+  assert.equal(await codeOf(ask(pagesOver(p))), "cookie-refused");
+  assert.equal(p.calls.length, 2);
 });
 
 test("the strict setting, headers wanted on every request, is refused when the cookie alone does not get the page", async () => {

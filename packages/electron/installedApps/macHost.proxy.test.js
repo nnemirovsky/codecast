@@ -359,6 +359,31 @@ test("the page a bundle opens is the address its install recorded, under that ad
   assert.equal(pageUrlFor("k3j2h4ab", { k: "key1" }), "https://a.codecast.sh/k3j2h4ab?host=app&k=key1", "codecast.sh as before");
 });
 
+test("an install tells the bundle writer whether the app sits behind a proxy, and which address it opens", async () => {
+  const installer = require("../appshim/install");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "machost-proxy-opts-"));
+  const shim = path.join(dir, "shim");
+  fs.writeFileSync(shim, "shim");
+  const png = path.join(dir, "icon.png");
+  fs.writeFileSync(png, "png");
+  const real = installer.install;
+  const seen = [];
+  installer.install = (opts) => (seen.push(opts), { path: opts.appPath });
+  try {
+    const host = createMacHost({ socketPath: path.join(dir, "apps.sock"), hostVersion: "1.2.3", shimBinaryPath: shim, root: path.join(dir, "Apps"), register: false, home: path.join(dir, "home"), call: async () => ({ ok: true }) });
+    const info = (slug, name) => ({ slug, title: name, version: 1, app: { name, window: {}, tray: {} }, gate: { k: "key1" } });
+    await host.install({ record: { slug: "aaa", page: { base: `${PAGES}/cli/a`, server: "https://codecast.example.com", own: false, proxy: true } }, info: info("aaa", "Vitals"), icons: { png } });
+    await host.install({ record: { slug: "bbb", page: { base: PAGES, server: "https://codecast.example.com", own: true, proxy: false } }, info: info("bbb", "Pulse"), icons: { png } });
+    await host.install({ record: { slug: "ccc" }, info: info("ccc", "Echo"), icons: { png } });
+    assert.deepEqual(seen.map((o) => o.proxyCookie), [true, false, false]);
+    assert.equal(seen[0].pageUrl, `${PAGES}/cli/a/aaa?host=app&k=key1`);
+    assert.equal(seen[2].pageUrl, "https://a.codecast.sh/ccc?host=app&k=key1");
+  } finally {
+    installer.install = real;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("an install behind a proxy writes a bundle with that address and the flag, and one from codecast.sh has neither", { skip: !mac, timeout: 60_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "machost-proxy-"));
   const shim = path.join(dir, "shim");

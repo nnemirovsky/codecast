@@ -240,6 +240,17 @@ test("the host answers the Mac host's cookie asks from the record's own page, an
   open.done();
 });
 
+test("the exchange for the Mac host gets only the page's gate keys, never an identity token the record holds", async () => {
+  const r = rig({ platformName: "mac" });
+  r.consent.answers.push({ grants: [] });
+  await r.shell("apps:install", INFO);
+  r.registry.update(SLUG, { gate: { ...r.registry.gateOf(SLUG), i: "identity-token", x: "other", e: "env1", m: "mode1" } });
+  r.cookieAsks.length = 0;
+  await r.deps().proxyCookies(SLUG);
+  assert.deepEqual(r.cookieAsks[0].gate, { k: "key1", e: "env1", m: "mode1" });
+  r.done();
+});
+
 test("a server's refusal is handed to the shell as words, with no sheet and no record", async () => {
   for (const code of ["own-origin", "no-address", "codecast-edge", "proxy", "no-https"]) {
     const r = rig({ plan: async () => { throw new PageError(code); } });
