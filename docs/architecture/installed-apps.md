@@ -484,9 +484,8 @@ An installed app is the page itself, not the page inside codecast's chrome.
 
 With a self-hosted server chosen in the menu (Codecast > Server), an install
 opens from that server's page address, not from `https://a.codecast.sh`. The
-Windows and Linux host does this. The Mac shim does not yet: on a Mac an install
-with a server chosen is refused with "Installing apps from your own server is
-not available on a Mac yet", and nothing is asked or recorded.
+Windows and Linux host sends the saved headers itself; the Mac shim gets the
+proxy's cookie instead (see "macOS: the proxy's cookie" below).
 
 - **Where the address comes from.** Only from the server the person confirmed
   in the menu. Never from a page, a link, a renderer message or the
@@ -583,7 +582,80 @@ not available on a Mac yet", and nothing is asked or recorded.
   are outside the rule: the first three get none, the last holds no header.
   The main process asks with Node's fetch, so a client certificate and the
   system proxy settings are not used for those requests (facts, icons and
-  discovery). Mac: not yet (part 2).
+  discovery).
+
+### macOS: the proxy's cookie
+
+A Mac app is a `WKWebView`, which can put headers on the document request but
+not on the images and scripts the page then loads. So the shim never gets the
+headers. Codecast (main) sends them once to the page host and hands the shim
+only the cookie the proxy answers with. Decided with the maintainer on
+codecast-sh/codecast#693 ("B").
+
+- **The exchange** (`serverPages.js` `exchangeProxyCookies`, rules in
+  `proxyCookies.js`). `GET <base>/<slug>?app=1[&k&e&m]` through the same page
+  fetch the Windows host uses (`createPageFetch`: exact origin, https, a
+  redirect to another origin is the proxy's refusal, headers read fresh from
+  the app's own server). The cookies of that exchange (every hop within the
+  host) are taken from `Set-Cookie` and from nothing else. The answer must be
+  the page host's own: Codecast's locked JSON, or the `?app=1` JSON naming the
+  slug, so a proxy's sign-in page with a cookie is no pass.
+- **Which cookies are the proxy's.** All of them. Nothing that answers for a
+  page sets a cookie: the backend's page route (`artifactsHttp.ts`, the
+  `/cli/a/` handler in `http.ts`), the web redirect (`artifactRedirect.ts`) and
+  the artifact edge (`infra/artifact-edge`) send no `Set-Cookie`.
+  `proxyCookies.test.js` reads those sources and goes red the day one of them
+  does, so someone has to decide then how the two are told apart. What the page
+  sets itself, in the app, never leaves the app.
+- **A cookie that reaches the backend.** Domain is compared in lower case, with
+  leading and trailing dots dropped, in punycode. A cookie whose Domain covers
+  any host of the backend (the server's host, the saved Convex address and its
+  `.convex.site` twin: equal or a parent), or a host-only cookie on a page host
+  that is the backend's host (another port is the same host to a cookie), hands
+  nothing over: an install is refused ("cookie-domain"), and a cookie renewed
+  later is dropped with the same words on the app's cover. A Domain that does not
+  take in the page host is a cookie browsers refuse and is dropped. A page host
+  that is a subdomain of the backend's, with a host-only cookie, is fine. The
+  shim sets every cookie host-only for the page host, Secure, whatever the proxy
+  wrote, and `SameSite` Lax or Strict as the proxy set it.
+- **Install refuses** a proxy that sets no cookie ("no-cookie") and one that
+  refuses the page when it gets only the cookie, with no headers ("cookie-refused",
+  the strict setting: Cloudflare calls it Strict service token authentication).
+  The install makes that second request itself, before the sheet. The
+  confirmation shows the host the page opens from, as on Windows.
+- **The shim asks over the socket** (`proxy-cookies` at start, `proxy-retry` once
+  after a refusal, `access-headers` for its button) and answers come back as
+  `{state:"ok", cookies, host}` or `{state, title, detail, headers}`: the words and
+  the control are Codecast's JavaScript's (`covers.js noticeWords`, the Windows
+  texts), the shim only shows them. The shim refuses cookies for any other host.
+  Asks that come together share one exchange.
+- **No loop.** A refusal of the page (401, 403, or the redirect of the main frame
+  to a sign-in page while the page loads) or of a file (401, 403 of a same-origin
+  resource, seen by a watcher script in a content world of its own) is reported
+  once, only while the cookie is in use and no ask is running. The host answers
+  the first with a fresh exchange. A second within ten minutes of that retry gets
+  the message and no exchange. Editing the headers gives a final refusal another
+  try. A 403 that is Codecast's own team gate (`pageLocked`) is no refusal.
+- **Memory only.** A bundle behind a proxy carries `CodecastProxyCookie` in its
+  plist (nothing else of this: no cookie, no header). Its web views use
+  `WKWebsiteDataStore.nonPersistent()`, so the cookie is never in a file. The
+  price is that what the page keeps, localStorage, IndexedDB and its own cookies,
+  is gone when the app quits, like a private window. A persistent store would
+  keep the page's storage but the cookie would be at WebKit's mercy about disk;
+  that was not verified on a Mac, so the guarantee wins. Apps from codecast.sh
+  have no such key and keep the store they have.
+- **Stopping.** `accessChanged()` and a shim's connection tell an app of a proxy
+  `host-access {state}`: headers removed, its server forgotten, or its page host
+  now the backend's. The shim deletes the cookie, blanks the page and shows the
+  host's words; `{state:"ok"}` after a stop asks again. Switching servers never
+  gives an app the other server's cookie: the exchange reads the headers of
+  `page.server`.
+- **Logs.** No log line, error or reply of `macHost.js`, `protocol.js` or the shim
+  carries a cookie (tests: `macHost.proxy.test.js`, `protocol.test.js`,
+  `appshim/proxyLogs.test.js`). The shim logs a count of cookies.
+- **Who can ask.** Another program of the same user can connect to
+  `apps.sock` (0600), name an app and ask for its cookie while that app lives.
+  It works for the page host only and expires. The token cannot be had that way.
 
 ## Facts: version, relation and policy
 
