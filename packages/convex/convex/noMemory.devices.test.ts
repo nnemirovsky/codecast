@@ -52,7 +52,7 @@ describe("cast spawn --no-memory", () => {
     const starts = (await s.commands()).filter((c) => c.command === "start_session");
     expect(starts.map((c) => c.target_device_id).sort()).toEqual(["new-mac", "old-mac"]);
     expect(JSON.parse(starts.find((c) => c.target_device_id === "new-mac")!.args).no_memory).toBe(true);
-    expect(JSON.parse(starts.find((c) => c.target_device_id === "old-mac")!.args).no_memory).toBe(false);
+    expect("no_memory" in JSON.parse(starts.find((c) => c.target_device_id === "old-mac")!.args)).toBe(false);
   });
 
   test("a session that is without memory only by its spawner is refused the same way", async () => {

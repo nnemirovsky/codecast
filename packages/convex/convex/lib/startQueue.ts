@@ -550,8 +550,8 @@ export async function enqueueStartSession(
   if (opts.stableMode) args.stable_mode = opts.stableMode;
   if (opts.stableExclude?.length) args.stable_exclude = opts.stableExclude;
   if (opts.definition) args.definition = opts.definition;
-  // The flag as the row has it now. A daemon uses it only when it cannot ask the server itself (cli noMemoryLaunch.ts); older daemons ignore it.
-  if (conv) args.no_memory = conv.no_memory === true;
+  // The flag as the row has it now, only when it is on, so an ordinary start's args stay as they were. A daemon uses it only when it cannot ask the server itself (cli noMemoryLaunch.ts); older daemons ignore it.
+  if (conv?.no_memory === true) args.no_memory = true;
 
   return await ctx.db.insert("daemon_commands", {
     user_id: userId,
