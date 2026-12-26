@@ -19,23 +19,22 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { findConversationBySessionReference, resolveConversationRefRanked } from "../conversationSessionLookup";
 import { canAccessConversation } from "./access";
-import { leavesNoMemory, resolveSearchSelf, searchParentLookup } from "./searchSelf";
+import { leavesNoMemory, resolveSearchSelf } from "./searchSelf";
+import { startedInRun } from "./sessionStarts";
 import { NO_MEMORY_CALLER_REFUSAL, NO_MEMORY_TARGET_REFUSAL, type Caller } from "./noMemory";
 
 /** How far up a session's birth links the gate walks: one indexed read a hop. A deeper tree is read as if it ended here (docs/architecture/no-memory.md). */
 export const TREE_HOPS = 25;
 
-/** The session a conversation was started from: its parent (a subagent, a workflow station under its run's primary), else the session that spawned it, forked it, or ran the workflow it is the primary of. A parent link made by adopting (`adopted_at`: a drag, or a call with `adopt_parent`) is a move, not a start, so it is passed over: otherwise a session could adopt another under itself and read it, and an ordinary one dragged under a session without memory would lose its own reads. */
+/** The session a conversation was started from: its parent (a subagent, a workflow station under its run's log), else the session that spawned it, forked it, or ran the workflow it is the log of. Two links are not starts and are passed over, because an agent can make either about a session it did not start, and would then read it: a parent link made by adopting (`adopted_at`: a drag, or a call with `adopt_parent`), and the run a session was reported to as a station (`workflow_run_id` of a workflow sub), which only counts for the flag (`inQuietRun`). */
 function birthParentLookup(ctx: QueryCtx) {
-  const parentOf = searchParentLookup(ctx);
   return async (conv: Doc<"conversations">): Promise<Id<"conversations"> | undefined> => {
-    const parent = await parentOf(conv.adopted_at == null ? conv : { ...conv, parent_conversation_id: undefined });
-    if (parent) return parent;
+    if (conv.parent_conversation_id && conv.adopted_at == null) return conv.parent_conversation_id;
     if (conv.spawned_by_conversation_id) return conv.spawned_by_conversation_id;
     if (conv.forked_from) return conv.forked_from;
     if (conv.is_workflow_primary && conv.workflow_run_id) {
       const run = await ctx.db.get(conv.workflow_run_id);
-      return run?.spawner_conversation_id ?? undefined;
+      return run?.primary_conversation_id === conv._id ? run.spawner_conversation_id : undefined;
     }
     return undefined;
   };
@@ -67,10 +66,20 @@ function birthWalk(ctx: QueryCtx) {
     }
     return chain;
   };
+  /** Whether `conv` started as a station of a run without memory. It closes the station to others and holds it to its own tree, and opens nothing: the run is no birth link. */
+  const inQuietRun = async (conv: Doc<"conversations">): Promise<boolean> => {
+    const run = conv.is_workflow_sub && conv.workflow_run_id ? await ctx.db.get(conv.workflow_run_id) : null;
+    if (!run || !startedInRun(conv, run)) return false;
+    for (const id of [run.primary_conversation_id, run.spawner_conversation_id]) {
+      const host = id ? await row(id) : null;
+      if (host && (await ancestry(host)).some(leavesNoMemory)) return true;
+    }
+    return false;
+  };
   /** The topmost session without memory above `conv` (or `conv`), or null when none runs without memory. A child linked to its parent after it started has not copied the flag yet, so a flagged ancestor counts for it. */
   const treeTop = async (conv: Doc<"conversations">): Promise<Doc<"conversations"> | null> => {
     const chain = await ancestry(conv);
-    for (let i = chain.length - 1; i >= 0; i--) if (leavesNoMemory(chain[i])) return chain[i];
+    for (let i = chain.length - 1; i >= 0; i--) if (leavesNoMemory(chain[i]) || (await inQuietRun(chain[i]))) return chain[i];
     return null;
   };
   /** Whether `target` is `top` or was started below it. */

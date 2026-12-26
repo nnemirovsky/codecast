@@ -175,7 +175,7 @@ describe("the tree a session without memory belongs to", () => {
     const run = await w.t.run((ctx: any) => ctx.db.insert("workflow_runs", { user_id: w.ana, status: "running", node_statuses: [], started_at: Date.now(), updated_at: Date.now(), spawner_conversation_id: w.quiet } as any));
     const primary = await w.conv({ no_memory: true, title: "Run log", session_id: "sess-primary", is_workflow_primary: true, workflow_run_id: run });
     await w.t.run((ctx: any) => ctx.db.patch(run, { primary_conversation_id: primary }));
-    const station = await w.conv({ no_memory: true, title: "Station", session_id: "sess-station", is_workflow_sub: true, workflow_run_id: run });
+    const station = await w.conv({ no_memory: true, title: "Station", session_id: "sess-station", is_workflow_sub: true, workflow_run_id: run, parent_conversation_id: primary }); // as the runner starts one
     for (const target of ["sess-quiet", "sess-primary"]) {
       expect((await w.call("/cli/read", { conversation_id: target }, { session: "sess-station" })).status, target).not.toBe(403);
     }
