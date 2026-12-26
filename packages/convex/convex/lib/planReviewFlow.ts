@@ -13,7 +13,7 @@ import { writingSessionOfRef } from "../conversationSessionLookup";
 import { enqueuePendingMessage } from "../pendingMessages";
 import { decisionAnswerClientId, formatDecisionAnswer } from "@codecast/shared/contracts";
 import { sha256Hex } from "./hash";
-import { PLAN_OVERVIEW_BLOCK, PLAN_UNSENT_NOTES_MAX, planNoteTaken, planNotesFullWords, planFolders, planPathRefusal, planRootRefusal } from "@codecast/shared/contracts/planReview";
+import { PLAN_OVERVIEW_BLOCK, PLAN_UNSENT_NOTES_MAX, planNoteTaken, planNotesFullWords, planNotesTooLongWords, planFolders, planPathRefusal, planRootRefusal } from "@codecast/shared/contracts/planReview";
 import { notesForViewer, parsePlanNotes, unsentNotesOf, writeNotes } from "./planNotes";
 import {
   APPROVE, CHANGES, PLAN_FILE_MAX_BYTES, PLAN_OPTIONS,
@@ -203,7 +203,8 @@ export async function answerPlanReview(ctx: Ctx, userId: Id<"users">, a: { decis
   const written = carried.drafts.length ? await writeNotes(ctx, userId, review.plan_id, carried.drafts) : null;
   if (written?.over) return { refused: "too_many", over: written.over, error: planNotesFullWords(written.over) };
   const notTaken = carried.skipped + (written?.refused.length ?? 0);
-  if (notTaken) return { refused: "not_taken", count: notTaken, error: `${notTaken} of your notes could not be saved (a round that is not open, or a note that is not valid): reload the page and try again` };
+  // Nothing is cut to fit: a note past its limits is named as such, the others by what is wrong with a note the server cannot hold.
+  if (notTaken) return { refused: "not_taken", count: notTaken, ...(carried.tooLong ? { reason: "too_long" } : {}), error: carried.tooLong ? planNotesTooLongWords(carried.tooLong) : `${notTaken} of your notes could not be saved (a round that is not open, or a note that is not valid): reload the page and try again` };
   // The person's own notes only: another person's unsent drafts stay theirs to send, never sent under this name. Read by index, at most what the plan keeps for them.
   const unsent = (await unsentNotesOf(ctx, userId, review.plan_id))
     .filter((n) => planNoteTaken(n))

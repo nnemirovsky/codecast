@@ -46,6 +46,8 @@ const AFTER_CONVERSATIONS: ReadonlyArray<readonly [string, string, string]> = [
   ["suggestion_outcomes", "by_user_created", "user_id"],
   // The texts of their plans, agent versions and what they typed into a plan doc.
   ["plan_versions", "by_user", "user_id"],
+  // The notes they wrote on a plan, on a teammate's session too (the owner's go with the session, plan_rounds with it).
+  ["plan_notes", "by_author_client", "author_id"],
   ["notifications", "by_recipient", "recipient_user_id"],
   ["daemon_logs", "by_user_timestamp", "user_id"],
   ["reviews", "by_reviewer", "reviewer_user_id"],

@@ -29,7 +29,8 @@ export const settle = async () => { for (let quiet = 0; quiet < 6;) { await new 
 
 // convex-test mints ids like "0000000000000010007conversations", which the store takes for stubs it cannot send
 // (defaultIsServerId: 32 chars of [a-z0-9]). The window sees each as a 32-char alias, and the wire maps them back.
-const TEST_ID = /^0{3,}\d+[a-z_]+$/;
+const TEST_ID = /0{3,}\d+[a-z_]+/g;
+const ALIAS = /[a-z0-9]{31}z/g;
 const aliasOf = new Map<string, string>();
 const realOf = new Map<string, string>();
 const alias = (id: string): string => {
@@ -47,8 +48,9 @@ const mapIds = (v: any, f: (s: string) => string): any => {
   if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [f(k), mapIds(x, f)]));
   return v;
 };
-const toWindow = (v: any) => mapIds(v, (s) => (TEST_ID.test(s) ? alias(s) : s));
-const toServer = (v: any) => mapIds(v, (s) => realOf.get(s) ?? s);
+// An id inside a message (a decision answer's tag) crosses too.
+const toWindow = (v: any) => mapIds(v, (s) => s.replace(TEST_ID, (m) => alias(m)));
+const toServer = (v: any) => mapIds(v, (s) => s.replace(ALIAS, (m) => realOf.get(m) ?? m));
 
 export async function planWire() {
   const w: World = await world();

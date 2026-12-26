@@ -5,7 +5,8 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { api } from "@codecast/convex/convex/_generated/api";
 import { text } from "@codecast/convex/convex/planReview.testkit";
-import { owner, planWire, st } from "./fixtures/planWire";
+import { personMayResolve } from "@codecast/shared/contracts/decisionChecking";
+import { owner, planWire, settle, st } from "./fixtures/planWire";
 
 setDefaultTimeout(60_000);
 afterEach(() => st()._clearDispatch(owner));
@@ -128,5 +129,53 @@ describe("a note, written, edited and deleted", () => {
     expect(p.refused()).toEqual([]);
     // A note write paints nothing of the card: no patch of the answer rides with it.
     for (const c of writes) expect(c.patches?.session_decisions ?? {}).toEqual({});
+  });
+});
+
+describe("the generic answer of a decision (every screen but the plan's page)", () => {
+  test("a pick changes nothing on a plan's card: no paint, no dispatch, no message to the agent", async () => {
+    const p = await planWire();
+    await p.open("ada");
+    const before = p.calls.length;
+    const result = st().answerDecision(p.card()._id, { index: 0 });
+    await result;
+    await settle();
+    expect(p.card().status).toBe("pending");
+    // Not even the dispatch of a message: the pick is dropped where it is made.
+    expect(p.calls.slice(before).filter((c) => c.action === "sendMessage")).toEqual([]);
+    const s = await p.server();
+    expect(s.card.status).toBe("pending");
+    expect(s.sent).toEqual([]);
+  });
+
+  test("a dismissal is still the card's own: it leaves the queue and tells the agent nothing", async () => {
+    const p = await planWire();
+    await p.open("ada");
+    await st().answerDecision(p.card()._id, { dismiss: true });
+    await settle();
+    const s = await p.server();
+    expect(s.card.status).toBe("dismissed");
+    expect(s.sent).toEqual([]);
+    expect(p.card().status).toBe("dismissed");
+    expect(p.refused()).toEqual([]);
+  });
+});
+
+describe("a teammate the card does not ask", () => {
+  test("the buttons are not hers by the server's own rule, and a press she makes anyway is turned away: no paint, no message, her note kept", async () => {
+    const p = await planWire();
+    await p.open("bea");
+    const bea = String(st().currentUser._id);
+    expect(personMayResolve(p.card(), bea)).toBe(false);
+    expect(personMayResolve(p.card(), p.ada)).toBe(true);
+    await p.write("n1", "split this step");
+    expect(await p.press("changes")).toEqual({ kind: "failed" });
+    // The server answered { error }, which is no kind of refusal and no other device's win: nothing was answered.
+    expect(p.refused()).toEqual([]);
+    expect(p.card().status).toBe("pending");
+    const s = await p.server();
+    expect(s.card.status).toBe("pending");
+    expect(s.sent).toEqual([]);
+    expect(p.batch().map((c) => c.id)).toEqual(["n1"]);
   });
 });

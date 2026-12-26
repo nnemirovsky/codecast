@@ -7,7 +7,7 @@
 
 import { isRefusedDispatchError } from "../store/mutativeMiddleware";
 import { useInboxStore } from "../store/inboxStore";
-import { planNoteTaken } from "@codecast/shared/contracts/planReview";
+import { planNoteTaken, planNoteTooLong } from "@codecast/shared/contracts/planReview";
 import { planAnswerRefusal } from "./planReview";
 import { carriedNotes } from "./planReviewNotes";
 import type { PendingComment } from "./quoteFormat";
@@ -16,6 +16,9 @@ export type PlanPressNotice = { kind: "superseded"; round?: number } | { kind: "
 
 /** The batch's text notes: what the press carries. A picture or a page pin is never a plan note. */
 export const planTextNotes = (list: PendingComment[] | undefined): PendingComment[] => (list ?? []).filter((c) => !c.image && !c.page && !c.proposal);
+
+/** How many of them are past what the server holds (a note's words or quote too long): the press names them and waits, as the server would refuse it. */
+export const planTooLongCount = (list: PendingComment[] | undefined): number => planTextNotes(list).filter((c) => planNoteTooLong({ client_id: c.id, quote: c.quote, body: c.body })).length;
 
 /** How many of them the server would take (a quote or words), which is what Request changes needs. */
 export const planSendableCount = (list: PendingComment[] | undefined): number => planTextNotes(list).filter(planNoteTaken).length;
@@ -37,8 +40,16 @@ export async function pressPlanCard(o: { decisionId: string; verdict: "approve" 
       putBack();
       return refusal.refused === "superseded" ? { kind: "superseded", round: refusal.round } : refusal.refused === "gone" ? { kind: "gone" } : refusal.refused === "no_notes" ? { kind: "none" } : refusal.refused === "too_many" ? { kind: "full", count: refusal.count ?? 1 } : refusal.refused === "not_taken" ? { kind: "not_taken", count: refusal.count ?? 1 } : { kind: "stale" };
     }
-    // Another device's press won: its answer stands and the notes it did not carry are still this person's.
-    if (!(result as { ok?: boolean } | null)?.ok) putBack();
+    const said = result as { ok?: boolean; error?: string } | null;
+    // The server turned it away with words and no refusal kind (not asked, not the session's, no such review): nothing was
+    // answered, so the card is not the person's to call answered, and the notes are theirs still.
+    if (said?.error) {
+      useInboxStore.getState().unpaintPlanAnswer(o.decisionId);
+      putBack();
+      return { kind: "failed" };
+    }
+    // Another device's press won (already_resolved): its answer stands and the notes it did not carry are still this person's.
+    if (!said?.ok) putBack();
     return null;
   } catch (error) {
     // A press that is still on its way (parked, queued for a retry) carries its notes in its own arguments, and the server

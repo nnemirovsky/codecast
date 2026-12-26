@@ -53,9 +53,17 @@ describe("pressing a plan's card", () => {
   });
 
   it("gives the notes back when another device's press won, as the notes it did not carry are still this person's", async () => {
-    reply = async () => ({ ok: false, error: "already_resolved" });
+    // What the server sends for it (convex answerPlanReview): the card was answered already, no error.
+    reply = async () => ({ already_resolved: true, status: "answered" });
     expect(await press("approve")).toBeNull();
     expect(rail().sort()).toEqual(["a", "b"]);
+  });
+
+  it("takes the paint off, gives the notes back and says it did not go through when the server answers with an error and no refusal kind", async () => {
+    reply = async () => ({ error: "Unauthorized: not your decision" });
+    expect(await press("approve")).toEqual({ kind: "failed" });
+    expect(rail().sort()).toEqual(["a", "b"]);
+    expect((useInboxStore.getState().sessionDecisions as any).sd1.status).toBe("pending");
   });
 
   it("gives the notes back when the press can never land, and tells the person it did not go through", async () => {

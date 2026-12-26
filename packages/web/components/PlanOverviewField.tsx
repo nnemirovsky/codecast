@@ -9,6 +9,7 @@ import { useT } from "../hooks/useI18n";
 import { useMountEffect } from "../hooks/useMountEffect";
 import { useWatchEffect } from "../hooks/useWatchEffect";
 import { overviewItem, overviewNoteId } from "../lib/planReviewNotes";
+import { PLAN_NOTE_MAX_CHARS } from "@codecast/shared/contracts/planReview";
 
 const PAUSE_MS = 600;
 
@@ -43,7 +44,10 @@ export function PlanOverviewField({ planId, round, reviewKey, flush }: { planId:
   flush.current = write;
   useMountEffect(() => () => { write(); flush.current = null; });
 
+  // The count shows near the limit, in red past it (the way the composer shows its own): past it the press waits.
+  const near = text.length >= PLAN_NOTE_MAX_CHARS * 0.9;
   return (
+    <div className="relative">
     <textarea
       value={text}
       rows={2}
@@ -61,5 +65,7 @@ export function PlanOverviewField({ planId, round, reviewKey, flush }: { planId:
       }}
       className="w-full resize-none rounded-md border border-sol-border bg-transparent px-2.5 py-1.5 text-meta text-sol-text outline-none focus:border-sol-yellow/50"
     />
+    {near && <span data-plan-overview-count="" role="status" title={t("Too long to send")} className={`absolute bottom-1 right-2 text-meta tabular-nums ${text.length > PLAN_NOTE_MAX_CHARS ? "text-sol-red" : "text-sol-text-dim"}`}>{text.length.toLocaleString()} / {PLAN_NOTE_MAX_CHARS.toLocaleString()}</span>}
+    </div>
   );
 }

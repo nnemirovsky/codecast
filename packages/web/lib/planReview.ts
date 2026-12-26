@@ -119,6 +119,9 @@ export type PlanReviewRow = {
   asker_ended?: boolean;
   /** The agent's own words when it took the card back (cast decide cancel --reason). */
   withdrawn_reason?: string;
+  /** Whom the card asks (else its owner): the people who may answer it (shared personMayResolve). */
+  asked_user_ids?: string[];
+  user_id?: string;
 };
 
 /** Where a plan's review stands: waiting for the person, sent back for changes (the agent is editing), approved,
@@ -146,7 +149,7 @@ export function planReviewSig(rows: Record<string, PlanReviewRow | undefined>, p
   let sig = "";
   for (const id in rows) {
     const r = rows[id];
-    if (r?.plan_review && String(r.plan_review.plan_id) === planId) sig += `${r._id}|${r.plan_review.round}|${r.plan_review.hash}|${r.status}|${r.answer_index ?? ""}|${r.asker_ended ? 1 : 0}|${r.conversation_id ?? ""}|${r.withdrawn_reason ?? ""};`;
+    if (r?.plan_review && String(r.plan_review.plan_id) === planId) sig += `${r._id}|${r.plan_review.round}|${r.plan_review.hash}|${r.status}|${r.answer_index ?? ""}|${r.asker_ended ? 1 : 0}|${r.conversation_id ?? ""}|${r.withdrawn_reason ?? ""}|${r.user_id ?? ""}|${r.asked_user_ids?.join(",") ?? ""};`;
   }
   return sig;
 }

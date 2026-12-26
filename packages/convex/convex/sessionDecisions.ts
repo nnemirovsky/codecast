@@ -77,7 +77,7 @@ import { settlePersonWaitCard } from "./lib/personWait";
 import { currentDecisions, decisionSuperseded, newLineMemo, type LineMemo } from "./lib/superseded";
 import { endRunFields } from "./lib/runEnd";
 import { escalateIfWaitedOn } from "./lib/cardWaiters";
-import { takesAnswerFrom } from "@codecast/shared/contracts/decisionChecking";
+import { personMayResolve, takesAnswerFrom } from "@codecast/shared/contracts/decisionChecking";
 import { heldDeliveryOf, nextReadFields, OPEN_DECISION_STATUSES, openDecisions, pagelessCardRefusal, readCheckApplies, readDetail, rereadOnEdit, stopSparedReaders } from "./lib/cardReaders";
 import { deliverCard } from "./decisionReaders";
 import { CARD_GATE_NODE_ID, optionVerdict, type ChangeCard } from "@codecast/shared/contracts/changeCard";
@@ -1073,14 +1073,9 @@ export function guardClientResolution(doc: { status?: string; blocking?: boolean
   return RESOLUTION_FIELDS.some((f) => f in safe) ? {} : safe;
 }
 
-// Whether a signed-in person may resolve this row from the web: anyone in its
-// people set (asked_user_ids), or the legacy owner.
-export function personMayResolve(row: { user_id: any; asked_user_ids?: any[] }, userId: any): boolean {
-  if (row.asked_user_ids !== undefined) {
-    return row.asked_user_ids.some((id) => id.toString() === userId.toString());
-  }
-  return row.user_id?.toString() === userId.toString();
-}
+// Whether a signed-in person may resolve this row from the web: the shared rule (shared/contracts/decisionChecking), which
+// the plan page judges its buttons by as well.
+export { personMayResolve };
 
 export async function setInboxStatus(ctx: Ctx, decisionId: Id<"session_decisions">, status: "pending" | "done") {
   const rows = await ctx.db

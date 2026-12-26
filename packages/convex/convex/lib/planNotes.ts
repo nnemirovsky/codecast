@@ -5,8 +5,8 @@
 // notes of many people, and a save or a press has to cost what the person wrote, not what the plan has gathered.
 import type { Doc, Id } from "../_generated/dataModel";
 import { personMayResolve } from "../sessionDecisions";
-import { overviewNoteId, PLAN_OVERVIEW_BLOCK, PLAN_SENT_NOTES_READ, PLAN_UNSENT_NOTES_MAX } from "@codecast/shared/contracts/planReview";
-import { PLAN_NOTES_PER_SAVE, PLAN_NOTE_MAX_CHARS, PLAN_NOTE_QUOTE_MAX_CHARS, latestRound, mayReadRounds, reviewRows } from "./planReview";
+import { overviewNoteId, planNoteTooLong, PLAN_OVERVIEW_BLOCK, PLAN_SENT_NOTES_READ, PLAN_UNSENT_NOTES_MAX } from "@codecast/shared/contracts/planReview";
+import { PLAN_NOTES_PER_SAVE, latestRound, mayReadRounds, reviewRows } from "./planReview";
 
 type Ctx = { db: any };
 
@@ -16,18 +16,22 @@ export type PlanNoteDraft = { client_id: string; round: number; quote: string; b
 /** What a write did with its drafts. Nothing is dropped in silence: `over` is the new notes that found no room, `refused` the ids of the drafts the plan cannot hold (a round that is not open, a note of another plan). */
 export type NotesWritten = { saved: number; over: number; refused: string[] };
 
-/** Notes from the web's dispatch rail, which carries no validator: the well formed ones, cut to their limits. `skipped` counts what was not well formed, or past `max`. */
-export function parsePlanNotes(raw: unknown, max = PLAN_NOTES_PER_SAVE): { drafts: PlanNoteDraft[]; skipped: number } {
-  if (!Array.isArray(raw)) return { drafts: [], skipped: 0 };
+/** Notes from the web's dispatch rail, which carries no validator: the well formed ones, whole. `skipped` counts what was not taken: not well formed, past `max`, or too long (`tooLong` of them, which are never cut: a short note reaching the agent in place of the one written is worse than none). */
+export function parsePlanNotes(raw: unknown, max = PLAN_NOTES_PER_SAVE): { drafts: PlanNoteDraft[]; skipped: number; tooLong: number } {
+  if (!Array.isArray(raw)) return { drafts: [], skipped: 0, tooLong: 0 };
   const out: PlanNoteDraft[] = [];
+  let tooLong = 0;
   for (const item of raw.slice(0, max)) {
     const d = item as Record<string, unknown> | null;
     if (!d || typeof d.client_id !== "string" || !d.client_id || typeof d.round !== "number" || !Number.isInteger(d.round) || d.round < 1) continue;
+    const quote = typeof d.quote === "string" ? d.quote : "";
+    const body = typeof d.body === "string" ? d.body : "";
+    if (planNoteTooLong({ client_id: d.client_id, quote, body })) { tooLong++; continue; }
     out.push({
-      client_id: d.client_id.slice(0, 100),
+      client_id: d.client_id,
       round: d.round,
-      quote: (typeof d.quote === "string" ? d.quote : "").slice(0, PLAN_NOTE_QUOTE_MAX_CHARS),
-      body: (typeof d.body === "string" ? d.body : "").slice(0, PLAN_NOTE_MAX_CHARS),
+      quote,
+      body,
       block_index: typeof d.block_index === "number" && Number.isFinite(d.block_index) ? d.block_index : 0,
       ...(typeof d.created_at === "number" ? { created_at: d.created_at } : {}),
       ...(typeof d.updated_at === "number" ? { updated_at: d.updated_at } : {}),
@@ -35,7 +39,7 @@ export function parsePlanNotes(raw: unknown, max = PLAN_NOTES_PER_SAVE): { draft
       ...(typeof d.rev === "number" && Number.isInteger(d.rev) && d.rev >= 0 ? { rev: d.rev } : {}),
     });
   }
-  return { drafts: out, skipped: raw.length - out.length };
+  return { drafts: out, skipped: raw.length - out.length, tooLong };
 }
 
 /** Whoever may answer the plan's cards, or owns its session, writes notes on it, and reads the text. */

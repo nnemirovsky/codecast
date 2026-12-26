@@ -42,7 +42,7 @@ import { resolveActor } from "./lib/actor";
 import { lineFenceHint } from "@codecast/shared/contracts/lineChat";
 import { answerPlanReview } from "./lib/planReviewFlow";
 import { parsePlanNotes, removePlanNotes, savePlanNotes } from "./lib/planNotes";
-import { planNotesFullWords } from "@codecast/shared/contracts/planReview";
+import { planNotesFullWords, planNotesTooLongWords } from "@codecast/shared/contracts/planReview";
 import { formatDecisionDiscussion, isToolResultCarrier, parseDecisionDiscussion } from "@codecast/shared/contracts";
 
 type Ctx = { db: any; scheduler?: any };
@@ -721,10 +721,11 @@ export const DECISION_THREAD_SIDE_EFFECTS: Record<string, (ctx: Ctx, userId: Id<
   // A plan review's notes, saved as they are written (lib/planReviewFlow.ts); a refusal is returned like the rest.
   savePlanNotes: async (ctx, userId, [planId, raw]: [string, unknown]) => {
     const id = ctx.db.normalizeId("plans", planId);
-    const { drafts, skipped } = parsePlanNotes(raw);
-    if (!id || !drafts.length) return skipped ? { skipped, error: `${skipped} notes were not valid and were not saved` } : undefined;
-    // Said back, not dropped: what found no room and what the plan could not hold (the page reads its own notes to tell the person).
-    return savePlanNotes(ctx, userId, id, drafts).then((w) => ({ ...w, skipped, ...(w.over ? { error: planNotesFullWords(w.over) } : {}) }), (e: Error) => ({ error: e.message }));
+    const { drafts, skipped, tooLong } = parsePlanNotes(raw);
+    const long = tooLong ? planNotesTooLongWords(tooLong) : undefined;
+    if (!id || !drafts.length) return skipped ? { skipped, tooLong, error: long ?? `${skipped} notes were not valid and were not saved` } : undefined;
+    // Said back, not dropped: what found no room, what was too long and what the plan could not hold (the page reads its own notes to tell the person).
+    return savePlanNotes(ctx, userId, id, drafts).then((w) => ({ ...w, skipped, tooLong, ...(w.over ? { error: planNotesFullWords(w.over) } : long ? { error: long } : {}) }), (e: Error) => ({ error: e.message }));
   },
   // Approve or Request changes on a plan's card (the web's answerPlanReview): a refusal comes back as the result, never thrown.
   answerPlanReview: async (ctx, userId, [decisionId, action, hash, notes]: [string, "approve" | "changes", string | undefined, unknown]) =>
