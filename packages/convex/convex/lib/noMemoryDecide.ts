@@ -15,6 +15,7 @@
 // A reference is judged as the handlers rank it (the caller's own session
 // first, then one they may read), and a session the caller cannot read is
 // answered nothing here: the handler's own 404 or refusal says that.
+import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { findConversationBySessionReference, resolveConversationRefRanked } from "../conversationSessionLookup";
@@ -142,4 +143,15 @@ export async function memoryVerdict(ctx: QueryCtx, userId: Id<"users">, caller: 
 export async function callerRunsWithoutMemory(ctx: QueryCtx, userId: Id<"users">, caller: Caller): Promise<boolean> {
   const self = await callerSession(ctx, userId, caller);
   return !!self && (await birthWalk(ctx).treeTop(self)) !== null;
+}
+
+/** The arg the gate fills in for a route with `starts` (lib/noMemory.ts). */
+export const memoryCaller = v.object({ session_id: v.optional(v.string()), conversation_id: v.optional(v.string()) });
+
+/** What a start takes from the agent that asks for it, where the server and not the call picks the session it nests under (the maker of a task's plan). `parent` only when the caller may read it, since the new session will; and a caller without memory hands its flag down and is written as the spawner, so it reads what it started. A person's own start (no caller) takes the parent as it is. */
+export async function startedByCaller(ctx: QueryCtx, userId: Id<"users">, caller: Caller | undefined, parent?: Id<"conversations">): Promise<{ parent?: Id<"conversations">; born: { no_memory?: true; spawned_by_conversation_id?: Id<"conversations"> } }> {
+  const self = caller ? await callerSession(ctx, userId, caller) : null;
+  if (!self) return { parent, born: {} };
+  const { error, without_memory } = await memoryVerdict(ctx, userId, caller!, { targets: parent ? [String(parent)] : [], listing: false });
+  return { parent: error ? undefined : parent, born: without_memory ? { no_memory: true, spawned_by_conversation_id: self._id } : {} };
 }

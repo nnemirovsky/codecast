@@ -65,12 +65,12 @@ export const UNPROVEN = {
 /cli/role/line/merge /cli/role/line/set /cli/role/pause /cli/role/reports /cli/role/resume /cli/role/retire
 /cli/role/self /cli/role/update /cli/sessions/pin /cli/sessions/share /cli/sessions/unpin /cli/sharing/delete
 /cli/sharing/overview /cli/sharing/rule /cli/sharing/rule/remove /cli/sharing/stats /cli/sharing/sync /cli/signal/ls
-/cli/spawn /cli/stack/create /cli/stack/ls /cli/sync-settings /cli/sync-settings/update /cli/team-cli-floor/fleet
+/cli/stack/create /cli/stack/ls /cli/sync-settings /cli/sync-settings/update /cli/team-cli-floor/fleet
 /cli/team-cli-floor/lower /cli/team/focus /cli/teams /cli/teams/mappings /cli/teams/projects /cli/terminal/clipboard
 /cli/terminal/frame /cli/vault/list /cli/vault/redaction-values /cli/vault/redaction-version /cli/vault/register
 /cli/vault/upload-url /cli/whoami /cli/work/claim /cli/work/comment /cli/work/create /cli/work/dep /cli/work/evidence
-/cli/work/heartbeat /cli/work/page /cli/work/promote /cli/work/resume /cli/work/spawn /cli/work/stranded
-/cli/work/undep /cli/work/update /cli/workflow-runs/create /cli/workflow-runs/list /cli/workflow-runs/live-on-device
+/cli/work/heartbeat /cli/work/page /cli/work/promote /cli/work/resume /cli/work/stranded
+/cli/work/undep /cli/work/update /cli/workflow-runs/list /cli/workflow-runs/live-on-device
 /cli/workflows/line-version /cli/workflows/list /cli/workflows/pool /cli/workflows/upsert
 /cli/workflows/workspace-facts
 `.trim().split(/\s+/)),
@@ -132,9 +132,9 @@ export const UNPROVEN = {
 /cli/sessions/disown /cli/sessions/kill /cli/sessions/owners/set /cli/sessions/pass-up /cli/sessions/reparent
 /cli/sharing/session/level /cli/sharing/team /cli/signal/add /cli/signal/diagnosis /cli/signal/merge /cli/signal/move
 /cli/signal/show /cli/signal/split /cli/sources/create /cli/sources/get /cli/sources/remove /cli/sources/rotate-key
-/cli/sources/update /cli/stable-context /cli/tasks/cancel /cli/tasks/claim /cli/tasks/complete /cli/tasks/create
+/cli/sources/update /cli/stable-context /cli/tasks/cancel /cli/tasks/claim /cli/tasks/complete
 /cli/tasks/fail /cli/tasks/history /cli/tasks/pause /cli/tasks/renew-lease /cli/tasks/resume /cli/tasks/run
-/cli/tasks/update /cli/team-cli-floor/set /cli/team-cli-floor/tell-other-teams /cli/team-cli-floor/tell-release
+/cli/team-cli-floor/set /cli/team-cli-floor/tell-other-teams /cli/team-cli-floor/tell-release
 /cli/teams/mappings/update /cli/terminal/input /cli/vault/create /cli/vault/read /cli/vault/upload /cli/vault/upsert
 /cli/work/relate /cli/work/supersede /cli/work/unrelate /cli/work/unwait /cli/work/wait /cli/workflow-runs/admit
 /cli/workflow-runs/cancel /cli/workflow-runs/ci-verdict /cli/workflow-runs/clear /cli/workflow-runs/gate
