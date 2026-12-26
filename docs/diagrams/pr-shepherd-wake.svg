@@ -69,7 +69,8 @@
   <rect class="card" x="24" y="308" width="200" height="100" rx="8"/>
   <text class="l" x="40" y="334">GitHub</text>
   <text class="n" x="40" y="356">reviews, line comments,</text>
-  <text class="n" x="40" y="374">checks, review requests</text>
+  <text class="n" x="40" y="374">page comments, checks,</text>
+  <text class="n" x="40" y="392">review requests</text>
 
   <rect class="card" x="296" y="308" width="300" height="120" rx="8"/>
   <text class="l" x="312" y="334">githubWebhooks.ts</text>
