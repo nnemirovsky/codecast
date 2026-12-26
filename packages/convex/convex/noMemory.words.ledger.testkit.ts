@@ -44,6 +44,7 @@ export const SESSION_WORD_READS: Record<string, number> = {
   "lib/decisionOrigin": 3,
   "lib/decisionRing": 1,
   "lib/folderMove": 1,
+  "lib/forkedFromDetails": 1,
   "lib/liveActivitySessions": 5,
   "lib/liveArtifactAccess": 1,
   "lib/orgSessionFiling": 2,
