@@ -36,7 +36,7 @@ import { codeThreadRootKey } from "@codecast/shared/comments";
 import { codeAnchorValidator } from "./lib/codeAnchorValidator";
 import { isQuoteRow } from "./lib/quoteRows";
 import { isConversationComment, withoutBorrowedRows } from "./lib/conversationCommentRows";
-import { forgetRevokedMirrorToken, mirrorTokenFor } from "./lib/prAppAccess";
+import { forgetRevokedMirrorToken, mirrorTokenFor, tokenForPR } from "./lib/prAppAccess";
 import { isAnchored, isThreaded } from "./lib/prPageComments";
 
 const GITHUB_API_BASE = "https://api.github.com";

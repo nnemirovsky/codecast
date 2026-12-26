@@ -2221,6 +2221,8 @@ async function handleCommentEdited(ctx: any, payload: any): Promise<boolean> {
     content: comment.body,
     updated_at: editedAt,
     github_edited_at: editedAt,
+    // An edited ask is a new ask: the next wake lists it again, whoever spoke since.
+    ...(existing.content !== comment.body ? { shepherd_listed_at: undefined } : {}),
   });
 
   return true;
@@ -2281,45 +2283,6 @@ async function handleIssueCommentCreated(ctx: any, payload: any): Promise<boolea
   if (comment.body?.trim() && await mayWakeShepherd(ctx, pr, comment.user, comment.author_association)) {
     await wakeShepherd(ctx, pr._id, "issue_comment_created", `${comment.user.login} on the pull request`);
   }
-
-  return true;
-}
-
-async function handleIssueCommentEdited(ctx: any, payload: any): Promise<boolean> {
-  const comment = payload.comment;
-
-  const existing = await ctx.db
-    .query("review_comments")
-    .withIndex("by_github_comment_id", (q: any) => q.eq("github_comment_id", comment.id))
-    .first();
-
-  if (!existing) {
-    return false;
-  }
-
-  // An edited ask is a new ask: the next wake lists it again, whoever spoke since.
-  await ctx.db.patch(existing._id, {
-    content: comment.body,
-    updated_at: new Date(comment.updated_at).getTime(),
-    shepherd_listed_at: undefined,
-  });
-
-  return true;
-}
-
-async function handleIssueCommentDeleted(ctx: any, payload: any): Promise<boolean> {
-  const comment = payload.comment;
-
-  const existing = await ctx.db
-    .query("review_comments")
-    .withIndex("by_github_comment_id", (q: any) => q.eq("github_comment_id", comment.id))
-    .first();
-
-  if (!existing) {
-    return false;
-  }
-
-  await ctx.db.delete(existing._id);
 
   return true;
 }
