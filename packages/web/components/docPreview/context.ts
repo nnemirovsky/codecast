@@ -3,7 +3,7 @@
 // budget is spent as the reader goes, never counted afterwards, and spending
 // past one throws `Cut`, which the reader catches at a whole block.
 import { PREVIEW_MAX_HREF } from "../filePreview/limits";
-import { decodedTarget, partPath, type Rel } from "../filePreview/parts";
+import { decodedTarget, partPath, type Rels } from "../filePreview/parts";
 import { safeLink } from "../filePreview/safeLink";
 import { Cut, type Events } from "../filePreview/xml";
 import {
@@ -15,8 +15,9 @@ import {
   DOC_PREVIEW_MAX_PARA_ITEMS,
   DOC_PREVIEW_MAX_RUNS,
 } from "./limits";
-import type { Cell, Inline, Row } from "./model";
-import type { Numbering } from "./numbering";
+import { isIgnored } from "./ignored";
+import type { Cell, Inline, Left, Row } from "./model";
+import { formatNumber, type Numbering } from "./numbering";
 import type { Styles } from "./styles";
 
 export type Field = { phase: "instr" | "result"; instr: string; href?: string };
@@ -25,6 +26,8 @@ export type NoteKind = "footnote" | "endnote";
 export class Ctx {
   /** The read stopped short, or cut a run's text. */
   cut = false;
+  /** What the document holds that is not drawn and not a placeholder (see `omit`). */
+  readonly left = new Set<Left>();
   nest = 0;
   private blocks = DOC_PREVIEW_MAX_BLOCKS;
   private chars = DOC_PREVIEW_MAX_CHARS;
@@ -34,13 +37,16 @@ export class Ctx {
   /** Open fields, innermost last; one nested past the limit is counted, not kept. */
   fields: Field[] = [];
   fieldOverflow = 0;
-  /** Notes in the order they are first mentioned. */
-  notes = new Map<string, number>();
-  noteOrder: Array<{ kind: NoteKind; id: string }> = [];
+  /** Notes in the order they are first mentioned, each with the number it is given and the mark that says it. */
+  notes = new Map<string, { n: number; label: string }>();
+  noteOrder: Array<{ kind: NoteKind; id: string; label: string }> = [];
+  /** How many notes of each kind are numbered so far, and the format each kind counts in. */
+  private noteCount: Record<NoteKind, number> = { footnote: 0, endnote: 0 };
+  noteFormat: Record<NoteKind, string> = { footnote: "decimal", endnote: "lowerRoman" };
   /** The inline images that point at each image part, so a part that cannot be shown turns all of them into placeholders. */
   imageUses = new Map<string, Array<Extract<Inline, { k: "img" }>>>();
   /** The relationships of the part being read, and the folder it sits in. */
-  rels = new Map<string, Rel>();
+  rels: Rels = new Map();
   dir = "word";
 
   constructor(readonly styles: Styles, readonly numbering: Numbering, readonly events: Events, readonly maxImages: number) {}
@@ -76,11 +82,26 @@ export class Ctx {
     if (this.chars < 0) throw new Cut();
   }
 
-  /** Whether a nesting level may be entered: past the limit the element is stepped over. */
+  /** Whether a nesting level may be entered: past the limit the element is stepped over, and the document says it was cut. */
   enter(): boolean {
-    if (this.nest >= 48) return false;
+    if (this.nest >= 48) {
+      this.cut = true;
+      return false;
+    }
     this.nest++;
     return true;
+  }
+
+  /** Notes that something is in the document that the page does not draw. */
+  omit(kind: Left = "other"): void {
+    this.left.add(kind);
+  }
+  /**
+   * An element the reader reached and has no reading for. Those it leaves out on purpose (`ignored.ts`) pass; any other is
+   * something a person could have wanted, and the page says that something is left out.
+   */
+  unknown(name: string): void {
+    if (!isIgnored(name)) this.left.add("other");
   }
   leave() { this.nest--; }
 
@@ -96,24 +117,36 @@ export class Ctx {
   /** The address a relationship gives a link, when it is one a person may be sent to. */
   linkOf(id: string | undefined): string | undefined {
     const rel = id === undefined ? undefined : this.rels.get(id);
+    if (!rel && id !== undefined && this.rels.over) this.cut = true;
     return rel?.external && rel.target.length <= PREVIEW_MAX_HREF ? safeLink(rel.target) : undefined;
   }
 
-  /** The number a note is shown with, giving it the next when it is new (`first`); undefined once a document has more notes than are kept. */
-  noteNumber(kind: NoteKind, id: string): { n: number; first: boolean } | undefined {
+  /**
+   * The mark a note is shown with, giving it the next of its own kind when it is new (`first`): footnotes count on their own, and so do
+   * endnotes. Undefined once a document has more notes than are kept, and the document says it was cut.
+   */
+  noteNumber(kind: NoteKind, id: string): { n: number; label: string; first: boolean } | undefined {
     const key = `${kind}:${id}`;
     const known = this.notes.get(key);
-    if (known !== undefined) return { n: known, first: false };
-    if (this.noteOrder.length >= DOC_PREVIEW_MAX_NOTES) return undefined;
-    this.noteOrder.push({ kind, id });
-    this.notes.set(key, this.noteOrder.length);
-    return { n: this.noteOrder.length, first: true };
+    if (known !== undefined) return { ...known, first: false };
+    if (this.noteOrder.length >= DOC_PREVIEW_MAX_NOTES) {
+      this.cut = true;
+      return undefined;
+    }
+    const label = formatNumber(++this.noteCount[kind], this.noteFormat[kind]);
+    this.noteOrder.push({ kind, id, label });
+    const got = { n: this.noteOrder.length, label };
+    this.notes.set(key, got);
+    return { ...got, first: true };
   }
 
   /** The path of the image part a relationship names, and whether the image is kept: a document with more images than are kept shows the rest as placeholders. */
   imagePart(id: string | undefined): { part?: string; linked?: boolean } {
     const rel = id === undefined ? undefined : this.rels.get(id);
-    if (!rel) return {};
+    if (!rel) {
+      if (id !== undefined && this.rels.over) this.cut = true;
+      return {};
+    }
     if (rel.external) return { linked: true };
     const part = partPath(this.dir, decodedTarget(rel.target));
     if (!part) return {};

@@ -6,14 +6,21 @@ import type { Scanner } from "./xml";
 
 export type Rel = { target: string; external: boolean; type: string };
 
+/** The relationships of a part, and whether some were left out for want of room (a lookup that finds none then says the file was cut). */
+export type Rels = Map<string, Rel> & { over?: boolean };
+
 /** The relationships of a part: id to target. Only as many as a file can use are kept. */
-export function readRels(sc: Scanner): Map<string, Rel> {
-  const rels = new Map<string, Rel>();
+export function readRels(sc: Scanner): Rels {
+  const rels: Rels = new Map<string, Rel>();
   while (sc.next()) {
     if (sc.type !== 1 || sc.name !== "Relationship") continue;
     const id = sc.attr("Id");
     const target = sc.attr("Target");
-    if (id === undefined || target === undefined || rels.size >= PREVIEW_MAX_RELS) continue;
+    if (id === undefined || target === undefined) continue;
+    if (rels.size >= PREVIEW_MAX_RELS) {
+      rels.over = true;
+      continue;
+    }
     if (target.length > PREVIEW_MAX_HREF * 2) continue;
     rels.set(id, { target: unescape(target), external: sc.attr("TargetMode") === "External", type: sc.attr("Type") ?? "" });
   }
@@ -42,6 +49,13 @@ export function decodedTarget(target: string): string {
     return target;
   }
 }
+
+/** The targets of every relationship of a type, each once. */
+export const relsOfType = (rels: Map<string, Rel>, type: string): string[] => {
+  const targets = new Set<string>();
+  for (const rel of rels.values()) if (!rel.external && rel.type.endsWith(`/${type}`)) targets.add(rel.target);
+  return [...targets];
+};
 
 /** The relationship of a type: officeDocument, styles, numbering, footnotes, slide. */
 export const relOfType = (rels: Map<string, Rel>, type: string): string | undefined => {
