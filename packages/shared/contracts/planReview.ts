@@ -98,3 +98,5 @@ export const planUnderRevision = (look: PlanLook | null | undefined): boolean =>
 
 /** What a refused answer to a plan's card says: the card is answered from the plan's page only (convex answerPlanReview). */
 export const PLAN_ANSWER_ONLY_FROM_PLAN = "A plan review is answered from the plan's page: Approve, or Request changes with your notes";
+/** What editing a plan's card says: the text under review is the plan file, and asking again is the next round. */
+export const PLAN_CARD_NOT_EDITED = "A plan review card cannot be edited: edit the plan file, then run cast plan review <file> again for the next round";

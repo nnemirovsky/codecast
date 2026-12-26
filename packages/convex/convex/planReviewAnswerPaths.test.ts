@@ -2,7 +2,7 @@
 // painted patch. Each is refused in plain words, nothing reaches the agent and the card still waits; a dismissal stays open.
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { api } from "./_generated/api";
-import { PLAN_ANSWER_ONLY_FROM_PLAN } from "@codecast/shared/contracts/planReview";
+import { PLAN_ANSWER_ONLY_FROM_PLAN, PLAN_CARD_NOT_EDITED } from "@codecast/shared/contracts/planReview";
 import { formatDecisionAnswer } from "@codecast/shared/contracts/decisionAnswers";
 import { TOKEN, text, world } from "./planReview.testkit";
 
@@ -56,5 +56,11 @@ describe("the other answer paths", () => {
     expect((await still()).card.status).toBe("pending");
     await patch({ status: "dismissed", resolved_at: Date.now() });
     expect((await still())).toMatchObject({ card: { status: "dismissed" }, sent: [] });
+  });
+
+  test("`cast decide edit` is refused with one sentence, and the card is as it was", async () => {
+    const { w, card, still } = await setup();
+    expect(await w.t.mutation(api.sessionDecisions.edit, { api_token: TOKEN, decision_id: String(card._id), question: "Ship it now?" } as any)).toEqual({ error: PLAN_CARD_NOT_EDITED });
+    expect((await still()).card).toMatchObject({ status: "pending", question: card.question });
   });
 });

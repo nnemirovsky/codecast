@@ -68,6 +68,36 @@ describe("readPlanFile", () => {
   });
 });
 
+describe("a file that is not a plan to send", () => {
+  test("a file named like a secret (.env, a key, credentials) is refused before it is read, whatever it holds", () => {
+    for (const name of [".env", ".env.local", "deploy.pem", "id_ed25519", "credentials.json"]) {
+      fs.writeFileSync(path.join(folder, name), "# a plan\n");
+      expect(readPlanFile(folder, name)).toEqual({ error: `${name} looks like a secret file (a key, a credential or an .env), and a plan goes up for others to read: copy the plan into a .md file` });
+    }
+    expect(readPlanFile(folder, "docs/plans/rollout.md")).toMatchObject({ path: "docs/plans/rollout.md" });
+  });
+
+  test("bytes that are not valid UTF-8 are refused in one sentence, and never go up as replacement characters", () => {
+    fs.writeFileSync(path.join(folder, "latin.md"), Buffer.from([0x23, 0x20, 0x70, 0x6c, 0x61, 0x6e, 0x20, 0xe9, 0x0a]));
+    expect(readPlanFile(folder, "latin.md")).toEqual({ error: "latin.md is not valid UTF-8 text: save it as UTF-8, then run the command again" });
+    fs.writeFileSync(path.join(folder, "ok.md"), "# plan \u00e9\n");
+    expect(readPlanFile(folder, "ok.md")).toMatchObject({ text: "# plan \u00e9\n" });
+  });
+
+  test("a name that leads somewhere else by the time the file is open is refused: the path is resolved again", () => {
+    // The first look sees a file inside the folder. The name then moves to a link out of the folder before the read ends.
+    fs.writeFileSync(path.join(outside, "other.md"), "# other\n");
+    const real = fs.realpathSync.native;
+    let calls = 0;
+    const spy = spyOn(fs.realpathSync, "native").mockImplementation(((p: any) => (String(p).endsWith("rollout.md") && ++calls > 1 ? path.join(outside, "other.md") : real(p))) as any);
+    try {
+      expect(readPlanFile(folder, "docs/plans/rollout.md")).toMatchObject({ error: expect.stringContaining("changed while it was read") });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 // A disk that ignores case spells a path its own way, and fs.realpathSync keeps the letters it was given, so docs/Plan.md and
 // docs/plan.md would be two plans. The native call returns the disk's spelling. This machine's disk is case sensitive, so
 // these tests can only show that the native function is asked, and that what it answers is what the path becomes.
