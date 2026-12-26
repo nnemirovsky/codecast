@@ -90,7 +90,8 @@ Two rules keep the inbound side honest:
   scheduled before the mark existed carries no `chain` and counts as a new
   wake. A retry writes only when the list changed.
 - What the wake prompt lists (`lib/prOutstanding.ts`): line threads whose last
-  word is not the author's or the owner's, and the page's ordinary comments read
+  word is not the author's or the owner's (a line note anyone wrote in codecast
+  counts as the author's, so a teammate's is left out too), and the page's ordinary comments read
   as one conversation. The wake that first lists a page comment stamps it
   (`shepherd_listed_at`); it leaves the list when the author or owner speaks
   after that stamp, and a GitHub edit clears the stamp. The page has no threads,
