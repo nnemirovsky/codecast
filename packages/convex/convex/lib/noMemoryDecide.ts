@@ -25,11 +25,11 @@ import { NO_MEMORY_CALLER_REFUSAL, NO_MEMORY_TARGET_REFUSAL, type Caller } from 
 /** How far up a session's birth links the gate walks: one indexed read a hop. A deeper tree is read as if it ended here (docs/architecture/no-memory.md). */
 export const TREE_HOPS = 25;
 
-/** The session a conversation was started from: its parent (a subagent, a workflow station under its run's primary), else the session that spawned it, forked it, or ran the workflow it is the primary of. */
+/** The session a conversation was started from: its parent (a subagent, a workflow station under its run's primary), else the session that spawned it, forked it, or ran the workflow it is the primary of. A parent link made by adopting (`adopted_at`: a drag, or a call with `adopt_parent`) is a move, not a start, so it is passed over: otherwise a session could adopt another under itself and read it, and an ordinary one dragged under a session without memory would lose its own reads. */
 function birthParentLookup(ctx: QueryCtx) {
   const parentOf = searchParentLookup(ctx);
   return async (conv: Doc<"conversations">): Promise<Id<"conversations"> | undefined> => {
-    const parent = await parentOf(conv);
+    const parent = await parentOf(conv.adopted_at == null ? conv : { ...conv, parent_conversation_id: undefined });
     if (parent) return parent;
     if (conv.spawned_by_conversation_id) return conv.spawned_by_conversation_id;
     if (conv.forked_from) return conv.forked_from;
@@ -73,14 +73,9 @@ function birthWalk(ctx: QueryCtx) {
     for (let i = chain.length - 1; i >= 0; i--) if (leavesNoMemory(chain[i])) return chain[i];
     return null;
   };
-  /** Whether `target` is `top` or was started below it. A parent link made by adopting (`adopted_at`: a drag, or a call with `adopt_parent`) is a move, not a start, so a path that crosses one is not a start: otherwise a session could adopt another under itself and read it. */
-  const startedUnder = async (target: Doc<"conversations">, top: Doc<"conversations">): Promise<boolean> => {
-    for (const c of await ancestry(target)) {
-      if (c._id === top._id) return true;
-      if (c.adopted_at != null && c.parent_conversation_id) return false;
-    }
-    return false;
-  };
+  /** Whether `target` is `top` or was started below it. */
+  const startedUnder = async (target: Doc<"conversations">, top: Doc<"conversations">): Promise<boolean> =>
+    (await ancestry(target)).some((c) => c._id === top._id);
   return { treeTop, startedUnder };
 }
 

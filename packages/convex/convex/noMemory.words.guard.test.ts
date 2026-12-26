@@ -2,18 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MEMORY_ROUTES } from "./lib/noMemory";
-import { READS_INSIDE, READS_OUTSIDE } from "./noMemory.words.ledger.testkit";
+import { SESSION_WORD_READS } from "./noMemory.words.ledger.testkit";
 
 // A session's words (its title, subtitle, summary, headline, state line, first prompt) must reach an agent only through
 // `wordOf` (lib/searchSelf.ts), which leaves out a session the agent is not told of. This reads the source, in two ways.
 //
-// 1. Every direct read of such a field is counted per module (noMemory.words.ledger.testkit.ts). A new one fails until it
-//    goes through `wordOf` or a person adds it to the ledger, in the list that says whether a /cli route reaches the module.
+// 1. In every module a /cli route reaches, the direct reads of such a field are counted (noMemory.words.ledger.testkit.ts).
+//    A new one, or a module with reads that a route newly reaches, fails until it goes through `wordOf` or a person adds it to
+//    the ledger. A module no route reaches is not counted: its reads answer no agent.
 // 2. A function a /cli route calls itself, with a direct read in its body, must sit behind MEMORY_ROUTES (so the gate and its
 //    per-route tests decide what it answers), or be named in EXEMPT with the reason its reads are not session words.
 //
-// What it does not do: follow a route into the helpers it calls. A read in a helper under a route is counted (the INSIDE
-// list), and what the route answers is what the sweep and the per-route tests look at.
+// What it does not do: follow a route into the helpers it calls. A read in a helper under a route is counted, and what the route answers is what the sweep and the per-route tests look at.
 
 const ROOT = new URL(".", import.meta.url).pathname;
 const walk = (dir: string, out: string[] = []): string[] => {
@@ -83,14 +83,9 @@ const EXEMPT: Record<string, string> = {
 };
 
 describe("a session's words are read in counted places only", () => {
-  test("each module's direct reads are the ledger's, and each is in the list that says whether a route reaches it", () => {
-    const inRoutes = reached();
-    const counts = Object.fromEntries([...SRC].map(([file, s]) => [file, readsIn(s)]).filter(([, n]) => n > 0));
-    const ledger = { ...READS_INSIDE, ...READS_OUTSIDE };
-    expect(Object.keys(READS_INSIDE).filter((f) => f in READS_OUTSIDE), "listed twice").toEqual([]);
-    expect(counts, "a read was added (use wordOf, or add it to the ledger) or removed (lower the ledger)").toEqual(ledger);
-    expect(Object.keys(READS_INSIDE).filter((f) => !inRoutes.has(f)), "listed as reached by a route, and no route reaches it now").toEqual([]);
-    expect(Object.keys(READS_OUTSIDE).filter((f) => inRoutes.has(f)), "listed as out of every route's reach, and a route reaches it now: read its reads").toEqual([]);
+  test("the direct reads of each module a route reaches are the ledger's", () => {
+    const counts = Object.fromEntries([...reached()].map((file) => [file, readsIn(SRC.get(file)!)] as const).filter(([, n]) => n > 0));
+    expect(counts, "a read was added (use wordOf, or add it to the ledger), removed (lower the ledger), or a route reaches a module it did not").toEqual(SESSION_WORD_READS);
   });
 
   test("a function a route calls itself, with a direct read in its body, is behind the gate", () => {
