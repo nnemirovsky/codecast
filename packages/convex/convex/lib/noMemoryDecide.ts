@@ -145,6 +145,13 @@ export async function callerRunsWithoutMemory(ctx: QueryCtx, userId: Id<"users">
   return !!self && (await birthWalk(ctx).treeTop(self)) !== null;
 }
 
+/** The session a trigger belongs to: the one that armed it, which its spawned runs nest under, else the one it runs in, which becomes that parent when the trigger is unbound from it. Whoever changes the trigger writes the prompt of those runs, so an agent changes only one whose session it may read. */
+export async function triggerSession(ctx: QueryCtx, ref: string): Promise<string | undefined> {
+  const id = ctx.db.normalizeId("agent_tasks", ref);
+  const task = id ? await ctx.db.get(id) : null;
+  return (task?.created_by_conversation_id ?? task?.originating_conversation_id)?.toString();
+}
+
 /** The arg the gate fills in for a route with `starts` (lib/noMemory.ts). */
 export const memoryCaller = v.object({ session_id: v.optional(v.string()), conversation_id: v.optional(v.string()) });
 

@@ -55,6 +55,55 @@ describe("a start under a session it names", () => {
     expect(String((await row(w, made.body.task_id)).created_by_conversation_id)).toBe(String(w.quiet));
   });
 
+  /** A trigger the agent `of` armed, whose runs start fresh sessions. */
+  const armed = async (w: World, of: string) =>
+    (await w.call("/cli/tasks/create", { title: "t", prompt: "theirs", schedule_type: "recurring", interval_ms: 3_600_000, created_by_session_ref: of }, of)).body.task_id;
+  const rewrite = (w: World, task_id: string, by?: string) => w.call("/cli/tasks/update", { task_id, prompt: "mine" }, by);
+
+  test("the prompt of a trigger is not rewritten by an agent that may not read the session its runs start under", async () => {
+    for (const [of, by, error] of [["sess-quiet", "sess-other", NO_MEMORY_TARGET_REFUSAL], ["sess-other", "sess-quiet", NO_MEMORY_CALLER_REFUSAL]] as const) {
+      const w = await world();
+      const id = await armed(w, of);
+      const out = await rewrite(w, id, by);
+      expect([out.status, out.body.error], `${of}'s by ${by}`).toEqual([403, error]);
+      expect((await row(w, id)).prompt).toBe("theirs");
+    }
+  });
+
+  test("the session that armed a trigger and a person still rewrite it, and so does any agent one that no session armed", async () => {
+    for (const of of ["sess-quiet", "sess-other"]) for (const by of [of, undefined]) {
+      const w = await world();
+      const id = await armed(w, of);
+      expect((await rewrite(w, id, by)).status, `${of}'s by ${by ?? "a person"}`).toBe(200);
+      expect((await row(w, id)).prompt).toBe("mine");
+    }
+    const w = await world();
+    const loose = (await w.call("/cli/tasks/create", { title: "t", prompt: "theirs", schedule_type: "once", run_at: 1 })).body.task_id;
+    for (const by of ["sess-other", "sess-quiet"]) expect((await rewrite(w, loose, by)).status, by).toBe(200);
+  });
+
+  test("a trigger bound to a session its caller may not read does not take that one as its parent when it is unbound", async () => {
+    for (const [target, by, error] of [["sess-quiet", "sess-other", NO_MEMORY_TARGET_REFUSAL], ["sess-other", "sess-quiet", NO_MEMORY_CALLER_REFUSAL]] as const) {
+      const w = await world();
+      const make = async (bound: Record<string, unknown>) => (await w.call("/cli/tasks/create", { title: "t", prompt: "mine", schedule_type: "once", run_at: 1, ...bound }, by)).body.task_id;
+      const unbind = (task_id: string, as?: string) => w.call("/cli/tasks/update", { task_id, originating_conversation_id: null }, as);
+      // Made with the binding, and bound afterwards.
+      const later = await make({});
+      expect((await w.call("/cli/tasks/update", { task_id: later, originating_session_ref: target }, by)).status).toBe(200);
+      for (const id of [await make({ originating_session_ref: target }), later]) {
+        const out = await unbind(id, by);
+        expect([out.status, out.body.error], `${target} by ${by}`).toEqual([403, error]);
+        expect((await row(w, id)).created_by_conversation_id).toBeUndefined();
+        expect((await unbind(id)).status).toBe(200);
+        expect(String((await row(w, id)).created_by_conversation_id)).toBe(String(target === "sess-quiet" ? w.quiet : w.other));
+      }
+      // One of its own is unbound as before, and keeps its own parent.
+      const own = await make({ originating_session_ref: target, created_by_session_ref: by });
+      expect((await unbind(own, by)).status).toBe(200);
+      expect(String((await row(w, own)).created_by_conversation_id)).toBe(String(by === "sess-quiet" ? w.quiet : w.other));
+    }
+  });
+
   test("a child a person starts under a session without memory reads it, and has its flag", async () => {
     const w = await world();
     const child = (await w.call("/cli/spawn", { prompt: "go", project_path: "/repo", parent_session: "sess-quiet" })).body.conversation_id;

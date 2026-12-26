@@ -22,12 +22,12 @@ import { MEMORY_ROUTES, callerFromHeaders, memoryRefusalBody, namedSessions, tak
 const JSON_HEADERS = { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" };
 
 /** The question a request puts to the refusal query, or null when this call needs none. */
-function questionFor(rule: RouteRule, body: Record<string, unknown>): { kind: "read" | "write" | "caller"; targets: string[]; listing: boolean; batch?: boolean } | null {
+function questionFor(rule: RouteRule, body: Record<string, unknown>): { kind: "read" | "write" | "caller"; targets: string[]; listing: boolean; batch?: boolean; task_id?: string } | null {
   if ("writes" in rule) return rule.writes === "always" || body.pinned === true ? { kind: "write", targets: [], listing: false } : null;
   if (rule.reads === "withheld") return { kind: "caller", targets: [], listing: false };
   if (rule.reads === "hides") return { kind: "caller", targets: [], listing: false };
   const targets = namedSessions(rule, body);
-  return { kind: "read", targets, listing: rule.reads === "listing" || (!targets.length && rule.listing === true), ...(rule.reads === "targets" && rule.batch ? { batch: true } : {}) };
+  return { kind: "read", targets, listing: rule.reads === "listing" || (!targets.length && rule.listing === true), ...(rule.reads === "targets" && rule.batch ? { batch: true } : {}), ...(rule.reads === "targets" && rule.trigger && typeof body.task_id === "string" ? { task_id: body.task_id } : {}) };
 }
 
 /** The body without the ids of `fields` that the caller may not open (a batch rule). */
