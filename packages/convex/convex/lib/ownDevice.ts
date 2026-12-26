@@ -27,3 +27,10 @@ export async function noMemoryDeviceProblem(ctx: { db: any }, userId: Id<"users"
   if (noMemory !== true || !deviceId) return null;
   return noMemoryRefusal(await ownDevice(ctx, userId, deviceId), noMemory, deviceId);
 }
+
+/** `deviceId` as it came, or a throw with the refusal when a session without memory is sent to a machine that cannot start one. */
+export async function noMemoryTarget<T extends string | null | undefined>(ctx: { db: any }, userId: Id<"users">, deviceId: T, noMemory: unknown): Promise<T> {
+  const problem = await noMemoryDeviceProblem(ctx, userId, deviceId, noMemory);
+  if (problem) throw new Error(problem);
+  return deviceId;
+}

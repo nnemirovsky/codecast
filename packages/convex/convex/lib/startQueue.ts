@@ -15,7 +15,7 @@ import { codexProfileStart } from "../codexProfileLaunch";
 import { opencodeProfileStart } from "../opencodeProfileLaunch";
 import { activeTokenProfile } from "../ccAccountsShared";
 import { restartSlotClock } from "./fleetSlots";
-import { noMemoryDeviceProblem, ownDevice } from "./ownDevice";
+import { noMemoryDeviceProblem, noMemoryTarget, ownDevice } from "./ownDevice";
 
 export async function listResourceSnapshots(ctx: QueryCtx, userId: Id<"users">) {
   const rows = await ctx.db.query("machine_resources").withIndex("by_user", q => q.eq("user_id", userId)).take(100);
@@ -562,7 +562,7 @@ export async function enqueueStartSession(
   });
 }
 
-export { noMemoryDeviceProblem, ownDevice };
+export { noMemoryDeviceProblem, noMemoryTarget, ownDevice };
 
 /** Each queued row's place (1 = next), by conversation id. */
 export function placesOf(rows: Doc<"conversations">[]): Map<string, number> {

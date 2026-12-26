@@ -14,7 +14,7 @@ import { mutation, query, internalMutation, internalQuery, type QueryCtx, type M
 import { v } from "convex/values";
 import { clipText } from "./lib/wellFormed";
 import { resolveFirstMessageTitles } from "./lib/provisionalTitle";
-import { commandModelArgs, enqueueStartSession, launchModelKeyOf, leaveStartQueue, modelIsFromDefault, noMemoryDeviceProblem, resolveOwnerDevice, startQueuedForResume } from "./lib/startQueue";
+import { commandModelArgs, enqueueStartSession, launchModelKeyOf, leaveStartQueue, modelIsFromDefault, noMemoryTarget, resolveOwnerDevice, startQueuedForResume } from "./lib/startQueue";
 import { fleetRowFields, subagentEnded } from "./subagentFleet";
 import { CLOUD_UNPARK_PATCH, enqueueCloudSpawn, parkOnCloudHost, resolveCloudDevice, supersedeCloudSpawns, unparkForMove } from "./cloudPlacement";
 import { cloudSeedArg, cloudStartFromArg, effectiveStartFrom, cloudWorkspaceValidator, findSharedCheckoutOccupant } from "./cloudPlacement";
@@ -6309,17 +6309,14 @@ export const forkFromMessage = mutation({
     // The fork lives where the parent's transcript lives: route daemon commands
     // to the parent's owner device (it has the JSONL and the checkout). Falls
     // back to project-root routing when the parent has no live owner.
-    // A fork under the source's provider profile stays on the source's machine, or is refused here.
+    // A fork under the source's provider profile stays on the source's machine, or is refused here. One of a session without memory (inherited, noMemoryFor below) is refused on a machine that cannot start it.
     refuseOpencodeProfileFork(original, userId, daemonAgentType);
     const profileTarget = await claudeProfileForkTarget(ctx, userId, original, daemonAgentType, args.cloud_device_id) ?? await codexProfileForkTarget(ctx, userId, original, daemonAgentType, args.cloud_device_id);
-    const ownerTarget = profileTarget ?? args.cloud_device_id ?? await resolveOwnerDevice(ctx, userId, {
+    const ownerTarget = await noMemoryTarget(ctx, userId, profileTarget ?? args.cloud_device_id ?? await resolveOwnerDevice(ctx, userId, {
       projectPath: original.project_path,
       gitRoot: original.git_root,
       ownerDeviceId: original.owner_device_id ?? null,
-    });
-    // The fork inherits the flag (noMemoryFor above), and an older daemon would start it with memory.
-    const quietRefusal = await noMemoryDeviceProblem(ctx, userId, ownerTarget, original.no_memory);
-    if (quietRefusal) throw new Error(quietRefusal);
+    }), original.no_memory);
     const forkProjectPath = args.cloud_project_path ?? original.project_path;
     // Fast path applies when the fork's history is the parent's transcript
     // verbatim AND the same claude binary will resume it — the daemon copies
