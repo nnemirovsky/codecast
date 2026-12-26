@@ -62,4 +62,12 @@ describe("cast spawn --no-memory", () => {
     expect(plain.bodies.length).toBe(1);
     expect("no_memory" in plain.bodies[0]).toBe(false);
   }, 60_000);
+
+  test("says that an agent with no switch for its own notes keeps them on, and says nothing for one that has", async () => {
+    const gemini = await spawnBody(["spawn", "--no-memory", "--agent", "gemini", "--json", "--dir", os.tmpdir(), "do the thing"]);
+    expect(gemini.help).toContain("gemini has no switch for its own notes, so they stay on");
+    expect(gemini.bodies[0].no_memory).toBe(true);
+    const claude = await spawnBody(["spawn", "--no-memory", "--agent", "claude", "--json", "--dir", os.tmpdir(), "do the thing"]);
+    expect(claude.help).not.toContain("stay on");
+  }, 60_000);
 });

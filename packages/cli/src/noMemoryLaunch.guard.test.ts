@@ -18,7 +18,9 @@ const PRIMITIVES: RegExp[] = [
   /\.threadFork\(/,
   /\bclaudeSdkBackend\.start\(/,
   /\bspawnAgentTmux\(/,
-  /\bspawn(?:Sync)?\(\s*"(?:claude|codex|opencode)"(?!, \["auth")/, // `claude auth login` starts no agent
+  /\bspawn(?:Sync)?\(\s*"(?:claude|codex|opencode|grok|cursor-agent)"(?!, \["auth")/, // `claude auth login` starts no agent
+  /\bspawn(?:Sync)?\(\s*claudeBinary\(\)/,
+  /\blaunchBinary\("claude"\)/,
   /\btmuxPaneCommand\(/, // the workflow runner's agent in a pane, whose "new-session" is on another line
   /\bargvOnLaunchAccount\(/, // a Claude argv put on the launch account, then spawned by its variable (the workflow runner's inline node)
   /"new-session"[^\n]*\b(?:claude|codex)\b/,
@@ -142,5 +144,12 @@ describe("launch paths and the no-memory flag", () => {
   test("an agent started by an argv variable is a launch too", () => {
     const src = "async function executeInline() {\n  const argv = argvOnLaunchAccount(args);\n  const result = spawnSync(argv[0], argv.slice(1), { cwd });\n}\n";
     expect(launchPathProblems(new Map([["workflow/inline.ts", src]]), [])[0]).toContain("workflow/inline.ts:2");
+  });
+
+  test("a spawn of grok, of cursor-agent, of the resolved claude binary or a launchBinary is a launch too", () => {
+    for (const call of ['spawn("grok", args)', 'spawnSync("cursor-agent", args)', "spawn(claudeBinary(), args)", 'const bin = launchBinary("claude");']) {
+      const src = `async function startIt() {\n  ${call};\n}\n`;
+      expect(launchPathProblems(new Map([["host.ts", src]]), [])[0]).toContain("host.ts:2");
+    }
   });
 });

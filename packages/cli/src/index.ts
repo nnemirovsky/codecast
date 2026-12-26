@@ -12495,6 +12495,11 @@ program
     // toConvexAgentType maps it to the wire spelling. A 7th client is covered
     // automatically — no literal map to keep in sync.
     const agentType = options.agent ? toConvexAgentType(fromConvexAgentType(String(options.agent).toLowerCase())) : undefined;
+    if (options.memory === false && options.agent) {
+      const { NO_MEMORY_COVERAGE } = await import("@codecast/shared/contracts/noMemoryLaunch");
+      const kept = NO_MEMORY_COVERAGE[fromConvexAgentType(String(options.agent).toLowerCase())];
+      if (kept && !kept.covers) console.error(`note: ${options.agent} has no switch for its own notes, so they stay on. ${kept.notCovered}`);
+    }
 
     // --subagent nests the new session under a parent. Bare flag = the session
     // running this command; a value names any of the caller's sessions. Failing
