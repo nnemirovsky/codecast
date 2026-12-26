@@ -6,7 +6,12 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { api } from "@codecast/convex/convex/_generated/api";
 import { text } from "@codecast/convex/convex/planReview.testkit";
 import { personMayResolve } from "@codecast/shared/contracts/decisionChecking";
+import { PLAN_UNSENT_NOTES_MAX } from "@codecast/shared/contracts/planReview";
+import { describeDispatchFailure } from "../../lib/dispatchFailureText";
+import { useInboxStore } from "../inboxStore";
 import { owner, planWire, settle, st } from "./fixtures/planWire";
+
+type Wire = Awaited<ReturnType<typeof planWire>>;
 
 setDefaultTimeout(60_000);
 afterEach(() => st()._clearDispatch(owner));
@@ -177,5 +182,111 @@ describe("a teammate the card does not ask", () => {
     expect(s.card.status).toBe("pending");
     expect(s.sent).toEqual([]);
     expect(p.batch().map((c) => c.id)).toEqual(["n1"]);
+  });
+});
+
+// A press made offline is sent when nobody waits for it: the server's refusal comes back as a result to no one, unless the
+// send itself settles it (lib/planReviewPress settlePlanPress, from the dispatch binding).
+for (const verdict of ["approve", "changes"] as const) describe(`${verdict}, made offline and refused when it is sent`, () => {
+  /** Press offline, let the server change, let the window see that first, then send what the outbox holds. */
+  const late = async (person: "ada" | "bea", before: (p: Wire) => Promise<void>, meanwhile: (p: Wire) => Promise<unknown>) => {
+    const p = await planWire();
+    await before(p);
+    await p.open(person);
+    useInboxStore.setState({ lastDispatchFailure: null });
+    p.offline();
+    await p.write("n1", "split this step");
+    expect(await p.press(verdict)).toBeNull();
+    expect(p.batch()).toEqual([]);
+    await meanwhile(p);
+    await p.pull();
+    await p.online();
+    return p;
+  };
+  const said = () => (st().lastDispatchFailure ? describeDispatchFailure(st().lastDispatchFailure) : null);
+
+  test("by a teammate the card no longer asks: her note is back, the card waits, and she is told", async () => {
+    const ask = async (p: Wire, people: string[]) => { const id = (await p.serverCard())._id; await p.w.t.run(async (ctx: any) => { await ctx.db.patch(id, { asked_user_ids: people }); }); };
+    const p = await late("bea", (p) => ask(p, [p.w.ids.ada, p.w.ids.bea] as any), (p) => ask(p, [p.w.ids.ada] as any));
+    expect(p.card().status).toBe("pending");
+    expect(p.batch()).toEqual([{ id: "n1", body: "split this step", round: 1 }]);
+    expect(said()).toContain("not your decision. Your notes are back on the plan");
+    const s = await p.server();
+    expect(s.card.status).toBe("pending");
+    expect(s.sent).toEqual([]);
+  });
+
+  test("by a person whose plan is full: the note is back, the card waits, and the person is told", async () => {
+    const p = await planWire();
+    const card = await p.serverCard();
+    await p.w.t.run(async (ctx: any) => {
+      for (let i = 0; i < PLAN_UNSENT_NOTES_MAX; i++) await ctx.db.insert("plan_notes", { plan_id: card.plan_review.plan_id, conversation_id: card.conversation_id, round: 1, author_id: p.w.ids.ada, client_id: `old${i}`, quote: "Do one.", body: `old ${i}`, block_index: 1, created_at: 1, updated_at: 1, rev: 1 });
+    });
+    await p.open("ada");
+    useInboxStore.setState({ lastDispatchFailure: null });
+    p.offline();
+    await p.write("n1", "split this step");
+    expect(await p.press(verdict)).toBeNull();
+    await p.online();
+    expect(p.card().status).toBe("pending");
+    expect(p.batch()).toHaveLength(PLAN_UNSENT_NOTES_MAX + 1);
+    expect(p.batch().find((c) => c.id === "n1")).toEqual({ id: "n1", body: "split this step", round: 1 });
+    expect(said()).toContain("Your notes are back on the plan");
+    expect((await p.server()).sent).toEqual([]);
+    // The bar's own press says the way on: delete a note, not reload the page.
+    expect(await p.press(verdict)).toEqual({ kind: "full", count: 1 });
+  });
+
+  test("on a round the agent has replaced: the note is back, no round reads as answered, and the person is told", async () => {
+    const p = await late("ada", async () => {}, (p) => p.w.ask(text("two")));
+    expect(p.card()).toMatchObject({ status: "pending", plan_review: { round: 2 } });
+    expect((Object.values(st().sessionDecisions) as any[]).filter((d) => d.status === "answered")).toEqual([]);
+    expect(p.batch().map((c) => c.id)).toEqual(["n1"]);
+    expect(said()).toContain("Round 2 replaced this one. Your notes are back on the plan");
+    expect((await p.server()).sent).toEqual([]);
+  });
+
+  test("after another device answered the other way: the card shows that answer, the note is back, and the person is told", async () => {
+    const other = verdict === "approve" ? "changes" : "approve";
+    const p = await late("ada", async () => {}, async (p) => p.w.answer(p.w.asAda, (await p.serverCard())._id, other, undefined, other === "changes" ? [{ client_id: "m1", round: 1, quote: "Do one.", body: "from the phone", block_index: 1 }] : undefined));
+    expect(p.card()).toMatchObject({ status: "answered", answer_index: other === "approve" ? 0 : 1 });
+    expect(p.batch().map((c) => c.id)).toEqual(["n1"]);
+    expect(said()).toContain("answered on another device first. Your notes are back on the plan");
+    const s = await p.server();
+    expect(s.card).toMatchObject({ status: "answered", answer_index: other === "approve" ? 0 : 1 });
+    expect(s.sent).toHaveLength(1);
+  });
+
+  test("after another device answered and sent the same note: it is not given back as unsent", async () => {
+    const p = await planWire();
+    await p.open("ada");
+    await p.write("n1", "split this step");
+    await p.write("n2", "name the owner");
+    p.offline();
+    await p.write("n2", "name the owner of each step");
+    expect(await p.press(verdict)).toBeNull();
+    await p.w.answer(p.w.asAda, (await p.serverCard())._id, "changes");
+    await p.pull();
+    await p.online();
+    expect(p.batch().map((c) => c.body)).toEqual(["name the owner of each step"]);
+    expect(p.card()).toMatchObject({ status: "answered", answer_index: 1 });
+    expect((await p.server()).sent).toHaveLength(1);
+  });
+
+  test("by a server that turns the call itself away: the note is back, the card waits, and the person is told once", async () => {
+    const p = await late("ada", async () => {}, async (p) => { p.turnAway("Too many requests for this account"); });
+    expect(p.refused().map((c) => c.action)).toContain("answerPlanReview");
+    expect(p.card().status).toBe("pending");
+    expect(p.batch().map((c) => c.id)).toEqual(["n1"]);
+    expect(said()).toContain("Too many requests for this account. Your notes are back on the plan");
+    expect((await p.server()).sent).toEqual([]);
+  });
+
+  test("and one that lands says nothing", async () => {
+    const p = await late("ada", async () => {}, async () => {});
+    expect(p.card().status).toBe("answered");
+    expect(p.batch()).toEqual([]);
+    expect(said()).toBeNull();
+    expect((await p.server()).sent).toHaveLength(1);
   });
 });

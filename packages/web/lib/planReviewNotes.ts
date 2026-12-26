@@ -30,8 +30,10 @@ export interface PlanReviewActions {
   savePlanNotes: (planId: string, drafts: PlanNoteWire[]) => void;
   removePlanNotes: (clientIds: string[]) => void;
   hydratePlanNotes: (key: string, notes: PlanNoteRow[], me: string) => void;
-  answerPlanReview: (decisionId: string, verdict: "approve" | "changes", hash: string, notes: PlanNoteWire[]) => Promise<unknown>;
-  unpaintPlanAnswer: (decisionId: string) => void;
+  /** `key` is the batch the notes came from: the server has no use for it, and a press refused after a reload finds its way back by it. */
+  answerPlanReview: (decisionId: string, verdict: "approve" | "changes", hash: string, notes: PlanNoteWire[], key: string) => Promise<unknown>;
+  /** `landed`: the server answered the call (with a refusal), so a row it has settled since keeps what it says. */
+  unpaintPlanAnswer: (decisionId: string, landed?: boolean) => void;
   /** Re-file the comments of one message key under another, in one write: each keeps its id, so an editor open on one carries on. */
   moveReviewComments: (conversationId: string, from: string, to: string) => void;
 }
@@ -64,6 +66,9 @@ export function isPlanNoteOf(state: Pick<PlanState, "plans" | "sessionDecisions"
 
 /** A note goes to the server with the round it was written on. `round` is the open one, for a note that was written before it knew its own. */
 const toWire = (item: PendingComment, round: number): PlanNoteWire => ({ client_id: item.id, round: item.round ?? overviewRoundOf(item) ?? round, quote: item.quote, body: item.body, block_index: item.blockIndex, created_at: item.createdAt, updated_at: item.updatedAt ?? item.createdAt, writer: WINDOW_WRITER, rev: item.rev ?? 0 });
+
+/** The batch item a wire note was made from: what a press carried, put back when the server refuses it. A note with a revision is one the server has held. */
+export const noteOfWire = (n: PlanNoteWire, key: string): PendingComment => ({ id: n.client_id, messageId: key, blockIndex: n.block_index, quote: n.quote, body: n.body, createdAt: n.created_at, updatedAt: n.updated_at, round: n.round, ...(n.rev ? { rev: n.rev, serverNote: true } : {}) });
 
 /** After a batch write on a plan's key: save the notes among `ids` still in the batch, drop the ones in `removed`.
  *  False when the key is no plan under review, so the caller goes on to the quote record. */

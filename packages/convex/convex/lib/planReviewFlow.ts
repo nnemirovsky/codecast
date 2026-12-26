@@ -14,7 +14,7 @@ import { enqueuePendingMessage } from "../pendingMessages";
 import { decisionAnswerClientId, formatDecisionAnswer } from "@codecast/shared/contracts";
 import { sha256Hex } from "./hash";
 import { PLAN_OVERVIEW_BLOCK, PLAN_UNSENT_NOTES_MAX, planNoteTaken, planNotesFullWords, planNotesTooLongWords, planFolders, planPathRefusal, planRootRefusal } from "@codecast/shared/contracts/planReview";
-import { notesForViewer, parsePlanNotes, unsentNotesOf, writeNotes } from "./planNotes";
+import { notesForViewer, parsePlanNotes, sentAmong, unsentNotesOf, writeNotes } from "./planNotes";
 import {
   APPROVE, CHANGES, PLAN_FILE_MAX_BYTES, PLAN_OPTIONS,
   lineOf, latestRound, mayReadRoundText, mayReadRounds, planFileSource, recordRound, reviewRows, roundOf, roundText, standingOf, type PlanStanding,
@@ -186,7 +186,7 @@ export async function answerPlanReview(ctx: Ctx, userId: Id<"users">, a: { decis
     const open = (await reviewRows(ctx, review.plan_id, ["pending"])).find((r) => r.plan_review?.round === latest.round);
     return { refused: "superseded", error: `Round ${latest.round} replaced this one`, round: latest.round, ...(open ? { decision_id: open._id, short_id: open.short_id } : {}) };
   }
-  if (row.status !== "pending") return { already_resolved: true, status: row.status };
+  if (row.status !== "pending") return { already_resolved: true, status: row.status, sent: await sentAmong(ctx, userId, review.plan_id, a.notes) };
   // Approve names the text the screen drew (the plan's page draws the round's own text, plans.webGet), so no one approves words they did not read.
   if ((a.action === "approve" && !a.hash) || (a.hash && a.hash !== review.hash)) return { refused: "stale", error: "The plan on your screen is not the one this card asks about" };
   const plan: Doc<"plans"> | null = await ctx.db.get(review.plan_id);
@@ -199,6 +199,9 @@ export async function answerPlanReview(ctx: Ctx, userId: Id<"users">, a: { decis
 
   // The notes this window holds go in first, in this mutation: one that was saved late or never still goes out with the press, and a newer text of one wins over an older (the writer's time).
   // A press that cannot carry all of its notes goes nowhere: an answer without the notes the person wrote is not the answer they gave.
+  // More notes than the plan keeps for a person: the way on is to delete some, which is what this refusal says.
+  const past = Array.isArray(a.notes) ? a.notes.length - PLAN_UNSENT_NOTES_MAX : 0;
+  if (past > 0) return { refused: "too_many", over: past, error: planNotesFullWords(past) };
   const carried = parsePlanNotes(a.notes, PLAN_UNSENT_NOTES_MAX);
   const written = carried.drafts.length ? await writeNotes(ctx, userId, review.plan_id, carried.drafts) : null;
   if (written?.over) return { refused: "too_many", over: written.over, error: planNotesFullWords(written.over) };

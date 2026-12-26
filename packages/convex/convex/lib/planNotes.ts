@@ -56,6 +56,16 @@ export async function unsentNotesOf(ctx: Ctx, userId: Id<"users">, planId: Id<"p
   return ctx.db.query("plan_notes").withIndex("by_plan_author_sent", (q: any) => q.eq("plan_id", planId).eq("author_id", userId).eq("sent_at", undefined)).take(PLAN_UNSENT_NOTES_MAX);
 }
 
+/** Which of a press's notes went out already with another press of theirs: those are not given back to the person as unsent. */
+export async function sentAmong(ctx: Ctx, userId: Id<"users">, planId: Id<"plans">, raw: unknown): Promise<string[]> {
+  const out: string[] = [];
+  for (const d of parsePlanNotes(raw, PLAN_UNSENT_NOTES_MAX).drafts) {
+    const n: Doc<"plan_notes"> | null = await ctx.db.query("plan_notes").withIndex("by_author_client", (q: any) => q.eq("author_id", userId).eq("client_id", d.client_id)).first();
+    if (n && n.sent_at !== undefined && String(n.plan_id) === String(planId) && sameWords(n, d)) out.push(d.client_id);
+  }
+  return out;
+}
+
 const sameWords = (n: { quote: string; body: string }, d: { quote: string; body: string }): boolean => n.quote === d.quote && n.body === d.body;
 
 /**

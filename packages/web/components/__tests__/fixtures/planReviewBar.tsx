@@ -13,6 +13,7 @@ const opened: string[] = [];
 mock.module("../../../hooks/useOpenLinkedSession", () => ({ useOpenLinkedSession: () => (c: { _id: string }) => opened.push(c._id) }));
 const { createRoot } = await import("react-dom/client");
 const { useInboxStore } = await import("../../../store/inboxStore");
+const { makeDispatchBinding } = await import("../../../lib/dispatchBinding");
 const { PlanReviewBar } = await import("../../PlanReviewBar");
 const { planReviewOf } = await import("../../../lib/planReview");
 
@@ -37,7 +38,7 @@ beforeEach(async () => {
   opened.length = 0;
   document.body.innerHTML = "";
   useInboxStore.setState({ currentUser: { _id: "u_me" }, reviewComments: {}, plans: { [PLAN]: { _id: PLAN, doc_id: "jd7bbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, sessionDecisions: { sd1: card() } } as any);
-  useInboxStore.getState()._setDispatch(async (action: string, args: any[]) => { sent.push({ action, args }); if (failWith && action === "answerPlanReview") throw failWith; return action === "answerPlanReview" ? replyWith : null; }, { owner });
+  useInboxStore.getState()._setDispatch(makeDispatchBinding(async ({ action, args }) => { sent.push({ action, args }); if (failWith && action === "answerPlanReview") throw failWith; return action === "answerPlanReview" ? replyWith : null; }), { owner });
 });
 afterAll(() => useInboxStore.getState()._clearDispatch(owner));
 

@@ -64,13 +64,14 @@ export async function planWire() {
 
   let me: Person = "ada";
   let offline = false;
+  let away: string | null = null;
   const calls: { action: string; patches: any; result: unknown; outcome: "landed" | "refused" | "lost" }[] = [];
   const outbox = new Map<string, any>();
 
   /** Every dispatch the window sends reaches the server by the binding the app builds. */
   const send = (args: DispatchCallArgs): Promise<any> => new Promise((resolve, reject) => {
     inflight++;
-    const go = () => who[me].mutation(api.dispatch.dispatch, toServer(args) as any).then(
+    const go = () => (away && args.action === "answerPlanReview" ? Promise.reject(new Error(away)) : who[me].mutation(api.dispatch.dispatch, toServer(args) as any)).then(
       (r) => { inflight--; const out = toWindow(r); calls.push({ action: args.action, patches: args.patches, result: out, outcome: "landed" }); resolve(out); },
       (e) => { inflight--; calls.push({ action: args.action, patches: args.patches, result: String(e?.message ?? e), outcome: "refused" }); reject(new Error(`[window] Server Error\nUncaught Error: ${String(e?.message ?? e)}`)); },
     );
@@ -135,6 +136,8 @@ export async function planWire() {
     w, planId, docId, key, asked, open, pull, card, serverCard, write, batch, press, server, calls,
     refused: () => calls.filter((c) => c.outcome === "refused"),
     offline: () => { offline = true; },
+    /** The server throws at a press from now on, for good, with these words. */
+    turnAway: (words: string) => { away = words; },
     /** The connection is back: what the window kept goes out again, as the outbox does. */
     online: async () => { offline = false; await st()._drainOutbox(); await settle(); },
     as: who, ada: idOf.ada,

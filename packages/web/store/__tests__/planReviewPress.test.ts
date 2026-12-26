@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { useInboxStore } from "../inboxStore";
 import { DispatchNotWiredError } from "../mutativeMiddleware";
+import { makeDispatchBinding } from "../../lib/dispatchBinding";
 import { pressPlanCard, planSendableCount } from "../../lib/planReviewPress";
 import type { PendingComment } from "../../lib/quoteFormat";
 
@@ -28,7 +29,8 @@ beforeEach(() => {
     plans: { [PLAN]: { _id: PLAN, doc_id: DOC } },
     sessionDecisions: { sd1: { _id: "sd1", status: "pending", conversation_id: "k17x", plan_review: { plan_id: PLAN, round: 2, hash: "h2" } } },
   } as any);
-  useInboxStore.getState()._setDispatch(async (action: string, args: any[]) => { sent.push({ action, args }); return action === "answerPlanReview" ? reply(action) : null; }, { owner });
+  // The app's own binding: what a refused press took is put back where every send passes.
+  useInboxStore.getState()._setDispatch(makeDispatchBinding(async ({ action, args }) => { sent.push({ action, args }); return action === "answerPlanReview" ? reply(action) : null; }), { owner });
   useInboxStore.getState().addReviewComment(KEY, note("a"));
   useInboxStore.getState().addReviewComment(KEY, note("b", { quote: "", body: "overall" }));
 });

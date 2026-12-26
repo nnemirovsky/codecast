@@ -2,14 +2,15 @@
 //
 // A press carries the notes of the window and sends them in one mutation (convex answerPlanReview). So that a note cannot
 // be edited between the press and its answer, the press takes them out of the rail in the same paint, and anything but a
-// settled answer puts them back, as written: a refusal, a press another device won, a press that did not go through.
+// settled answer puts them back, as written: a refusal, a press another device won, a press that did not go through. That
+// holds for a press sent from the outbox long after it was made, so it is done where every send passes (settlePlanPress).
 // Edits that still reach a note already sent become a note of its own on the server, so nothing typed is dropped.
 
 import { isRefusedDispatchError } from "../store/mutativeMiddleware";
 import { useInboxStore } from "../store/inboxStore";
 import { planNoteTaken, planNoteTooLong } from "@codecast/shared/contracts/planReview";
 import { planAnswerRefusal } from "./planReview";
-import { carriedNotes } from "./planReviewNotes";
+import { carriedNotes, noteOfWire, type PlanNoteWire } from "./planReviewNotes";
 import type { PendingComment } from "./quoteFormat";
 
 export type PlanPressNotice = { kind: "superseded"; round?: number } | { kind: "gone" } | { kind: "stale" } | { kind: "none" } | { kind: "failed" } | { kind: "full"; count: number } | { kind: "not_taken"; count: number };
@@ -23,6 +24,33 @@ export const planTooLongCount = (list: PendingComment[] | undefined): number => 
 /** How many of them the server would take (a quote or words), which is what Request changes needs. */
 export const planSendableCount = (list: PendingComment[] | undefined): number => planTextNotes(list).filter(planNoteTaken).length;
 
+/** The presses whose bar still waits for the answer, by card: it tells the person itself. */
+const awaited = new Set<string>();
+
+/**
+ * The server's word on a press, wherever the send came from: the press itself, or the outbox a while later, when no bar
+ * waits for it (lib/dispatchBinding calls this for every send). Anything but a settled answer takes the paint off and puts
+ * the notes the press carried back in the rail, from its own arguments. A press nobody waits for is told to the person by
+ * the one line for a refused write. `landed` is false for a call that threw. Safe to run twice: a note the rail holds is not added again.
+ */
+export function settlePlanPress(args: unknown, result: unknown, landed = true): void {
+  if (!Array.isArray(args) || typeof args[0] !== "string") return;
+  const [decisionId, , , notes, key] = args as [string, unknown, unknown, PlanNoteWire[] | undefined, unknown];
+  const said = (result ?? {}) as { ok?: boolean; error?: string; refused?: string; already_resolved?: boolean; sent?: string[] };
+  if (said.ok) return;
+  // Another device's press won (already_resolved): its answer stands, and the notes it did not send are still this person's.
+  if (said.refused || said.error) useInboxStore.getState().unpaintPlanAnswer(decisionId, landed);
+  let back = 0;
+  if (typeof key === "string") for (const n of notes ?? []) {
+    if (said.sent?.includes(n.client_id) || (useInboxStore.getState().reviewComments[key] ?? []).some((c) => c.id === n.client_id)) continue;
+    useInboxStore.getState().addReviewComment(key, noteOfWire(n, key));
+    back++;
+  }
+  if (awaited.has(decisionId)) return;
+  const why = said.error ?? "it was answered on another device first";
+  useInboxStore.setState({ lastDispatchFailure: { action: "answerPlanReview", args, message: back ? `${why}. Your notes are back on the plan` : why, at: Date.now() } });
+}
+
 /** Press a card. Null when it went (or waits in the outbox), else what to tell the person. */
 export async function pressPlanCard(o: { decisionId: string; verdict: "approve" | "changes"; hash: string; key: string; round: number }): Promise<PlanPressNotice | null> {
   const store = useInboxStore.getState();
@@ -31,33 +59,23 @@ export async function pressPlanCard(o: { decisionId: string; verdict: "approve" 
   const notes = carriedNotes(taken, o.round);
   // Out of the rail in this paint (the server keeps its copies: sent = true drops no record), and back unless the press settles.
   for (const c of taken) store.removeReviewComment(o.key, c.id, true);
-  const putBack = () => { for (const c of taken) useInboxStore.getState().addReviewComment(o.key, c); };
+  awaited.add(o.decisionId);
   try {
-    const result = await store.answerPlanReview(o.decisionId, o.verdict, o.hash, notes);
+    // By the time this answers, settlePlanPress has put back what a refused press took.
+    const result = await store.answerPlanReview(o.decisionId, o.verdict, o.hash, notes, o.key);
     const refusal = planAnswerRefusal(result);
-    if (refusal) {
-      useInboxStore.getState().unpaintPlanAnswer(o.decisionId);
-      putBack();
-      return refusal.refused === "superseded" ? { kind: "superseded", round: refusal.round } : refusal.refused === "gone" ? { kind: "gone" } : refusal.refused === "no_notes" ? { kind: "none" } : refusal.refused === "too_many" ? { kind: "full", count: refusal.count ?? 1 } : refusal.refused === "not_taken" ? { kind: "not_taken", count: refusal.count ?? 1 } : { kind: "stale" };
-    }
-    const said = result as { ok?: boolean; error?: string } | null;
+    if (refusal) return refusal.refused === "superseded" ? { kind: "superseded", round: refusal.round } : refusal.refused === "gone" ? { kind: "gone" } : refusal.refused === "no_notes" ? { kind: "none" } : refusal.refused === "too_many" ? { kind: "full", count: refusal.count ?? 1 } : refusal.refused === "not_taken" ? { kind: "not_taken", count: refusal.count ?? 1 } : { kind: "stale" };
     // The server turned it away with words and no refusal kind (not asked, not the session's, no such review): nothing was
     // answered, so the card is not the person's to call answered, and the notes are theirs still.
-    if (said?.error) {
-      useInboxStore.getState().unpaintPlanAnswer(o.decisionId);
-      putBack();
-      return { kind: "failed" };
-    }
-    // Another device's press won (already_resolved): its answer stands and the notes it did not carry are still this person's.
-    if (!said?.ok) putBack();
-    return null;
+    return (result as { error?: string } | null)?.error ? { kind: "failed" } : null;
   } catch (error) {
     // A press that is still on its way (parked, queued for a retry) carries its notes in its own arguments, and the server
-    // keeps its copies of them: nothing is lost, and the notes leave the rail when it lands. Only a press that will never
-    // land gives them back.
+    // keeps its copies of them: nothing is lost, and what the server says later is settled then. Only a press that will
+    // never land gives them back here.
     if (!isRefusedDispatchError(error)) return null;
-    putBack();
-    useInboxStore.getState().unpaintPlanAnswer(o.decisionId);
+    settlePlanPress([o.decisionId, o.verdict, o.hash, notes, o.key], { error: "refused" }, false);
     return { kind: "failed" };
+  } finally {
+    awaited.delete(o.decisionId);
   }
 }
