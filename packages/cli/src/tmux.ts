@@ -72,7 +72,6 @@ export function startTmuxGuardedSync<T>(
   run: (args: string[]) => T,
   serverIsLive: () => boolean = () => refusedTmuxServerIsLive(snapshotProcessTable()),
 ): T {
-  scrubQuietLeakSync(args, (a) => stdoutText(run(a)));
   try {
     return run(["-N", ...args]);
   } catch (err) {
@@ -88,7 +87,6 @@ export async function startTmuxGuarded<T>(
   run: (args: string[]) => Promise<T>,
   serverIsLive: () => Promise<boolean> = async () => refusedTmuxServerIsLive(await snapshotProcessTableAsync()),
 ): Promise<T> {
-  await scrubQuietLeak(args, async (a) => stdoutText(await run(a)));
   try {
     return await run(["-N", ...args]);
   } catch (err) {
@@ -116,7 +114,11 @@ export function runTmuxSync<T>(args: string[], env: TmuxEnv, exec: (argv: string
     startSessionServerSync(own, args, env, exec);
     return join([]);
   }
-  const run = (argv: string[]) => (startsTmuxServer(withoutGlobals(argv)) ? startTmuxGuardedSync(argv, exec) : exec(argv));
+  const run = (argv: string[]) => {
+    if (!startsTmuxServer(withoutGlobals(argv))) return exec(argv);
+    scrubQuietLeakSync(argv, (a) => stdoutText(exec(a)));
+    return startTmuxGuardedSync(argv, exec);
+  };
   const argvs = routeTmuxArgs(args, env);
   if (argvs.length === 1) {
     noteTmuxWrite(argvs[0], env);
@@ -268,7 +270,11 @@ export async function runTmux<T>(args: string[], env: TmuxEnv, exec: (argv: stri
     await startSessionServer(own, args, env, exec);
     return join([]);
   }
-  const run = (argv: string[]) => (startsTmuxServer(withoutGlobals(argv)) ? startTmuxGuarded(argv, exec) : exec(argv));
+  const run = async (argv: string[]) => {
+    if (!startsTmuxServer(withoutGlobals(argv))) return exec(argv);
+    await scrubQuietLeak(argv, async (a) => stdoutText(await exec(a)));
+    return startTmuxGuarded(argv, exec);
+  };
   const argvs = routeTmuxArgs(args, env);
   if (argvs.length === 1) {
     noteTmuxWrite(argvs[0], env);
