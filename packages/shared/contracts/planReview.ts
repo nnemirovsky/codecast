@@ -68,9 +68,9 @@ export const PLAN_SENT_NOTES_READ = 200;
 export const planNotesFullWords = (over: number): string =>
   `${over === 1 ? "1 note was" : `${over} notes were`} not saved: a plan keeps at most ${PLAN_UNSENT_NOTES_MAX} unsent notes of one person. Delete ${over === 1 ? "a note" : `${over} notes`}, then try again`;
 
-/** What one note holds: its words, its quoted passage and its id. A note past any of them is refused (`not_taken`), never cut: a cut note would reach the agent short, with nobody told. */
+/** What one note holds: its words, its quoted passage (a whole block, a long table or listing among them, which a person cannot shorten) and its id. A note past any of them is refused (`not_taken`), never cut: a cut note would reach the agent short, with nobody told. */
 export const PLAN_NOTE_MAX_CHARS = 20_000;
-export const PLAN_NOTE_QUOTE_MAX_CHARS = 2_000;
+export const PLAN_NOTE_QUOTE_MAX_CHARS = PLAN_NOTE_MAX_CHARS;
 export const PLAN_NOTE_ID_MAX_CHARS = 100;
 
 /** Whether a note is past what the server holds. The page counts the same notes by this before a press, and the server refuses by it. */
@@ -79,7 +79,7 @@ export const planNoteTooLong = (n: { client_id?: string; quote?: string; body?: 
 
 /** What a person is told when notes are past their limits (on a save and on a press): what to do, in words. */
 export const planNotesTooLongWords = (count: number): string =>
-  `${count === 1 ? "1 note is" : `${count} notes are`} too long: a note holds at most ${PLAN_NOTE_MAX_CHARS.toLocaleString("en-US")} characters and a quoted passage ${PLAN_NOTE_QUOTE_MAX_CHARS.toLocaleString("en-US")}. Shorten ${count === 1 ? "it" : "them"}, then try again`;
+  `${count === 1 ? "1 note is" : `${count} notes are`} too long: a note and its quote hold at most ${PLAN_NOTE_MAX_CHARS.toLocaleString("en-US")} characters each. Shorten or delete ${count === 1 ? "it" : "them"}, then try again`;
 
 /** What the server takes of a note and sends: a note with a quote or words. A blank one is dropped, a picture is never a plan note. */
 export const planNoteTaken = (n: { quote: string; body: string }): boolean => !!(n.body.trim() || n.quote.trim());

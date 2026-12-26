@@ -19,7 +19,7 @@ describe("a note that is too long", () => {
       w.note(one.plan_id, 1, "long-quote", "short", "q".repeat(PLAN_NOTE_QUOTE_MAX_CHARS + 1)),
       w.note(one.plan_id, 1, "i".repeat(PLAN_NOTE_ID_MAX_CHARS + 1), "long id"),
     ]);
-    expect(saved).toMatchObject({ saved: 1, skipped: 3, tooLong: 3, error: expect.stringMatching(/3 notes are too long.*20,000 characters.*2,000/) });
+    expect(saved).toMatchObject({ saved: 1, skipped: 3, tooLong: 3, error: expect.stringMatching(/3 notes are too long.*20,000 characters each/) });
     const rows = await w.rows("plan_notes");
     expect(rows.map((n) => n.client_id)).toEqual(["fits"]);
     expect(rows[0].body).toHaveLength(PLAN_NOTE_MAX_CHARS);

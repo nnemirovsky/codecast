@@ -249,13 +249,13 @@ test("the people the card asks and its owner without a list both get the buttons
 test("a note past what the server holds waits both buttons and names itself, before any press", async () => {
   useInboxStore.setState({ reviewComments: { [KEY]: [note("a", "x".repeat(20_001)), note("b", "fine")] } } as any);
   const host = await mount({}, "h2");
-  expect(host.querySelector("[data-plan-too-long]")?.textContent).toMatch(/1 note is too long: a note holds at most 20,000 characters/);
+  expect(host.querySelector("[data-plan-too-long]")?.textContent).toMatch(/1 note is too long: a note and its quote hold at most 20,000 characters each/);
   expect(button(host, "[data-option='1']").disabled).toBe(true);
   expect(button(host, "[data-option='0']").disabled).toBe(true);
   await act(() => button(host, "[data-option='0']").click());
   expect(presses()).toEqual([]);
   // A quoted passage past its own limit is as long.
-  useInboxStore.setState({ reviewComments: { [KEY]: [{ ...note("q", "words"), quote: "q".repeat(2_001) }] } } as any);
+  useInboxStore.setState({ reviewComments: { [KEY]: [{ ...note("q", "words"), quote: "q".repeat(20_001) }] } } as any);
   const quoted = await mount({}, "h2");
   expect(quoted.querySelector("[data-plan-too-long]")).not.toBeNull();
 });
