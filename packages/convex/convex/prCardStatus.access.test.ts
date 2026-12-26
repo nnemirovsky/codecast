@@ -1,6 +1,6 @@
 // Who may read a session's pull request card (lib/prCardStatus, prShepherd.refreshConversationPrStatus): the card is one stored
 // value, so it holds only what every reader of the session can open. A team's session shows that team's pull requests;
-// a session private to its owner shows the owner everything; a share link shows none of it.
+// a session private to its owner shows the owner everything, less what a second owner cannot open; a share link shows none of it.
 import { describe, expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import schema from "./schema";
@@ -8,6 +8,7 @@ import { allModules } from "./testModules.testkit";
 import { conversationForAccess } from "./conversations";
 import { patchConversationVisibility } from "./lib/conversationVisibility";
 import { refreshConversationPrStatus } from "./prShepherd";
+import { addSessionOwnerRow, removeSessionOwnerRow, syncPrimaryOwnerCache } from "./sessionOwners";
 
 /** The card is drawn again by a scheduled mutation: let it start, then wait for it. */
 const settle = async (t: { finishInProgressScheduledFunctions: () => Promise<void> }) => {
@@ -32,7 +33,12 @@ async function setup(conversation: Record<string, unknown> = {}) {
     } as any);
     await pr(one, 1, "Visible to team one");
     await pr(two, 2, "Only for team two");
-    return { conv, one, two };
+    const teammate = async (name: string, ...teams: any[]) => {
+      const id = await ctx.db.insert("users", { name } as any);
+      for (const team of teams) await ctx.db.insert("team_memberships", { user_id: id, team_id: team, role: "member", joined_at: now, visibility: "full" } as any);
+      return id;
+    };
+    return { conv, one, two, owner, mate: await teammate("Mate", one), both: await teammate("Both", one, two) };
   });
   const card = () => t.run(async (ctx) => (await ctx.db.get(ids.conv))!.pr_status as any);
   const refresh = () => t.run(async (ctx) => refreshConversationPrStatus(ctx as any, ids.conv));
@@ -69,6 +75,41 @@ describe("the card of a session", () => {
     await s.t.run(async (ctx) => patchConversationVisibility(ctx as any, (await ctx.db.get(s.ids.conv))!, { is_private: true }));
     await settle(s.t);
     expect(JSON.stringify(await s.card())).toContain("secret");
+  });
+
+  test("a second owner of a private session sees only what they can open, from the write that adds them", async () => {
+    const s = await setup({ is_private: true });
+    await s.refresh();
+    const owners = (change: typeof addSessionOwnerRow | typeof removeSessionOwnerRow, id: any) => s.t.run(async (ctx) => {
+      await change(ctx as any, s.ids.conv, id, s.ids.owner);
+      await syncPrimaryOwnerCache(ctx as any, s.ids.conv);
+    });
+    // One who is in both teams opens both.
+    await owners(addSessionOwnerRow, s.ids.both);
+    await settle(s.t);
+    expect(JSON.stringify(await s.card())).toContain("secret");
+    // One who is not: the old card is gone in the same write, and the new one leaves out the other team's.
+    await owners(addSessionOwnerRow, s.ids.mate);
+    expect(await s.card()).toBeNull();
+    await settle(s.t);
+    expect(await s.card()).toMatchObject({ number: 1 });
+    expect(JSON.stringify(await s.card())).not.toContain("secret");
+    await owners(removeSessionOwnerRow, s.ids.mate);
+    await settle(s.t);
+    expect(JSON.stringify(await s.card())).toContain("secret");
+  });
+
+  test("a card that sharing emptied comes back when the session is made private again", async () => {
+    const s = await setup({ is_private: true });
+    await s.t.run(async (ctx) => { for (const p of await ctx.db.query("pull_requests").collect()) if (p.team_id === s.ids.one) await ctx.db.delete(p._id); });
+    await s.refresh();
+    const share = (is_private: boolean) => s.t.run(async (ctx) => patchConversationVisibility(ctx as any, (await ctx.db.get(s.ids.conv))!, { is_private }));
+    await share(false);
+    await settle(s.t);
+    expect(await s.card()).toBeNull();
+    await share(true);
+    await settle(s.t);
+    expect(await s.card()).toMatchObject({ number: 2 });
   });
 
   test("a share link's viewer gets no card, so never more than a teammate", async () => {

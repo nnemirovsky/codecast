@@ -18,6 +18,9 @@ export const wakesOnText = (shepherd: { wakes?: string | null; trigger_status?: 
 export const wakesStatusText = (shepherd: { wakes?: string | null; trigger_status?: string | null }): string =>
   shepherd.trigger_status === "paused" ? "paused" : `wakes on ${wakesText(shepherd.wakes)}`;
 
+/** What `on` adds when a choice was saved on a paused trigger: the choice changed, and still nothing wakes the session. */
+export const PAUSED_NOTE = "its trigger is paused, so nothing wakes it. Run this again without --wake to resume it";
+
 /**
  * Did the server take the choice that was asked for? An older server drops an
  * option it does not know and still answers ok, so the answer is read, not

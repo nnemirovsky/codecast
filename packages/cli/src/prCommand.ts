@@ -33,7 +33,7 @@ import { commandGroup } from "./commandGroupLookup.js";
 import { placementLabel, type AnchorPlacement, type CodeAnchorText } from "@codecast/shared/comments";
 import { captureLocalAnchor, placeComments, readFileLines } from "./codeAnchorLocal.js";
 import { choiceOption } from "./argChecks.js";
-import { postShepherd, wakesNotTaken, wakesOnText, wakesStatusText, type WakeChoice } from "./prShepherdWakes.js";
+import { PAUSED_NOTE, postShepherd, wakesNotTaken, wakesOnText, wakesStatusText, type WakeChoice } from "./prShepherdWakes.js";
 
 // ── locating a pull request ──────────────────────────────────────────────────
 
@@ -835,6 +835,7 @@ export function registerPrCommand(program: Command, deps: PublishDeps): void {
             (shepherd.trigger_short_id ? ` ${fmt.muted(`via ${shepherd.trigger_short_id}`)}` : "")
           : `${c.green}ok${c.reset} ${target} is no longer shepherded`,
       );
+      if (action === "on" && shepherd.trigger_status === "paused") console.log(fmt.warning(PAUSED_NOTE));
       if (wakeLimit(shepherd)) console.log(fmt.muted(`woken by ${wakeLimit(shepherd)}`));
       if (untaken) fail(`${target} is shepherded, but ${untaken}`);
     });

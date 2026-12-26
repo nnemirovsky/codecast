@@ -123,6 +123,21 @@ describe("a machine asleep on another pull request's run", () => {
     expect(chains(w)).toHaveLength(1);
   });
 
+  test("a message they shared, claimed on the other's trigger: a new comment waits for that run just the same", async () => {
+    const w = await handedOver();
+    w.claim(2);
+    w.comment(1, "c1");
+    await wakeShepherd(w.ctx, "pr_1" as any, "review_comment_created", "samvit on a.ts:1");
+    const answers = await settleWakes(w.ctx, w.scheduled, 40);
+    expect(answers.at(-1)?.reason).toBe("retry_scheduled");
+    expect(w.pr(1).shepherd_pending_reasons).toContain("review_comment_created");
+    expect(chains(w)).toHaveLength(1);
+    w.finish(2);
+    await settleWakes(w.ctx, w.scheduled, 5);
+    expect(w.told()).toEqual([1]);
+    expect(w.promptOf(w.armed()[0])).toContain("say c1");
+  });
+
   test("a run of its own pull request still gives up after its tries", async () => {
     setSystemTime(T0);
     const w = world([{ number: 1 }]);

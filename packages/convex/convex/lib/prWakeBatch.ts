@@ -208,7 +208,8 @@ async function fire(ctx: Ctx, deps: WakeDeps, pr: PR, pending: string[], reason:
     // A message waiting for a machine to pick it up has no limit: the chain looks again, ever less often (pickupWait), and once the grace is over the message is taken back.
     // A run of another pull request's trigger is not this one's to outlast: its comment waits for the machine, however long, and goes out when the run ends.
     const pickup = !running;
-    const elsewhere = running && ![pr.shepherd_task_id, wakeTaskId(pr)].some((id) => id && runs.has(String(id)));
+    // That is so for a message they shared as well, which rode on the other's trigger.
+    const elsewhere = running && !runs.has(String(pr.shepherd_task_id));
     if (!pickup && !elsewhere && attempt >= MAX_WAKE_RETRIES) {
       await ctx.db.patch(pr._id, { shepherd_pending_reasons: [], shepherd_wake_chain_until: undefined });
       return { woken: false, reason: "still_running" };

@@ -352,9 +352,12 @@ The card is one stored value for every reader of the session, so it is folded
 from what they can all open: a team-visible session lists only that team's
 pull requests (the card's own too, `workspaceForConversation`), a session
 private to its owner lists everything, and a link's viewer gets no card
-(`SHARE_HIDDEN_CONVERSATION_FIELDS`). A change of readers
-(`patchConversationVisibility`) draws the card again (`prShepherd.refreshCard`),
-and so does a rebind, for the session the pull request left.
+(`SHARE_HIDDEN_CONVERSATION_FIELDS`). A private session with another owner
+leaves out what that owner cannot open. A change of readers, of the visibility
+(`patchConversationVisibility`) or of the owners (`syncPrimaryOwnerCache`),
+takes the old card off in the same write and draws it again
+(`redrawPrCard`, `prShepherd.refreshCard`). A rebind draws it again too, for the
+session the pull request left.
 
 ## S5. One action layer
 

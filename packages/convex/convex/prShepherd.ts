@@ -5,6 +5,7 @@ import { Doc, Id } from "./_generated/dataModel";
 import { requireUser } from "./lib/auth";
 import { canAccessConversation, canAccessPullRequest, workspaceForConversation } from "./lib/access";
 import { patchTask } from "./agentTasks";
+import { listSessionOwnerIds } from "./sessionOwners";
 import { insertTask } from "./lib/triggerInsert";
 import { moveShepherdTask, triggerSpent } from "./lib/agentTaskRows";
 import { scheduleTriggerMatch } from "./lib/triggerMatch";
@@ -165,10 +166,20 @@ export async function refreshConversationPrStatus(
     .query("pull_requests")
     .withIndex("by_shepherd_conversation", (q: any) => q.eq("shepherd_conversation_id", conversationId))
     .collect();
-  // The card is one stored value for everyone who reads the session. A team's session shows what that team can open; one
-  // private to its owner shows the owner all of it. Filtered before the fold, so the card's own pull request is held to the same rule.
+  // The card is one stored value for everyone who reads the session. A team's session shows what that team can open; a private
+  // one shows the person who runs it all of it, less what another owner of the session cannot open. Filtered before the fold,
+  // so the card's own pull request is held to the same rule.
   const readers = workspaceForConversation(conversation);
-  const prs = readers.type === "team" ? shepherded.filter((p) => String(p.team_id) === String(readers.teamId)) : shepherded;
+  const others = readers.type === "team" ? [] : (await listSessionOwnerIds(ctx, conversationId)).filter((id) => String(id) !== String(conversation.user_id));
+  const open = new Map<string, boolean>();
+  for (const p of shepherded) {
+    const team = String(p.team_id);
+    if (open.has(team)) continue;
+    let all = readers.type !== "team" || team === String(readers.teamId);
+    for (const id of others) all &&= await canAccessPullRequest(ctx, id, p);
+    open.set(team, all);
+  }
+  const prs = shepherded.filter((p) => open.get(String(p.team_id)));
 
   const next = cardStatus(prs, Date.now());
   if (!next) {
@@ -178,7 +189,7 @@ export async function refreshConversationPrStatus(
   if (!sameCardStatus(conversation.pr_status, next)) await ctx.db.patch(conversationId, { pr_status: next });
 }
 
-/** A session's readers changed (lib/conversationVisibility): its card is drawn again for the new ones. */
+/** A session's readers changed (sessionOwners.redrawPrCard): its card is drawn again for the new ones. */
 export const refreshCard = internalMutation({
   args: { conversation_id: v.id("conversations") },
   handler: async (ctx, args): Promise<void> => await refreshConversationPrStatus(ctx, args.conversation_id),
