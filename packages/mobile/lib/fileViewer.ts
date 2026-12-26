@@ -12,6 +12,7 @@
 
 import { MAX_USER_FILE_SIZE, fileExtension } from '@codecast/shared/files';
 import type { ViewerFailure, FileViewerNative } from '../modules/codecast-file-viewer';
+import { certRefusalMessage } from './clientCert';
 
 /** The kinds the viewer takes, by extension. Documents, spreadsheets, slides,
  *  csv, plain text, rich text and pictures. Never html or svg: they can carry
@@ -96,8 +97,9 @@ export function viewerTitle(name: string): string {
   return Array.from(shown.trim() || 'File').slice(0, 120).join('');
 }
 
-/** What the card says when the viewer did not open, and what to do. */
-export function failureText(reason: ViewerFailure): string {
+/** What the card says when the viewer did not open, and what to do. `url` is the file's address, whose
+ *  server a refused certificate is named after. */
+export function failureText(reason: ViewerFailure, url?: string): string {
   switch (reason) {
     case 'too_large': return 'Too large to preview here';
     case 'timeout': return 'No answer. Try again';
@@ -107,6 +109,8 @@ export function failureText(reason: ViewerFailure): string {
     case 'proxy': return 'Got a sign-in page, not the file';
     case 'mismatch': return 'Not the file that was sent';
     case 'insecure': return 'Not a secure address';
+    case 'cert_required': return url ? certRefusalMessage(url, 'required') : 'Needs a certificate';
+    case 'cert_rejected': return url ? certRefusalMessage(url, 'rejected') : 'Certificate refused';
     case 'empty': return 'The file is empty';
     case 'damaged': return 'The file looks damaged';
     case 'unsupported': return 'Cannot preview this file';
@@ -119,17 +123,34 @@ export function retryable(reason: ViewerFailure): boolean {
   return reason === 'timeout' || reason === 'offline' || reason === 'error' || reason === 'http';
 }
 
-export type TapRoute = 'gallery' | 'browser' | 'viewer';
+export type TapRoute = 'gallery' | 'browser' | 'servers' | 'viewer';
 
 /** Where a tap on a file card goes. A binary without the viewer module sends everything to the
- *  browser, as before. With it, a picture opens in the app's gallery, a card whose last try failed
- *  for a reason a retry cannot fix goes to the browser, and the rest go to the viewer. */
+ *  browser, as before. With it, a picture opens in the app's gallery, a card whose server wanted a
+ *  certificate and did not take it goes to Settings > Servers (the browser cannot present one), a card
+ *  whose last try failed for another reason a retry cannot fix goes to the browser, and the rest go to the viewer. */
 export function tapRoute(file: SentFile, state: CardState, viewerPresent: boolean): TapRoute {
   if (!viewerPresent) return 'browser';
   const ext = viewerExtension(file.name, file.mediaType);
   if (ext && IMAGE_EXTENSIONS.has(ext)) return 'gallery';
+  if (state.kind === 'failed' && (state.reason === 'cert_required' || state.reason === 'cert_rejected')) return 'servers';
   if (state.kind === 'failed' && !retryable(state.reason)) return 'browser';
   return 'viewer';
+}
+
+/** What a tap does for each route: the card passes the real screens, a test passes fakes. */
+export type TapEffects = {
+  gallery: (url: string) => void;
+  browser: (url: string) => void;
+  servers: () => void;
+  viewer: () => void;
+};
+
+export function runTapRoute(route: TapRoute, url: string, effects: TapEffects): void {
+  if (route === 'gallery') effects.gallery(url);
+  else if (route === 'browser') effects.browser(url);
+  else if (route === 'servers') effects.servers();
+  else effects.viewer();
 }
 
 /** The screen reader action that stands in for the "Open in browser" link, which sits inside the card's own touchable. */
