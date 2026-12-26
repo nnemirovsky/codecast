@@ -178,8 +178,8 @@ export function Switchboard() {
         </div>
         <div className="mt-6 space-y-3 text-[14.5px] leading-[1.65]" style={{ color: SOL.base01 }}>
           <p>
-            <b style={{ color: SOL.base02 }}>Busy sessions are not interrupted.</b> If the shepherd is mid-run, the wake retries every
-            20 seconds, up to 5 times, and collects the reasons as they pile up.
+            <b style={{ color: SOL.base02 }}>Busy sessions are not interrupted.</b> If the shepherd is mid-run, the wake keeps
+            trying, at most two minutes apart, for longer than a run can last, and collects the reasons as they pile up.
           </p>
           <p>
             <b style={{ color: SOL.base02 }}>The most urgent reason leads.</b> When several reasons wait, the briefing opens with the most urgent:
