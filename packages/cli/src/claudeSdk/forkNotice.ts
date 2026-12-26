@@ -94,10 +94,10 @@ export function sayBackendFallback(server: Pick<SyncService, "addMessages"> | nu
   return sayInConversation(server, conversationId, switchNoticeUuid(conversationId, now), FALLBACK_NOTICE, log);
 }
 
-// The texts name no account, address or machine. Each says what happened, what it runs on now, and what to do.
+// The texts name no account, address or machine. Each says what happened and what it runs on now.
 export const FALLBACK_NOTICE = "Could not start the direct connection, so this session runs in the terminal. To try again, change Runs in from the session menu.";
-export const ELSEWHERE_NOTICE = "The original session is pinned to a Claude account. This fork runs on this machine's default account. To run it on another, switch this machine's account from the account chip in the header.";
-export const KEPT_NOTICE = "This fork's Claude account is not available on this machine, so it runs on this machine's default account. Sign in to that account again, or switch this machine's account from the account chip in the header.";
+export const ELSEWHERE_NOTICE = "The original session is pinned to a Claude account. This fork runs on this machine's default account.";
+export const KEPT_NOTICE = "This fork's Claude account is not available on this machine, so it runs on this machine's default account.";
 
 /**
  * The fork's resume came back: say on the session what the fork could not keep. Returns `resumed`
