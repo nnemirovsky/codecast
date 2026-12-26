@@ -257,12 +257,20 @@ export function nameUser<T extends Record<string, string | undefined>>(env: T): 
   return env;
 }
 
+/** What a tmux server's global environment says about the no-memory flag (`tmux show-environment -g`'s text): every variable of a session without memory when the flag is set there, else none, since a switch without the flag is the person's own setting. */
+export function quietLeakVars(showEnvironmentOutput: string): readonly string[] {
+  return showEnvironmentOutput.split("\n").some((l) => l.startsWith(`${NO_MEMORY_ENV}=`)) ? NO_MEMORY_VARS : [];
+}
+
 /**
  * The global environment of a tmux server that is already running, which every new pane starts from: drop the markers a
- * Claude session left there, and name the user, since a server first started from cron has no USER to give.
+ * Claude session left there, and the flag of a session without memory with the switches that came with it, and name the
+ * user, since a server first started from cron has no USER to give. `tmux` must answer with the command's text.
  */
 export function cleanTmuxGlobalEnv(tmux: (args: string[]) => unknown, user = osUserName()): void {
-  for (const args of [...[...AGENT_SCRUBBED_ENV_VARS, NO_MEMORY_ENV].map((v) => ["set-environment", "-gu", v]), ["set-environment", "-g", "USER", user]]) {
+  let shown = "";
+  try { shown = String(tmux(["show-environment", "-g"]) ?? ""); } catch { /* no server */ }
+  for (const args of [...[...AGENT_SCRUBBED_ENV_VARS, ...new Set([NO_MEMORY_ENV, ...quietLeakVars(shown)])].map((v) => ["set-environment", "-gu", v]), ["set-environment", "-g", "USER", user]]) {
     try { tmux(args); } catch { /* no server, or the marker is not set */ }
   }
 }

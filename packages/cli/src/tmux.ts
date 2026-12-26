@@ -7,6 +7,7 @@ import { startLaunchdJob, startLaunchdJobAsync, stopLaunchdJob } from "./launchd
 import { tmuxSessionEnvUpdates } from "./processEnv.js";
 import { joinListings, ownServerSession, paneLogOf, readPaneExit, routeTmuxArgs, runRouted, runRoutedSync, sessionServerKey, sessionSocketName, splitServerFlags, tmuxCallWrites, tmuxSocketDir } from "./tmuxRoute.js";
 import { fleetInventory } from "./tmuxFleetInventory.js";
+import { scrubQuietLeak, scrubQuietLeakSync } from "./tmuxQuietEnv.js";
 
 const ENRICHED_PATH = TOOL_PATH;
 
@@ -71,6 +72,7 @@ export function startTmuxGuardedSync<T>(
   run: (args: string[]) => T,
   serverIsLive: () => boolean = () => refusedTmuxServerIsLive(snapshotProcessTable()),
 ): T {
+  scrubQuietLeakSync(args, (a) => stdoutText(run(a)));
   try {
     return run(["-N", ...args]);
   } catch (err) {
@@ -86,6 +88,7 @@ export async function startTmuxGuarded<T>(
   run: (args: string[]) => Promise<T>,
   serverIsLive: () => Promise<boolean> = async () => refusedTmuxServerIsLive(await snapshotProcessTableAsync()),
 ): Promise<T> {
+  await scrubQuietLeak(args, async (a) => stdoutText(await run(a)));
   try {
     return await run(["-N", ...args]);
   } catch (err) {
@@ -527,8 +530,8 @@ export function tmuxExecSync(args: string[], opts?: { timeout?: number; encoding
     stdio: io as any,
     env: { ...process.env, PATH: ENRICHED_PATH },
   });
-  // The guard and the server start read the refusal off stderr, so a starter always pipes it.
-  const result = runTmuxSync(args, process.env, (argv) => exec(argv, startsTmuxServer(withoutGlobals(argv)) || ownServerSession(args) ? ["ignore", "pipe", "pipe"] : stdio), joinText);
+  // The guard and the server start read the refusal off stderr, so a starter always pipes it, and so does the look at a server's environment before it opens a pane (tmuxQuietEnv.ts).
+  const result = runTmuxSync(args, process.env, (argv) => exec(argv, startsTmuxServer(withoutGlobals(argv)) || withoutGlobals(argv)[0] === "show-environment" || ownServerSession(args) ? ["ignore", "pipe", "pipe"] : stdio), joinText);
   return typeof result === "string" ? result : "";
 }
 
