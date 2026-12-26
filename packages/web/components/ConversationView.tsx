@@ -935,7 +935,7 @@ const ConversationViewInner = (
       preloadForkSessions(conversation.fork_siblings as ForkChild[], conversation.forked_from?.toString());
     }
     const ffd = conversation?.forked_from_details;
-    if (ffd?.conversation_id) {
+    if (ffd?.conversation_id && ffd.inbox_dismissed_at !== undefined) {
       // Pass the triage fields through: a stashed/dismissed parent must seed
       // as such, or it flashes into the inbox as an active card at boot.
       preloadForkSessions([{
@@ -2326,7 +2326,7 @@ const ConversationViewInner = (
     if (!useInboxStore.getState().sessions[targetId]) {
       if (convId === null) {
         const ffd = conversation?.forked_from_details;
-        if (ffd?.conversation_id) preloadForkSessions([{
+        if (ffd?.conversation_id && ffd.inbox_dismissed_at !== undefined) preloadForkSessions([{
           _id: ffd.conversation_id.toString(),
           title: ffd.title || "Parent session",
           inbox_dismissed_at: ffd.inbox_dismissed_at,
