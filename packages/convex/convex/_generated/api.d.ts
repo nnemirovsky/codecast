@@ -445,6 +445,7 @@ import type * as lib_folderExportLate from "../lib/folderExportLate.js";
 import type * as lib_folderMove from "../lib/folderMove.js";
 import type * as lib_followNewRunner from "../lib/followNewRunner.js";
 import type * as lib_followView from "../lib/followView.js";
+import type * as lib_forkedFromDetails from "../lib/forkedFromDetails.js";
 import type * as lib_gateChoices from "../lib/gateChoices.js";
 import type * as lib_gateReask from "../lib/gateReask.js";
 import type * as lib_gitRefs from "../lib/gitRefs.js";
@@ -1672,6 +1673,7 @@ declare const fullApi: ApiFromModules<{
   "lib/folderMove": typeof lib_folderMove;
   "lib/followNewRunner": typeof lib_followNewRunner;
   "lib/followView": typeof lib_followView;
+  "lib/forkedFromDetails": typeof lib_forkedFromDetails;
   "lib/gateChoices": typeof lib_gateChoices;
   "lib/gateReask": typeof lib_gateReask;
   "lib/gitRefs": typeof lib_gitRefs;

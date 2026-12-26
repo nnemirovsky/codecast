@@ -28,6 +28,7 @@ function world(session: Record<string, unknown> = {}) {
         model: "sample-model", project_path: "/w/sample", git_branch: "main", message_count: 0, started_at: 1, updated_at: 1,
         is_private: true, team_visibility: undefined, temporary_expired_at: undefined, team_id: undefined, ...session,
       },
+      { ...Object.fromEntries(kept.map((f) => [f, mark(f)])), _id: "conversations_origin", user_id: "users_owner", title: "Origin sample", share_token: "origin-token", is_private: true, team_visibility: undefined, temporary_expired_at: undefined, team_id: undefined, owner_user_id: undefined, started_at: 0, updated_at: 0 },
       { _id: "conversations_next", user_id: "users_owner", title: "Next sample", is_private: true, started_at: 2, updated_at: 2 },
     ],
     users: [{ _id: "users_owner", name: "Ada", email: "ada@acme.dev" }],
@@ -52,6 +53,17 @@ describe("a session link's answer", () => {
       expect(JSON.stringify(got)).not.toMatch(/Sample plan|Sample task|Next sample/);
     });
   }
+
+  test("a fork's link names its origin by person, and carries nothing else of it", async () => {
+    const got = await READS.getConversationWithMeta(world({ forked_from: "conversations_origin" }), { conversation_id: ID, share_token: TOKEN });
+    expect(got.forked_from_details).toEqual({ conversation_id: "conversations_origin", username: expect.any(String) });
+  });
+
+  test("the fork's own person still gets its origin whole", async () => {
+    const ctx = { ...world({ forked_from: "conversations_origin" }), auth: { getUserIdentity: async () => ({ subject: "users_owner|session" }) } };
+    const got = await READS.getConversationWithMeta(ctx, { conversation_id: ID });
+    expect(got.forked_from_details).toMatchObject({ title: "Origin sample", share_token: "origin-token", inbox_stashed_at: mark("inbox_stashed_at") });
+  });
 
   test("a field nobody listed is not sent", () => {
     expect(conversationForAccess({ _id: "c", user_id: "u", title: "x", added_later: 1 }, "shared", null)).toEqual({ _id: "c", user_id: "u", title: "x" } as any);

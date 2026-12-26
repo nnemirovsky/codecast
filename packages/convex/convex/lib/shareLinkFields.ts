@@ -7,7 +7,7 @@ export const SHARE_LINK_CONVERSATION_FIELDS = [
   "_id", "_creationTime", "user_id", "short_id", "session_id", "share_token",
   // What it is about, and where it stands.
   "title", "slug", "subtitle", "short_title", "idle_summary", "first_prompt",
-  "last_message_preview", "last_message_role", "last_message_at", "image_preview_url",
+  "last_message_preview", "last_message_role", "image_preview_url",
   "status", "message_count", "transcript_revision", "started_at", "updated_at",
   "thread_state", "thread_state_at", "thread_state_msg_count", "thread_state_status",
   // Who speaks in it, and as what.

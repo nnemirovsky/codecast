@@ -25,6 +25,7 @@ import { cloudPlacementFor,
   titleLine,
 } from "@codecast/shared/contracts";
 import { enqueueCloudSpawn } from "./cloudPlacement";
+import { forkedFromDetails } from "./lib/forkedFromDetails";
 import { SHARE_LINK_CONVERSATION_FIELDS } from "./lib/shareLinkFields";
 import { codexProfileCarry, codexProfileForkTarget } from "./codexProfileLaunch";
 import { refuseOpencodeProfileFork, stampOpencodeStoreProfile } from "./opencodeProfileLaunch";
@@ -927,10 +928,8 @@ async function computeOriginDivergentPreviews(
 }
 
 // The handoff link's display payload (`cast handoff --to`, handoff.start):
-// enough for a chip and a click-through, nothing that needs access rules of
-// its own — same contract as forked_from_details, which likewise names the
-// origin to anyone who can see this row. `getDoc` is the memo on the inbox
-// paths; a plain db.get elsewhere.
+// enough for a chip and a click-through. `getDoc` is the memo on the inbox
+// paths; the conversation page passes one that returns only what its reader can open.
 export type HandoffLinkDetails = {
   conversation_id: string;
   short_id: string;
@@ -2564,30 +2563,6 @@ export const getConversationWithMeta = query({
     const { children: childConversations, map: childByParentUuid, agentNameEntries } =
       await findChildConversations(ctx, conversation._id, []);
 
-    let forkedFromDetails = null;
-    if (conversation.forked_from) {
-      const originalConv = await ctx.db.get(conversation.forked_from);
-      if (originalConv) {
-        const originalUser = await ctx.db.get(originalConv.user_id);
-        // The parent's share link is the parent owner's grant: hand it only to
-        // a viewer who can already open the parent, so a fork never spreads it
-        // further and rotating it still revokes past holders.
-        const parentAccess = originalConv.share_token
-          ? await checkConversationAccess(ctx, authUserId, originalConv)
-          : "denied";
-        forkedFromDetails = {
-          conversation_id: originalConv._id,
-          title: originalConv.title,
-          share_token: parentAccess === "denied" ? undefined : originalConv.share_token,
-          username: await personNameForAccess(originalUser, access, personNamer(ctx, authUserId)),
-          // Triage state for the client-side parent preload (same contract as
-          // mapForkDetails): a stashed/dismissed parent must seed as such, not
-          // as an active row that flashes into the inbox at boot.
-          ...inboxVisibilityFields(originalConv),
-        };
-      }
-    }
-
     const parentConversationId = await resolveSpawnParentId(ctx, conversation);
 
     // The session on either side of a handoff is named only to a reader who can
@@ -2688,7 +2663,7 @@ export const getConversationWithMeta = query({
       agent_name_entries: agentNameEntries,
       fork_count: conversation.fork_count,
       forked_from: conversation.forked_from,
-      forked_from_details: forkedFromDetails,
+      forked_from_details: await forkedFromDetails(ctx, authUserId, access, conversation.forked_from),
       fork_children: forkChildrenDetails,
       fork_siblings: forkSiblings.length > 0 ? forkSiblings : undefined,
       parent_conversation_id: parentConversationId,
