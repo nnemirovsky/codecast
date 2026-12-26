@@ -1,5 +1,6 @@
 import { AGENT_MODEL_CONFIG, findModelOption, fromConvexAgentType, isHostedAgentType, localAgentTypeOf, modelAgentKey, type ConvexAgentType } from "@codecast/shared/contracts";
 import { claudeProfileResumeArgs } from "./lib/claudeProfileArgs";
+import { noMemoryDeviceProblem, noMemoryRefusal } from "./lib/ownDevice";
 import { opencodeProfileMoveRefusal, opencodeProfileReconfigure, opencodeProfileResumeArgs, opencodeProfileRestartRefusal, opencodeProfileRestartRefusalOn, refuseOpencodeProfileHandoff, refuseHostedOpencodeProfile, type OpencodeProfileDevice, type OpencodeProfiledRow } from "./opencodeProfileLaunch";
 import { codexProfileMoveRefusal, codexProfileReconfigure, codexProfileResumeArgs, codexProfileRestartRefusal, codexProfileRestartRefusalOn, refuseCodexProfileHandoff, refuseHostedCodexProfile, type CodexProfileDevice, type CodexProfiledRow } from "./codexProfileLaunch";
 import { isClaudeProviderModelId, isClaudeProviderProfileId } from "@codecast/shared/contracts/modelOptions";
@@ -132,7 +133,7 @@ export async function findAgentBoxSessionCreatedBy(
 }
 
 const CLAUDE_PROFILE_NOT_CLAUDE = "claude_profile only applies to Claude Code sessions";
-type ProfiledRow = Pick<Doc<"conversations">, "agent_type" | "claude_profile" | "claude_profile_model"> & Partial<CodexProfiledRow> & Partial<OpencodeProfiledRow>;
+type ProfiledRow = Pick<Doc<"conversations">, "agent_type" | "claude_profile" | "claude_profile_model"> & { no_memory?: boolean } & Partial<CodexProfiledRow> & Partial<OpencodeProfiledRow>;
 type ProfileDevice = (Pick<Doc<"devices">, "claude_profiles"> & Partial<Exclude<CodexProfileDevice, null | undefined>> & Partial<Exclude<OpencodeProfileDevice, null | undefined>>) | null | undefined;
 
 async function deviceRow(ctx: { db: any }, userId: Id<"users">, deviceId: string | null | undefined) {
@@ -252,6 +253,10 @@ export function runsOnClaudeProfile(conv: Pick<Doc<"conversations">, "agent_type
  *  predates reading a session's profile from the server and would resume it on
  *  the default account. Null when it can, or has no profile. */
 export function claudeProfileMoveRefusal(conv: ProfiledRow, device: ProfileDevice, live = true): string | null {
+  // A session without memory goes only to a machine that says it can start one (lib/ownDevice.ts), the same kind of
+  // ability as a daemon that reads a session's profile, so every move and every relaunch on another machine asks here.
+  const noMemory = noMemoryRefusal(device as any, conv.no_memory);
+  if (noMemory) return noMemory;
   // A Codex profile is held to the same rule (codexProfileLaunch.ts).
   const codexRefusal = codexProfileMoveRefusal(conv as CodexProfiledRow, device as CodexProfileDevice, live);
   if (codexRefusal) return codexRefusal;
@@ -279,6 +284,8 @@ export async function requireClaudeProfileRestart(
   /** This relaunch picks, changes or clears the session's profile. */
   changesProfile = false,
 ): Promise<void> {
+  const noMemory = await noMemoryDeviceProblem(ctx, conv.user_id, deviceId, conv.no_memory);
+  if (noMemory) throw new Error(noMemory);
   const codexRefusal = conv.codex_profile ? await codexProfileRestartRefusalOn(ctx, conv as any, deviceId) : null;
   if (codexRefusal) throw new Error(codexRefusal);
   const opencodeRefusal = conv.opencode_profile ? await opencodeProfileRestartRefusalOn(ctx, conv as any, deviceId) : null;
@@ -305,7 +312,8 @@ export async function claudeProfileRestartRefusal(
   conv: ProfiledRow & Pick<Doc<"conversations">, "user_id" | "owner_device_id">,
 ): Promise<string | null> {
   // Every applicable check runs, and the first refusal wins, so a profile that passes does not skip the others.
-  return (conv.codex_profile ? await codexProfileRestartRefusal(ctx, conv as any) : null)
+  return (await noMemoryDeviceProblem(ctx, conv.user_id, conv.owner_device_id, conv.no_memory))
+    ?? (conv.codex_profile ? await codexProfileRestartRefusal(ctx, conv as any) : null)
     ?? (conv.opencode_profile ? await opencodeProfileRestartRefusal(ctx, conv as any) : null)
     ?? (runsOnClaudeProfile(conv) ? claudeProfileMoveRefusal(conv, await deviceRow(ctx, conv.user_id, conv.owner_device_id), false) : null);
 }

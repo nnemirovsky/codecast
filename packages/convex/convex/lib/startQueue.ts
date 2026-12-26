@@ -15,7 +15,7 @@ import { codexProfileStart } from "../codexProfileLaunch";
 import { opencodeProfileStart } from "../opencodeProfileLaunch";
 import { activeTokenProfile } from "../ccAccountsShared";
 import { restartSlotClock } from "./fleetSlots";
-import { ownDevice } from "./ownDevice";
+import { noMemoryDeviceProblem, ownDevice } from "./ownDevice";
 
 export async function listResourceSnapshots(ctx: QueryCtx, userId: Id<"users">) {
   const rows = await ctx.db.query("machine_resources").withIndex("by_user", q => q.eq("user_id", userId)).take(100);
@@ -452,6 +452,15 @@ export async function enqueueStartSession(
     targetDeviceId: opts.targetDeviceId ?? ((opts.agentType === "claude" && conv?.claude_profile) || (opts.agentType === "codex" && conv?.codex_profile) || (opts.agentType === "opencode" && conv?.opencode_profile) ? conv.owner_device_id : null) ?? null,
   });
 
+  // A session without memory goes only to a machine whose daemon says it can start one (ownDevice.ts). A caller sees the
+  // refusal and nothing is queued or kept; a start taken from the work queue has no caller, so its row says why.
+  const old = await noMemoryDeviceProblem(ctx, userId, target, conv?.no_memory);
+  if (old) {
+    if (!opts.fromStartQueue) throw new Error(old);
+    await ctx.db.patch(opts.conversationId, { session_error: old, updated_at: Date.now() });
+    return null;
+  }
+
   // A start that lands in a folder of the cloud host's OWN roots (the
   // predicate calls it native, so nothing parks it) works in the checkout as
   // it stands, beside any moved sessions, but never in a checkout a shared
@@ -541,6 +550,8 @@ export async function enqueueStartSession(
   if (opts.stableMode) args.stable_mode = opts.stableMode;
   if (opts.stableExclude?.length) args.stable_exclude = opts.stableExclude;
   if (opts.definition) args.definition = opts.definition;
+  // The flag as the row has it now. A daemon uses it only when it cannot ask the server itself (cli noMemoryLaunch.ts); older daemons ignore it.
+  if (conv) args.no_memory = conv.no_memory === true;
 
   return await ctx.db.insert("daemon_commands", {
     user_id: userId,
@@ -551,7 +562,7 @@ export async function enqueueStartSession(
   });
 }
 
-export { ownDevice };
+export { noMemoryDeviceProblem, ownDevice };
 
 /** Each queued row's place (1 = next), by conversation id. */
 export function placesOf(rows: Doc<"conversations">[]): Map<string, number> {

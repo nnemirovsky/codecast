@@ -57,6 +57,9 @@ export const deviceSettingsValidator = v.object({
   // This machine's `subagents.per_machine` (0 = no limit): the limit every
   // worker counting against it is judged by, whoever spawned it (subagentFleet.ts).
   subagents_per_machine: v.optional(v.number()),
+  // This daemon reads the no-memory flag at every launch of a session (cli noMemoryLaunch.ts). A machine that does not
+  // send it cannot start a session without memory, whatever its version number is.
+  no_memory_launch: v.optional(v.boolean()),
 });
 
 // Daemon-reported model inventory for dynamic clients (opencode/pi): each

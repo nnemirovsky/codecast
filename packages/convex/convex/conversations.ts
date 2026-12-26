@@ -14,7 +14,7 @@ import { mutation, query, internalMutation, internalQuery, type QueryCtx, type M
 import { v } from "convex/values";
 import { clipText } from "./lib/wellFormed";
 import { resolveFirstMessageTitles } from "./lib/provisionalTitle";
-import { commandModelArgs, enqueueStartSession, launchModelKeyOf, leaveStartQueue, modelIsFromDefault, resolveOwnerDevice, startQueuedForResume } from "./lib/startQueue";
+import { commandModelArgs, enqueueStartSession, launchModelKeyOf, leaveStartQueue, modelIsFromDefault, noMemoryDeviceProblem, resolveOwnerDevice, startQueuedForResume } from "./lib/startQueue";
 import { fleetRowFields, subagentEnded } from "./subagentFleet";
 import { CLOUD_UNPARK_PATCH, enqueueCloudSpawn, parkOnCloudHost, resolveCloudDevice, supersedeCloudSpawns, unparkForMove } from "./cloudPlacement";
 import { cloudSeedArg, cloudStartFromArg, effectiveStartFrom, cloudWorkspaceValidator, findSharedCheckoutOccupant } from "./cloudPlacement";
@@ -6317,6 +6317,9 @@ export const forkFromMessage = mutation({
       gitRoot: original.git_root,
       ownerDeviceId: original.owner_device_id ?? null,
     });
+    // The fork inherits the flag (noMemoryFor above), and an older daemon would start it with memory.
+    const quietRefusal = await noMemoryDeviceProblem(ctx, userId, ownerTarget, original.no_memory);
+    if (quietRefusal) throw new Error(quietRefusal);
     const forkProjectPath = args.cloud_project_path ?? original.project_path;
     // Fast path applies when the fork's history is the parent's transcript
     // verbatim AND the same claude binary will resume it — the daemon copies
