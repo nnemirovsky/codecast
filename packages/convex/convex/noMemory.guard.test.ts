@@ -68,13 +68,11 @@ describe("every gated route is behind the gate", () => {
       const res = await w.t.fetch(path, { method: "POST", headers: { "Content-Type": "application/json", [CALLER_SESSION_HEADER]: "sess-quiet" }, body: JSON.stringify({ api_token: ANA_TOKEN, ...body }) });
       (res.status === 403 && (await res.json()).no_memory === true ? refused : ok).push(path);
     }
-    // Only a route that is never refused answers it: the project's context (less), and the work objects (a task, a pull request, a doc list or search), whose sessions and docs the function leaves out.
-    expect(ok.sort(), "a gated route that answered a session without memory").toEqual([
-      "/cli/artifacts/state", "/cli/brief/get", "/cli/docs/list", "/cli/docs/search", "/cli/org/proposal", "/cli/org/proposals",
-      "/cli/pr/show", "/cli/priorities/history", "/cli/priorities/list", "/cli/priorities/show", "/cli/projects/context",
-      "/cli/tasks/list", "/cli/work/context", "/cli/work/get",
-    ]);
-    expect(refused.length).toBe(Object.keys(MEMORY_ROUTES).length - 14);
+    // Only a route that is never refused answers it: the project's context (less), and the work objects (a task, a pull request, a doc list or search, a priority and its writes), whose sessions and docs the function leaves out.
+    const never = Object.entries(MEMORY_ROUTES).filter(([, rule]) => !("writes" in rule) && (rule.reads === "withheld" || rule.reads === "hides")).map(([path]) => path);
+    expect(ok.sort(), "a gated route that answered a session without memory").toEqual(never.sort());
+    expect(never.length).toBeGreaterThanOrEqual(25);
+    expect(refused.length).toBe(Object.keys(MEMORY_ROUTES).length - never.length);
   });
 });
 
@@ -124,7 +122,13 @@ describe("the rule for staying out of memory has a list of users", () => {
     "lib/priorityAccess.ts": "the priorities reader lists a session only where the caller may be told of it",
     "orgProposals.ts": "a proposal's author and thread leave out the title of a session without memory",
     "pageState.ts": "a page's watch session and the writer of a row",
-    "priorities.ts": "the priority list, show and history hand the rule to the reader",
+    "deployTargets.ts": "the targets of a team name the session behind a commit only where an agent may be told of it",
+    "deployTargetsState.ts": "the queue reader treats a session an agent is not told of as one it may not open",
+    "orgRoute.ts": "the roster the router reads holds a role's sessions by title only where an agent may be told of them",
+    "priorities.ts": "the priority list, show, history and every write that answers with the priority hand the rule to the reader",
+    "projectOutputs.ts": "a project's outputs leave out the sessions, and the docs they wrote",
+    "secrets.ts": "the trail of a secret names a session by its title only where an agent may be told of it",
+    "sessionOwnership.ts": "the owners of a session name the session it came from only where an agent may be told of it",
     "priorityRead.ts": "the priority reader takes the rule from its callers",
   };
   test("exactly these files use it", () => {

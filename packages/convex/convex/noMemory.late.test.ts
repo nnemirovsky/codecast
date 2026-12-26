@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { api, ANA_TOKEN, finishBackends } from "./originator.testkit";
-import { world } from "./noMemory.world.testkit";
+import { drain, world } from "./noMemory.world.testkit";
 import { NO_MEMORY_TARGET_REFUSAL } from "./lib/noMemory";
 import { makeSessionStartsDb } from "./lib/sessionStarts";
 
@@ -10,10 +10,6 @@ afterEach(finishBackends);
 // earlier is below a session without memory too. The gate counts any session above a target, and the link hands
 // the flag down to the rows the listings read.
 
-const drain = async (w: Awaited<ReturnType<typeof world>>) => {
-  // The follow-up is scheduled with no delay: let its timer fire, then wait for what it started.
-  for (let i = 0; i < 3; i++) { await new Promise((r) => setTimeout(r, 20)); await w.t.finishAllScheduledFunctions(() => {}); }
-};
 const link = (w: Awaited<ReturnType<typeof world>>, child: unknown, parent: unknown) =>
   w.t.mutation(api.conversations.setParentConversation, { conversation_id: child, parent_conversation_id: parent, api_token: ANA_TOKEN });
 
@@ -117,5 +113,22 @@ describe("a link that gives a session the flag hands it down", () => {
     // Nothing is left for a follow-up: a row that has the flag is not walked again.
     const left = await w.t.run((ctx: any) => ctx.db.system.query("_scheduled_functions").collect());
     expect(left.filter((f: any) => String(f.name).includes("handDownNoMemoryPage"))).toEqual([]);
+  });
+});
+
+describe("the gate climbs a deep tree", () => {
+  test("a session twenty links below one without memory is closed to another agent and open to the one that started it", async () => {
+    const w = await world();
+    let above: unknown = w.quiet;
+    const below: unknown[] = [];
+    for (let i = 0; i < 20; i++) {
+      above = await w.conv({ title: `Deep ${i}`, session_id: `sess-deep-${i}`, parent_conversation_id: above });
+      below.push(above);
+    }
+    expect((await w.call("/cli/read", { conversation_id: "sess-deep-19" }, "sess-other")).status).toBe(403);
+    expect((await w.call("/cli/read", { conversation_id: "sess-deep-19" }, "sess-quiet")).status).toBe(200);
+    expect((await w.call("/cli/read", { conversation_id: "sess-deep-19" }, "sess-deep-0")).status).toBe(200);
+    // A session that has no flag of its own, twenty links down, is quiet for what it reads.
+    expect((await w.call("/cli/read", { conversation_id: "sess-other" }, "sess-deep-19")).status).toBe(403);
   });
 });

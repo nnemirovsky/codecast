@@ -10,6 +10,8 @@ export type Seeded = { key: string; conv: Id<"conversations">; marker: string; n
 export async function seedWorkObjects(ctx: any, w: { ana: Id<"users"> }, ids: Record<string, string>, team: Id<"teams">, project: Id<"projects">, seeded: Seeded[], now: number) {
   const workspace = `team:${team}`;
   await ctx.db.patch(team, { features: { org: true, chat: true, priorities: true } });
+  // Priority sessions on, so the writes that need one (set, check, link) get past their gate.
+  await ctx.db.patch(w.ana, { experiments: ["priority_sessions"] });
   const bot = await ctx.db.insert("users", { name: "Bot", is_bot: true } as any);
   const storage = await ctx.storage.store(new Blob(["<html></html>"], { type: "text/html" }));
   const artifact = await ctx.db.insert("artifacts", { slug: "sweep-page", user_id: w.ana, title: "Sweep page", storage_id: storage, size: 13, version: 1, created_at: now, updated_at: now } as any);
@@ -31,6 +33,10 @@ export async function seedWorkObjects(ctx: any, w: { ana: Id<"users"> }, ids: Re
     await ctx.db.patch(conv, { priority_id: priority, standing_role_id: role, anchor_id: anchor, thread_state: `${seededMarker(seeded, key)} state line`, thread_state_status: "working", thread_state_at: now });
     // The person typed in it today: priorities/history names the sessions a day's typing went to.
     await countSessionSend(ctx, { user_id: w.ana, conversation_id: conv, timestamp: now });
+    // A secret of the person's own that this session used: the trail names the session by its title.
+    const secret = await ctx.db.insert("secrets", { workspace: `user:${w.ana}`, short_id: `sec-${n}`, name: `key-${key}`, kind: "key", status: "ready", created_by: w.ana, created_at: now, updated_at: now } as any);
+    await ctx.db.insert("secret_events", { secret_id: secret, workspace: `user:${w.ana}`, secret_name: `key-${key}`, secret_short_id: `sec-${n}`, kind: "read", actor_user_id: w.ana, conversation_id: conv, purpose: "get", at: now });
+    ids[`secret_${key}`] = `sec-${n}`;
     const trigger = await ctx.db.insert("agent_tasks", {
       user_id: w.ana, short_id: `tr-${n}`, title: `Trigger ${key}`, prompt: "run it", schedule_type: "recurring", interval_ms: 3_600_000, run_at: now + 3_600_000, mode: "propose", status: "scheduled", retry_count: 0, run_count: 1, created_at: now,
       project_path: "/repo", originating_conversation_id: conv, created_by_conversation_id: conv, last_run_conversation_id: conv, last_run_at: now,
