@@ -741,7 +741,7 @@ import type * as lib_sessionWatchers from "../lib/sessionWatchers.js";
 import type * as lib_sessionsTally from "../lib/sessionsTally.js";
 import type * as lib_shareFrameRows from "../lib/shareFrameRows.js";
 import type * as lib_shareFrames from "../lib/shareFrames.js";
-import type * as lib_shareHiddenFields from "../lib/shareHiddenFields.js";
+import type * as lib_shareLinkFields from "../lib/shareLinkFields.js";
 import type * as lib_shareToken from "../lib/shareToken.js";
 import type * as lib_sharedCallMedia from "../lib/sharedCallMedia.js";
 import type * as lib_sharingRules from "../lib/sharingRules.js";
@@ -1968,7 +1968,7 @@ declare const fullApi: ApiFromModules<{
   "lib/sessionsTally": typeof lib_sessionsTally;
   "lib/shareFrameRows": typeof lib_shareFrameRows;
   "lib/shareFrames": typeof lib_shareFrames;
-  "lib/shareHiddenFields": typeof lib_shareHiddenFields;
+  "lib/shareLinkFields": typeof lib_shareLinkFields;
   "lib/shareToken": typeof lib_shareToken;
   "lib/sharedCallMedia": typeof lib_sharedCallMedia;
   "lib/sharingRules": typeof lib_sharingRules;
