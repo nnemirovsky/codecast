@@ -679,7 +679,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     .command("hold <until> <why>")
     .description("Hold a live flow's new runs until a time (90m, 6h, 2d or a date and time, at most 48h): a second hold keeps the later end; cast flow unhold clears it")
     .option("--flow <flow>", "The live flow (default: the team's one)")
-    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's team; a personal session must name one; else your active team)")
     .option("--json", "Print the hold as JSON")
     .action(async (until: string, why: string, opts: { flow?: string; team?: string; json?: boolean }) => {
       const at = holdUntil(until);
@@ -696,7 +696,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
   flow
     .command("unhold [flow]")
     .description("Clear a live flow's hold: its queue starts runs again (a team admin's act)")
-    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's team; a personal session must name one; else your active team)")
     .option("--json", "Print the live flow as JSON")
     .action(async (name: string | undefined, opts: { team?: string; json?: boolean }) => {
       const ws = await deps.writeWorkspace(opts.team);
@@ -714,7 +714,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     .option("--findings <n>", "The findings that run a problem whatever it scored")
     .option("--quiet-days <n>", "Days a problem under the bar waits for another finding before it closes", "14")
     .option("--off", "Take the bar off: every problem runs, in score order")
-    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's team; a personal session must name one; else your active team)")
     .option("--json", "Print the result as JSON")
     .action(async (name: string | undefined, opts: { score?: string; findings?: string; quietDays: string; off?: boolean; team?: string; json?: boolean }) => {
       const num = (v: string | undefined) => (v === undefined ? NaN : Number(v));
@@ -731,7 +731,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     flow
       .command(`${on ? "on" : "off"} [flow]`)
       .description(on ? "Switch a live flow on: its queue starts problems by itself (a team admin's switch)" : "Switch a live flow off: nothing starts from its queue until it is on again (a team admin's switch)")
-      .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
+      .option("--team <name>", "The team whose live flow it is (default: this session's team; a personal session must name one; else your active team)")
       .option("--json", "Print the live flow as JSON")
       .action(async (name: string | undefined, opts: { team?: string; json?: boolean }) => {
         // A switch is a write: it names its team outright, and the server decides who may turn it.

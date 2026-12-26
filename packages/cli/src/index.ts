@@ -15485,9 +15485,10 @@ const SLACK_DIRECTION_ARROW: Record<string, string> = {
   both: "⇄", slack_to_codecast: "←", codecast_to_slack: "→",
 };
 
-// Slack is a team feature: every verb here, read or write, names a real team.
-async function slackWorkspace(options: any): Promise<Workspace> {
-  const ws = await writeWorkspace(options.team, { teamRequired: true });
+// Slack is a team feature: a verb that changes something names a real team, and
+// one that only lists (`read`) takes the team every chat list does.
+async function slackWorkspace(options: any, read = false): Promise<Workspace> {
+  const ws = read ? await chatReadWorkspace(options.team) : await writeWorkspace(options.team, { teamRequired: true });
   await requireWorkspaceFeature(ws, "chat");
   return ws;
 }
@@ -15537,7 +15538,7 @@ chatSlack
   .option("--team <name|id>", "Team to show (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const status = await slackStatus(ws);
     if (options.json) {
       console.log(JSON.stringify(status, null, 2));
@@ -15580,7 +15581,7 @@ chatSlack
   .option("--team <name|id>", "Team whose Slack to list (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const result = await cliPost("/cli/chat/slack/channels", workspaceArgs(ws));
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
@@ -15603,7 +15604,7 @@ chatSlack
   .description("Mirror a chat channel with a Slack channel")
   .argument("<chat-channel>", "Codecast channel: #name or id")
   .argument("<slack-channel>", "Slack channel: #name or id (C…)")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--backfill <window>", "Pull Slack history in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "none")
   .option("--no-threads", "Roots only, no thread replies")
@@ -15670,7 +15671,7 @@ chatSlack
   .command("add")
   .description("Bring Slack channels into codecast as mirrored channels of the same name")
   .argument("<slack-channel...>", "Slack channels: #name or id (C…), one or more")
-  .option("--team <name|id>", "Team the new channels belong to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the new channels belong to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--history <window>", "Slack history to bring in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "30d")
   .option("--json", "Machine-readable output")
@@ -15724,7 +15725,7 @@ chatSlack
   .command("set")
   .description("Change a mirror's controls (which lines cross, direction) or run its history import again")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack")
   .option("--threads", "Mirror thread replies")
   .option("--no-threads", "Roots only")
@@ -15788,7 +15789,7 @@ chatSlack
   .option("--team <name|id>", "Team whose Slack to read (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const result = await cliPost("/cli/chat/slack/people", workspaceArgs(ws));
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
@@ -15812,7 +15813,7 @@ chatSlack
   .description("Say who a Slack person is: a teammate, or 'none' to keep their Slack name")
   .argument("<slack-user>", "Slack person: @handle, name, or id (U…)")
   .argument("<teammate>", "Teammate: @handle, name, email, or 'none'")
-  .option("--team <name|id>", "Team whose Slack to change (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team whose Slack to change (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (slackRef: string, teammateRef: string, options: any) => {
     const ws = await slackWorkspace(options);
@@ -15866,7 +15867,7 @@ chatSlack
   .command("dms")
   .description("Bring your Slack direct messages into codecast (on) or stop (off)")
   .argument("<on|off>", "on or off")
-  .option("--team <name|id>", "Team whose Slack you connected (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team whose Slack you connected (default: this session's team; a personal session must name one; else your active team)")
   .option("--history <window>", "History to bring in when turning on: none, 1d, 7d, 30d, 90d, all", "30d")
   .option("--json", "Machine-readable output")
   .action(async (state: string, options: any) => {
@@ -15909,7 +15910,7 @@ chatSlack
   .command("pause")
   .description("Stop mirroring a channel pair without removing the link")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, true);
@@ -15919,7 +15920,7 @@ chatSlack
   .command("resume")
   .description("Resume a paused channel pair (also clears its last error)")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, false);
@@ -15929,7 +15930,7 @@ chatSlack
   .command("unlink")
   .description("Remove a channel's Slack mirror")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     const ws = await slackWorkspace(options);
