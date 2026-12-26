@@ -28,6 +28,10 @@ export type NoMemoryServer = {
 export const NO_MEMORY_UNKNOWN_TEXT =
   "Not started: the server did not say whether this session runs without memory, and no earlier answer is kept on this machine. Send a message to try again.";
 
+/** What a start_session says when it cannot learn the flag: the start itself is kept, as it was asked, and the first message runs it. */
+export const NO_MEMORY_UNKNOWN_START_TEXT =
+  "Not started: the server did not say whether this session runs without memory, and no earlier answer is kept on this machine. Its start is kept as it was asked, and the first message starts it once the server answers.";
+
 /** What a trigger run says when the flag of the session that set it cannot be told. */
 export const NO_MEMORY_UNKNOWN_RUN_TEXT =
   "Not started: the server did not say whether the session that set this trigger runs without memory, and no earlier answer is kept on this machine.";
@@ -62,6 +66,13 @@ function remember(conversationId: string, noMemory: boolean): void {
   }
 }
 
+/** A row's answer, remembered. A row that does not carry the field (an older server) leaves a saved "without memory" standing: the flag only ever turns on. */
+function fromRow(conversationId: string, row: { no_memory?: boolean | null }): boolean {
+  const answer = row.no_memory === true || (row.no_memory == null && readSeen()[conversationId] === true);
+  remember(conversationId, answer);
+  return answer;
+}
+
 const inFlight = new Map<string, { at: number; answer: Promise<boolean | null> }>();
 
 /**
@@ -82,11 +93,7 @@ export function launchNoMemory(
   fallback?: boolean,
 ): Promise<boolean | null> {
   if (!conversationId) return Promise.resolve(false);
-  if (known) {
-    const answer = known.no_memory === true;
-    remember(conversationId, answer);
-    return Promise.resolve(answer);
-  }
+  if (known) return Promise.resolve(fromRow(conversationId, known));
   const held = inFlight.get(conversationId);
   if (held && Date.now() - held.at < READ_TTL_MS) return held.answer;
   const answer = readFlag(server, conversationId, fallback);
@@ -104,11 +111,7 @@ async function readFlag(server: NoMemoryServer, conversationId: string, fallback
   } catch {
     row = undefined;
   }
-  if (row) {
-    const answer = row.no_memory === true;
-    remember(conversationId, answer);
-    return answer;
-  }
+  if (row) return fromRow(conversationId, row);
   const earlier = readSeen()[conversationId];
   if (typeof earlier === "boolean") return earlier;
   if (fallback !== undefined) return fallback;
@@ -168,10 +171,17 @@ export async function startSessionRow(
   agent: AgentClientId,
   log: (line: string) => void,
   hookless?: boolean,
+  asked?: unknown,
 ): Promise<{ protocolState?: string | null; nm: NoMemoryGate }> {
   const row = conversationId && server?.getProjectInfo ? await server.getProjectInfo(conversationId).catch(() => null) : null;
   if (row?.execution_protocol_state) return { protocolState: row.execution_protocol_state, nm: await gateNoMemory(null, undefined, agent, log) };
-  return { nm: await gateNoMemory(server, conversationId, agent, log, { known: row, hookless }) };
+  // Quiet: the caller keeps the start (accountStartHold.keepStart) and says why on the session in the words that fit that.
+  // `asked`: the flag the start command carried (the server puts it there, an older one does not). The flag only ever
+  // turns on, so a true is the answer. A false is only what the row said when the start was queued, so it answers
+  // only when the server cannot be asked and nothing is saved: an ordinary session then starts.
+  const known = row ?? (asked === true ? { no_memory: true } : null);
+  const nm = await gateNoMemory(server, conversationId, agent, log, { known, hookless, quiet: true, ...(asked === false ? { fallback: false } : {}) });
+  return { nm: nm.refused ? { ...nm, refused: NO_MEMORY_UNKNOWN_START_TEXT } : nm };
 }
 
 /** The line in a 0600 file under the config directory, read back by the typed command line (the door a definition's system prompt uses). */
@@ -344,5 +354,6 @@ export const LAUNCH_PATHS: readonly LaunchPath[] = [
   { file: "delivery/spawnAgentTmux.ts", fn: "spawnAgentTmux", decision: "exempt", launches: 0, why: "the pane primitive; its caller (the task scheduler) puts the switches in the command" },
   { file: "workflow/runResume.ts", fn: "startRunPane", decision: "exempt", launches: 0, why: "starts the runner, which is not an agent: the env it is given comes from the entry below, and its stations start through /cli/spawn and so through start_session" },
   { file: "daemon.ts", fn: "launchWorkflowRun", decision: "applies", launches: 0, why: "every start of a runner (a run_workflow command, the resume sweep) asks for the flag of the run's own session and gives the runner every agent's switches" },
+  { file: "subscriptionCall.ts", fn: "subscriptionModelCall", decision: "exempt", launches: 1, why: "one model call with no tools in a private config dir that holds no memory, settings or hooks, and no session row to carry a flag" },
   { file: "workflow/runner.ts", fn: "executeAgent", decision: "applies", launches: 1, why: "the runner's inline Claude node runs on the runner's env and gets the line when no hook prints it (inlineClaudeArgs)" },
 ];

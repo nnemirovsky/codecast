@@ -5,7 +5,7 @@ import path from "path";
 import { NO_MEMORY_ENV } from "@codecast/shared/contracts/noMemoryLaunch";
 import {
   execWithoutMemory, fencedStartRefusal, gateNoMemory, launchNoMemory, startSessionRow, memoryArgs, memoryEnv, memoryThreadConfig,
-  NO_MEMORY_UNKNOWN_RUN_TEXT, NO_MEMORY_UNKNOWN_TEXT, reviveEnv, triggerRunMemory, type NoMemoryServer,
+  NO_MEMORY_UNKNOWN_RUN_TEXT, NO_MEMORY_UNKNOWN_START_TEXT, NO_MEMORY_UNKNOWN_TEXT, reviveEnv, triggerRunMemory, type NoMemoryServer,
 } from "./noMemoryLaunch.js";
 import { pointCodecastDir } from "./test-helpers/codecastDir.js";
 
@@ -111,6 +111,16 @@ describe("a row the server does not give", () => {
       expect(await readAgain(rows({ [c]: null }), c)).toBe(true);
     }
     expect(saved()[c]).toBe(true);
+  });
+
+  test("a row without the field (an older server) leaves a saved answer on, and a row that says false does not leave it off for a session never seen", async () => {
+    const c = id();
+    await launchNoMemory(rows({}), c, { no_memory: true });
+    expect(await readAgain(rows({ [c]: {} }), c)).toBe(true);
+    expect(await launchNoMemory(rows({}), c, {})).toBe(true);
+    expect(saved()[c]).toBe(true);
+    const fresh = id();
+    expect(await readAgain(rows({ [fresh]: {} }), fresh)).toBe(false);
   });
 
   test("a row the server gives replaces what was saved", async () => {
@@ -252,5 +262,46 @@ describe("a start_session", () => {
   test("a coordinator-owned start is reported and not gated", async () => {
     const server: NoMemoryServer = { getProjectInfo: async () => ({ execution_protocol_state: "fenced" }) };
     expect((await startSessionRow(server, id(), "claude", log)).protocolState).toBe("fenced");
+  });
+});
+
+describe("a start_session that carries the flag its queue row had", () => {
+  const start = (server: NoMemoryServer, c: string, asked?: unknown) => startSessionRow(server, c, "claude", log, false, asked).then((r) => r.nm);
+
+  test("starts an ordinary session when the server cannot be asked and nothing is saved", async () => {
+    const nm = await start(down, id(), false);
+    expect(nm.noMemory).toBe(false);
+    expect(nm.refused).toBeUndefined();
+  });
+
+  test("starts a session without memory without asking at all", async () => {
+    const nm = await start(down, id(), true);
+    expect(nm).toMatchObject({ noMemory: true });
+    expect(nm.refused).toBeUndefined();
+    expect(nm.env[NO_MEMORY_ENV]).toBe("1");
+  });
+
+  test("keeps refusing against a server that does not send it, and says the start is kept", async () => {
+    const nm = await start(down, id(), undefined);
+    expect(nm.refused).toBe(NO_MEMORY_UNKNOWN_START_TEXT);
+    expect((await start(down, id(), "yes")).refused).toBe(NO_MEMORY_UNKNOWN_START_TEXT);
+  });
+
+  test("the server's row wins over it, and a saved true wins over a false", async () => {
+    const [a, b] = [id(), id()];
+    expect((await start(rows({ [a]: { no_memory: true } }), a, false)).noMemory).toBe(true);
+    await launchNoMemory(rows({}), b, { no_memory: true });
+    expect((await start(down, b, false)).noMemory).toBe(true);
+  });
+
+  test("a true it carries wins over a saved false, because the flag only turns on", async () => {
+    const c = id();
+    await launchNoMemory(rows({}), c, { no_memory: false });
+    expect((await start(down, c, true)).noMemory).toBe(true);
+  });
+
+  test("a coordinator-owned start is still reported when it carries the flag", async () => {
+    const server: NoMemoryServer = { getProjectInfo: async () => ({ execution_protocol_state: "fenced" }) };
+    expect((await startSessionRow(server, id(), "claude", log, false, true)).protocolState).toBe("fenced");
   });
 });
