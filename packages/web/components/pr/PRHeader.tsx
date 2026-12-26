@@ -322,6 +322,12 @@ function ShepherdControl({
           onChange={(enabled, wakes) => onSetShepherd(bound, enabled, wakes)}
         />
       )}
+      {/* Paused from the trigger's own page: a choice in the menu keeps it paused, so starting it again is its own press. */}
+      {open && awake && wakeLimits?.paused && (
+        <button type="button" className="rounded-full px-2 py-0.5 text-sol-cyan hover:bg-sol-cyan/10 transition-colors" onClick={() => onSetShepherd(bound, true)}>
+          Resume
+        </button>
+      )}
       {open && awake && <ShepherdWakeLimit limits={wakeLimits} />}
     </div>
   );

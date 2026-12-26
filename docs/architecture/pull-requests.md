@@ -208,7 +208,7 @@ Two rules keep the inbound side honest:
   left the chain's mark goes too. On a trigger a person paused, the same call
   changes the choice and leaves the trigger paused (no second trigger), with
   the reasons waiting for the resume; turning it on with no choice is asking
-  for it to run, so that resumes it. The page and `cast pr shepherd status`
+  for it to run, so that resumes it (the page's Resume button). The page and `cast pr shepherd status`
   read a paused trigger from its own status (`wakeLimits.paused`,
   `shepherd.trigger_status`), because the pull request row stays enabled.
   A message taken back keeps every reason its last wake was built from

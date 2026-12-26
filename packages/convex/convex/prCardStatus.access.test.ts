@@ -62,6 +62,8 @@ describe("the card of a session", () => {
     await s.refresh();
     expect(JSON.stringify(await s.card())).toContain("secret");
     await s.t.run(async (ctx) => patchConversationVisibility(ctx as any, (await ctx.db.get(s.ids.conv))!, { is_private: false }));
+    // In the same write, before the redraw has run: no new reader ever gets the old card.
+    expect(await s.card()).toBeNull();
     await settle(s.t);
     expect(JSON.stringify(await s.card())).not.toContain("secret");
     await s.t.run(async (ctx) => patchConversationVisibility(ctx as any, (await ctx.db.get(s.ids.conv))!, { is_private: true }));

@@ -132,8 +132,15 @@ try {
   assert.equal(trigger().textContent, "Paused");
   await choose("What needs work");
   assert.deepEqual(changes.at(-1), ["conv_1", true, "work"]);
+  // Starting it again is its own press, with no choice in it: that is what resumes it on the server.
+  const resume = () => Array.from(container.querySelectorAll("button")).find((el) => el.textContent === "Resume");
+  await act(async () => { resume()!.click(); });
+  assert.deepEqual(changes.at(-1), ["conv_1", true, undefined]);
   await render(true, "everything", null);
   assert.equal(trigger().dataset.shepherdWakes, "everything");
+  assert.equal(resume(), undefined, "nothing to resume while it runs");
+  await render(false, "work", { paused: true });
+  assert.equal(resume(), undefined, "off is turned on from the menu");
   console.log("PR shepherd default, explicit toggle and session link verified");
 } finally {
   await act(() => root.unmount());

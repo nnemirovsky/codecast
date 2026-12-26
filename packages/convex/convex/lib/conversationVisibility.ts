@@ -77,6 +77,11 @@ export async function patchConversationVisibility(
     if (Object.keys(updates).length === 0) return 0;
   }
   updates = closingMessageLinks(conversation, updates);
+  // Its pull request card holds what its readers may open. A change of readers takes the old one off in this write, so the
+  // new readers never see it, and draws it again for them. A session with no card has no list that could be stale (one
+  // that hid everything shows it at the next wake).
+  const redraw = !!conversation.pr_status && String(teamVisibleConvTeam(conversation) ?? "") !== String(teamVisibleConvTeam({ ...conversation, ...updates }) ?? "");
+  if (redraw) updates = { ...updates, pr_status: undefined };
   const drop = await roleDropForVisibility(ctx, { ...conversation, ...updates });
   const write = () => ctx.db.patch(conversation._id, drop ? { ...updates, ...drop.patch } : updates);
   // The role coming off with the team's sight of it is an owners change.
@@ -84,11 +89,7 @@ export async function patchConversationVisibility(
   if (row) await withOwnersAudit(ctx, row, { user_id: actor }, "visibility", write);
   else await write();
   if (drop) await drop.tell();
-  // Its pull request card holds what its readers may open: a change of readers draws it again. A session with no card
-  // stored has no list that could be stale (one that hid everything shows it at the next wake).
-  if (conversation.pr_status && String(teamVisibleConvTeam(conversation) ?? "") !== String(teamVisibleConvTeam({ ...conversation, ...updates }) ?? "")) {
-    await ctx.scheduler?.runAfter(0, internal.prShepherd.refreshCard, { conversation_id: conversation._id });
-  }
+  if (redraw) await ctx.scheduler?.runAfter(0, internal.prShepherd.refreshCard, { conversation_id: conversation._id });
   await flagPriorityRewrite(ctx, conversation as { priority_id?: Id<"priorities"> });
   await settleAcross(ctx, conversation._id);
   // Sharing a temporary session ends its being temporary: the team can read it now.
