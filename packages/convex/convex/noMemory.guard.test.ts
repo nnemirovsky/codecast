@@ -69,7 +69,7 @@ describe("every gated route is behind the gate", () => {
       (res.status === 403 && (await res.json()).no_memory === true ? refused : ok).push(path);
     }
     // Only a route that is never refused answers it: the project's context (less), and the work objects (a task, a pull request, a doc list or search, a priority and its writes), whose sessions and docs the function leaves out.
-    const never = Object.entries(MEMORY_ROUTES).filter(([, rule]) => !("writes" in rule) && (rule.reads === "withheld" || rule.reads === "hides")).map(([path]) => path);
+    const never = Object.entries(MEMORY_ROUTES).filter(([, rule]) => !("writes" in rule) && (rule.reads === "withheld" || rule.reads === "hides" || (rule.reads === "targets" && !rule.fields.length))).map(([path]) => path);
     expect(ok.sort(), "a gated route that answered a session without memory").toEqual(never.sort());
     expect(never.length).toBeGreaterThanOrEqual(25);
     expect(refused.length).toBe(Object.keys(MEMORY_ROUTES).length - never.length);

@@ -11,7 +11,8 @@
 // out. `agent_read` is set in the body of a route that takes it (a request that
 // names a session is an agent's, so a session without memory is not listed), and
 // `no_memory` in the body of a route that is never refused but answers a session without memory
-// less (the project's context). A person's own shell sends neither.
+// less (the project's context). A route that starts a session under one the
+// body does not name gets `caller`, the session that asks. A person's own shell sends none of these.
 import type { HttpRouter } from "convex/server";
 import { httpAction } from "../_generated/server";
 import { internal } from "../_generated/api";
@@ -82,6 +83,8 @@ function gated(rule: RouteRule, inner: any) {
         if (leftOut.length || overBatch(rule, body)) fields = withoutLeftOut(rule, body, leftOut);
       }
     }
+    // Last, so a `caller` the body brought itself never counts.
+    if (!("writes" in rule) && rule.reads === "targets" && rule.starts) fields = { ...fields, caller };
     if (!("writes" in rule) && takesAgentRead(rule)) fields = { ...fields, agent_read: true };
     return countLeftOut(await run(ctx, fields ? withBody(request, body, fields) : request), leftOut.length);
   });

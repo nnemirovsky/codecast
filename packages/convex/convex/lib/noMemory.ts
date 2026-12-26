@@ -34,8 +34,8 @@ export const HANDLER = "handler";
 export type ReadRule =
   /** It lists, searches or summarises sessions in general: a session without memory gets nothing; for any other agent `leaves` says how the hidden ones are left out. */
   | { reads: "listing"; leaves: string }
-  /** It opens the sessions the body names under `fields` (a string or a list). With `listing`, a body that names none is a listing, and `leaves` says how it leaves them out. With `batch`, a list that names sessions the caller may not open loses those ids (the answer says how many, `left_out`) and is refused only when none is left; at most `batch` ids are checked, the number the route answers. */
-  | { reads: "targets"; fields: string[]; listing?: boolean; leaves?: string; batch?: number }
+  /** It opens the sessions the body names under `fields` (a string or a list). With `listing`, a body that names none is a listing, and `leaves` says how it leaves them out. With `batch`, a list that names sessions the caller may not open loses those ids (the answer says how many, `left_out`) and is refused only when none is left; at most `batch` ids are checked, the number the route answers. With `starts`, the route starts a session under one the body does not name (the plan's, the project's lead): the gate sets `caller` in the body and the function decides with it (`startedByCaller`, noMemoryDecide.ts). */
+  | { reads: "targets"; fields: string[]; listing?: boolean; leaves?: string; batch?: number; starts?: true }
   /** It is never refused. A session without memory is answered without the project's memory: the gate sets `no_memory` in the body. */
   | { reads: "withheld" }
   /** It is never refused: a work object (a task, a trigger, a priority, a proposal, a role's brief, a page's state) stays readable, and the function behind the route leaves out the sessions it holds (`sessionLeftOut`): those that ran without memory when `agent_read` is set, all of them when the caller runs without memory (`no_memory`). The gate sets both. */
@@ -135,6 +135,12 @@ export const MEMORY_ROUTES: Record<string, RouteRule> = {
   "/cli/terminal/pane": T("conversation_id"),
   "/cli/terminal/watch": T("conversation_id"),
   "/cli/session-links": T("session_id"),
+  // A start that names the session it nests under, comes from or continues: the new session reads that one's tree, and the caller writes its prompt.
+  "/cli/spawn": T("parent_session", "spawner_session", "handoff_from_session"),
+  "/cli/tasks/create": T("created_by_session_ref", "created_by_conversation_id"),
+  "/cli/tasks/update": T("created_by_session_ref"),
+  "/cli/workflow-runs/create": { reads: "targets", fields: ["spawner_session"], starts: true },
+  "/cli/work/spawn": { reads: "targets", fields: [], starts: true },
   "/cli/projects/context": { reads: "withheld" },
   "/cli/decisions/add": { writes: "always" },
   "/cli/patterns/add": { writes: "always" },

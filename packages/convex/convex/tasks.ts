@@ -107,6 +107,8 @@ import { changeGuideInputValidator } from "./lib/changeGuideValidator";
 import { runWorkflowOf } from "./lib/runGraph";
 import { nobodyAnswersMessage } from "./lib/assigneeRefusal";
 import { noMemoryFor } from "./lib/sessionStarts";
+import { memoryCaller, startedByCaller } from "./lib/noMemoryDecide";
+import type { Caller } from "./lib/noMemory";
 import { sessionLeftOut } from "./lib/searchSelf";
 import { relatedDocsOf } from "./lib/taskRelatedDocs";
 export { canAccessTask };
@@ -3996,6 +3998,8 @@ export async function spawnSessionForTask(
     target_device_id?: string;
     definition?: string;
     caller_user_id?: Id<"users">;
+    // The agent session that asks (lib/noMemoryGate.ts): the worker nests only under a session it may read.
+    caller?: Caller;
     // A person pressed Start (assignToAgent): a lead they typed is their send (lib/userSend counts
     // the lead, not the brief), and the session is theirs, not a worker (resolveWorkerParentConversation).
     person_start?: boolean;
@@ -4030,7 +4034,7 @@ export async function spawnSessionForTask(
       workerPlanId = plan._id;
     }
   }
-  const parentConversationId = await resolveWorkerParentConversation(ctx, userId, workerPlanId, opts.person_start ? { task } : undefined);
+  const { parent: parentConversationId, born } = await startedByCaller(ctx, userId, opts.caller, await resolveWorkerParentConversation(ctx, userId, workerPlanId, opts.person_start ? { task } : undefined));
 
   // Without a project_path the daemon has nowhere to launch the session, so the
   // run silently never starts. Resolve it (and git_root/remote) from the task
@@ -4054,7 +4058,7 @@ export async function spawnSessionForTask(
 
   const conversationId = await ctx.db.insert("conversations", {
     user_id: userId, runs_in_parent: false,
-    ...(await noMemoryFor(ctx, undefined, parentConversationId)),
+    ...(await noMemoryFor(ctx, undefined, parentConversationId)), ...born,
     agent_type,
     session_id: sessionId,
     project_path,
@@ -4171,7 +4175,7 @@ export const spawnForTask = mutation({
     isolated: v.optional(v.boolean()),
     worktree_name: v.optional(v.string()),
     device: v.optional(v.string()),
-    definition: v.optional(v.string()),
+    definition: v.optional(v.string()), caller: v.optional(memoryCaller),
   },
   handler: async (ctx, args) => {
     const auth = await verifyApiToken(ctx, args.api_token);
@@ -4191,7 +4195,7 @@ export const spawnForTask = mutation({
       worktree_name: args.worktree_name,
       target_device_id: args.device ? await resolveTaskSpawnDevice(ctx, auth.userId, args.device) : undefined,
       definition: args.definition,
-      caller_user_id: auth.userId,
+      caller_user_id: auth.userId, caller: args.caller,
     });
   },
 });
