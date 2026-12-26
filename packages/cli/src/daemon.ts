@@ -25852,7 +25852,7 @@ function assertClaudePersistencePin(): void {
 // new pane before our `env -u` prefix runs (see agentEnv.ts). Clearing them
 // there is idempotent and protects panes people open by hand too.
 function scrubTmuxGlobalEnv(): void {
-  if (hasTmux()) cleanTmuxGlobalEnv((args) => tmuxExecSync(args, { timeout: 3000, encoding: "utf-8" }));
+  if (hasTmux()) cleanTmuxGlobalEnv((args) => tmuxExecSync(args, { timeout: 3000 }));
 }
 
 interface ResolvedLiveSession {
