@@ -15,6 +15,7 @@ import { isAckSettledLockKey } from "../store/ackSettledLocks";
 import { PRIORITY_ACTIONS } from "../store/prioritiesSlice";
 import { offerRollbackToHost } from "../store/syncReplication";
 import { recordSessionCommandDispatchError, SESSION_COMMAND_ACTIONS } from "./sessionCommands";
+import { settlePlanPress } from "./planReviewPress";
 import { deadRecordingPress } from "./calls/recordingPress";
 import { storableActionArgs } from "./tabSafePath";
 import { getWriteLog, recordWrite } from "../store/writeLog";
@@ -80,6 +81,8 @@ export function makeDispatchBinding(
         // the server answers since (store settleAckedLocks).
         const settled = locksSettledByAck(action, meta?.locks);
         if (settled.length) useInboxStore.getState().settleAckedLocks(settled);
+        // A refused plan answer comes back as a result, from the outbox too, when nobody waits for it.
+        if (action === "answerPlanReview") settlePlanPress(args, res);
         return res;
       },
       (err) => { settle({ err }); throw err; },
@@ -178,11 +181,17 @@ const CHAT_OFF = featureOffMessage(TEAM_FEATURE_CATALOG, "chat");
 // has already told the person about. The engine hands the caller the same
 // error object it reported, so a caller's own catch can stay quiet instead of
 // toasting the raw server text a second time.
-const reportedFailures = new WeakSet<object>();
+const reportedFailures = new WeakMap<object, DispatchFailureRecord>();
+
+type DispatchFailureRecord = { action: string; args: any; message: string; at: number };
+
+/** The store's record of this dispatch error (`lastDispatchFailure`), when the failure toast was told of it. */
+export const reportedDispatchFailure = (error: unknown): DispatchFailureRecord | undefined =>
+  typeof error === "object" && error !== null ? reportedFailures.get(error) : undefined;
 
 /** Whether the person already heard about this dispatch error from the failure toast. */
 export function wasDispatchFailureReported(error: unknown): boolean {
-  return typeof error === "object" && error !== null && reportedFailures.has(error);
+  return reportedDispatchFailure(error) !== undefined;
 }
 
 import { dispatchRefusalReason } from "./dispatchRefusal";
@@ -202,6 +211,7 @@ export function toastWriteError(error: unknown, fallback: string): void {
 /** The handler `_setDispatchError` takes: a dispatch gave up after its retries. */
 export function applyDispatchFailure(action: string, error: unknown, args?: unknown): void {
   if (action === "answerDecision" && Array.isArray(args) && isPermanentDispatchError(error)) releaseHeldAnswer(args[0], false);
+  if (action === "answerPlanReview" && isPermanentDispatchError(error)) settlePlanPress(args, { error: dispatchRefusalReason(humanizeConvexError(error, "")) }, false);
   if (QUIET_ACTIONS.has(action)) {
     console.warn(`[sync] ${action} not recorded`, error);
     return;
@@ -279,10 +289,9 @@ export function applyDispatchFailure(action: string, error: unknown, args?: unkn
     if (SESSION_COMMAND_ACTIONS.has(action) && Array.isArray(args) && typeof args[0] === "string") {
       recordSessionCommandDispatchError(args[0], error);
     }
-    if (typeof error === "object" && error !== null) reportedFailures.add(error);
-    useInboxStore.setState({
-      lastDispatchFailure: { action, args, message: String((error as Error)?.message ?? error), at: Date.now() },
-    });
+    const failure = { action, args, message: String((error as Error)?.message ?? error), at: Date.now() };
+    if (typeof error === "object" && error !== null) reportedFailures.set(error, failure);
+    useInboxStore.setState({ lastDispatchFailure: failure });
   }
   if (action === "sendMessage" && Array.isArray(args)) {
     // Args mirror dispatch.sendMessage: [conversation_id, content, image_ids, client_id].

@@ -13,6 +13,7 @@ const opened: string[] = [];
 mock.module("../../../hooks/useOpenLinkedSession", () => ({ useOpenLinkedSession: () => (c: { _id: string }) => opened.push(c._id) }));
 const { createRoot } = await import("react-dom/client");
 const { useInboxStore } = await import("../../../store/inboxStore");
+const { makeDispatchBinding } = await import("../../../lib/dispatchBinding");
 const { PlanReviewBar } = await import("../../PlanReviewBar");
 const { planReviewOf } = await import("../../../lib/planReview");
 
@@ -23,7 +24,7 @@ let sent: Array<{ action: string; args: any[] }> = [];
 let failWith: Error | null = null;
 let replyWith: unknown = null;
 
-const card = (over: Record<string, unknown> = {}) => ({ _id: "sd1", status: "pending", conversation_id: "k17x", plan_review: { plan_id: PLAN, round: 2, hash: "h2" }, ...over });
+const card = (over: Record<string, unknown> = {}) => ({ _id: "sd1", status: "pending", conversation_id: "k17x", plan_review: { plan_id: PLAN, round: 2, hash: "h2" }, user_id: "u_me", asked_user_ids: ["u_me"], ...over });
 const view = (over: Record<string, unknown> = {}) => planReviewOf([card(over) as any], PLAN)!;
 const note = (id: string, body = "") => ({ id, messageId: KEY, blockIndex: 2, quote: "Step 2: ship it", body, createdAt: 7 });
 
@@ -36,8 +37,8 @@ beforeEach(async () => {
   replyWith = null;
   opened.length = 0;
   document.body.innerHTML = "";
-  useInboxStore.setState({ reviewComments: {}, plans: { [PLAN]: { _id: PLAN, doc_id: "jd7bbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, sessionDecisions: { sd1: card() } } as any);
-  useInboxStore.getState()._setDispatch(async (action: string, args: any[]) => { sent.push({ action, args }); if (failWith && action === "answerPlanReview") throw failWith; return action === "answerPlanReview" ? replyWith : null; }, { owner });
+  useInboxStore.setState({ currentUser: { _id: "u_me" }, reviewComments: {}, plans: { [PLAN]: { _id: PLAN, doc_id: "jd7bbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }, sessionDecisions: { sd1: card() } } as any);
+  useInboxStore.getState()._setDispatch(makeDispatchBinding(async ({ action, args }) => { sent.push({ action, args }); if (failWith && action === "answerPlanReview") throw failWith; return action === "answerPlanReview" ? replyWith : null; }), { owner });
 });
 afterAll(() => useInboxStore.getState()._clearDispatch(owner));
 
@@ -289,4 +290,44 @@ test("the toggle shows in the approved and changes-sent looks too, and the press
   const host = await mount({}, "h2", open.value);
   await act(async () => { button(host, "[data-option='1']").click(); });
   expect(presses()[0].args.join(",")).toContain("h2");
+});
+
+test("a person the card does not ask sees the round and who it is asked of, and no button that answers", async () => {
+  const host = await mount({ asked_user_ids: ["u_bea"], user_id: "u_bea" }, "h2");
+  expect(bar(host).dataset.planReview).toBe("not-asked");
+  expect(host.querySelector("[data-option]")).toBeNull();
+  expect(host.textContent).toContain("Round 2");
+  expect(host.textContent).toContain("Asked of someone else");
+  expect(presses()).toEqual([]);
+});
+
+test("the people the card asks and its owner without a list both get the buttons", async () => {
+  expect(bar(await mount({ asked_user_ids: ["u_bea", "u_me"] }, "h2")).dataset.planReview).toBe("waiting");
+  expect(bar(await mount({ asked_user_ids: undefined, user_id: "u_me" }, "h2")).dataset.planReview).toBe("waiting");
+});
+
+test("a note past what the server holds waits both buttons and names itself, before any press", async () => {
+  useInboxStore.setState({ reviewComments: { [KEY]: [note("a", "x".repeat(20_001)), note("b", "fine")] } } as any);
+  const host = await mount({}, "h2");
+  expect(host.querySelector("[data-plan-too-long]")?.textContent).toMatch(/1 note is too long: a note and its quote hold at most 20,000 characters each/);
+  expect(button(host, "[data-option='1']").disabled).toBe(true);
+  expect(button(host, "[data-option='0']").disabled).toBe(true);
+  await act(() => button(host, "[data-option='0']").click());
+  expect(presses()).toEqual([]);
+  // A quoted passage past its own limit is as long.
+  useInboxStore.setState({ reviewComments: { [KEY]: [{ ...note("q", "words"), quote: "q".repeat(20_001) }] } } as any);
+  const quoted = await mount({}, "h2");
+  expect(quoted.querySelector("[data-plan-too-long]")).not.toBeNull();
+});
+
+test("the comment on the plan counts its characters near the limit, in red past it", async () => {
+  useInboxStore.setState({ reviewComments: { [KEY]: [{ ...note(`overview:${PLAN}:2`, "x".repeat(19_000)), blockIndex: -1, quote: "" }] } } as any);
+  const host = await mount({}, "h2");
+  expect(host.querySelector("[data-plan-overview-count]")?.textContent).toBe("19,000 / 20,000");
+  expect(host.querySelector("[data-plan-overview-count]")!.className).not.toContain("text-sol-red");
+  await type(host.querySelector<HTMLTextAreaElement>("[data-plan-overview]")!, "x".repeat(20_001));
+  expect(host.querySelector("[data-plan-overview-count]")!.className).toContain("text-sol-red");
+  // Far from the limit the box shows no count.
+  await type(host.querySelector<HTMLTextAreaElement>("[data-plan-overview]")!, "short");
+  expect(host.querySelector("[data-plan-overview-count]")).toBeNull();
 });

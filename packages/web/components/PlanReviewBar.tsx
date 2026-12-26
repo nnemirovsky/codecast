@@ -9,9 +9,10 @@ import { useInboxStore } from "../store/inboxStore";
 import { useT } from "../hooks/useI18n";
 import { useOpenLinkedSession } from "../hooks/useOpenLinkedSession";
 import { PLAN_APPROVE, PLAN_CHANGES, type PlanReviewView } from "../lib/planReview";
-import { PLAN_UNSENT_NOTES_MAX } from "@codecast/shared/contracts/planReview";
+import { PLAN_NOTE_MAX_CHARS, PLAN_UNSENT_NOTES_MAX } from "@codecast/shared/contracts/planReview";
+import { personMayResolve } from "@codecast/shared/contracts/decisionChecking";
 import { earlierOverviews, overviewNoteId } from "../lib/planReviewNotes";
-import { planSendableCount, pressPlanCard, type PlanPressNotice } from "../lib/planReviewPress";
+import { planSendableCount, planTooLongCount, pressPlanCard, type PlanPressNotice } from "../lib/planReviewPress";
 import { EarlierPlanComments } from "./EarlierPlanComments";
 import { PlanChangesToggle } from "./PlanChangesToggle";
 import type { PlanChanges } from "../hooks/usePlanChanges";
@@ -31,11 +32,15 @@ export function PlanReviewBar({ review, reviewKey, shownHash, changes }: { revie
   const planId = String(review.row.plan_review?.plan_id ?? "");
   // How many notes the server would take: a picture or a blank note is none, and Request changes needs one.
   const count = useInboxStore((s) => planSendableCount(s.reviewComments[reviewKey]));
+  // Notes past what the server holds: the press would be refused, so it waits and the bar says which are the trouble.
+  const tooLong = useInboxStore((s) => planTooLongCount(s.reviewComments[reviewKey]));
   const hasOverview = useInboxStore((s) => (s.reviewComments[reviewKey] ?? []).some((c) => c.id === overviewNoteId(planId, review.round)));
   // Comments on the whole plan from rounds before this one that were never sent: still the person's, and sent with the next press.
   const earlier = useInboxStore((s) => earlierOverviews(s.reviewComments[reviewKey], review.round).length);
   // Notes the server does not hold while it holds all it keeps for this person: written, but not saved, and the person is told so.
   const unsaved = useInboxStore((s) => { const list = s.reviewComments[reviewKey] ?? []; return list.filter((c) => c.serverNote).length >= PLAN_UNSENT_NOTES_MAX ? list.filter((c) => !c.serverNote && !c.image && !c.page && !c.proposal).length : 0; });
+  // Whom the card asks: the buttons are the server's own rule (shared personMayResolve), so none is offered that it would turn away.
+  const mayAnswer = useInboxStore((s) => personMayResolve(review.row, String(s.currentUser?._id ?? "")));
   const [commenting, setCommenting] = useState(false);
   const flush = useRef<(() => void) | null>(null);
   const open = useOpenLinkedSession();
@@ -104,15 +109,26 @@ export function PlanReviewBar({ review, reviewKey, shownHash, changes }: { revie
       </Bar>
     );
   }
+  if (!mayAnswer) {
+    return (
+      <Bar tone="dim" state="not-asked">
+        <span className="text-meta font-semibold text-sol-text-dim whitespace-nowrap">{t("Round {round}", { round: review.round })}</span>
+        {toggle}
+        <span className="text-meta text-sol-text-dim truncate">{t("Asked of someone else")}</span>
+        <span className="flex-1" />
+        {session}
+      </Bar>
+    );
+  }
   return (
     <Bar tone="yellow" state="waiting" above={commenting || hasOverview || earlier > 0 ? <><EarlierPlanComments reviewKey={reviewKey} round={review.round} />{commenting || hasOverview ? <PlanOverviewField planId={planId} round={review.round} reviewKey={reviewKey} flush={flush} /> : null}</> : null}>
       <span className="text-meta font-semibold text-sol-yellow whitespace-nowrap">{t("Round {round}", { round: review.round })}</span>
       {toggle}
-      <span className="text-meta text-sol-text-muted">{notice?.kind === "full" || (!notice && unsaved > 0) ? t("{count, plural, one {# note was} other {# notes were}} not saved: a plan keeps at most {max} unsent notes of one person. Delete {count, plural, one {a note} other {# notes}}, then try again", { count: notice?.kind === "full" ? notice.count : unsaved, max: PLAN_UNSENT_NOTES_MAX }) : notice?.kind === "not_taken" ? t("{count, plural, one {# note} other {# notes}} could not be saved. Reload the page, then try again", { count: notice.count }) : notice?.kind === "failed" ? t("Didn't go through") : notice?.kind === "none" && count === 0 ? t("Write a note first") : !shownHash ? t("Loading the round") : count > 0 ? t("{count, plural, one {# note} other {# notes}}", { count }) : t("Hover the plan to quote a section")}</span>
+      <span className={`text-meta ${tooLong > 0 ? "text-sol-red" : "text-sol-text-muted"}`} {...(tooLong > 0 ? { "data-plan-too-long": tooLong, role: "status" } : {})}>{tooLong > 0 ? t("{count, plural, one {# note is} other {# notes are}} too long: a note and its quote hold at most {max} characters each", { count: tooLong, max: PLAN_NOTE_MAX_CHARS.toLocaleString() }) : notice?.kind === "full" || (!notice && unsaved > 0) ? t("{count, plural, one {# note was} other {# notes were}} not saved: a plan keeps at most {max} unsent notes of one person. Delete {count, plural, one {a note} other {# notes}}, then try again", { count: notice?.kind === "full" ? notice.count : unsaved, max: PLAN_UNSENT_NOTES_MAX }) : notice?.kind === "not_taken" ? t("{count, plural, one {# note} other {# notes}} could not be saved. Reload the page, then try again", { count: notice.count }) : notice?.kind === "failed" ? t("Didn't go through") : notice?.kind === "none" && count === 0 ? t("Write a note first") : !shownHash ? t("Loading the round") : count > 0 ? t("{count, plural, one {# note} other {# notes}}", { count }) : t("Hover the plan to quote a section")}</span>
       <span className="flex-1" />
       <button type="button" onClick={() => setCommenting((v) => !v)} aria-pressed={commenting || hasOverview} title={t("Comment on the plan")} data-plan-comment="" className={`${BTN} border-sol-border text-sol-text-muted hover:text-sol-text`}><MessageSquare className="w-3.5 h-3.5" />{t("Comment on the plan")}</button>
-      <button type="button" disabled={count === 0 || busy || !shownHash} onClick={() => void press("changes")} data-option={PLAN_CHANGES} className={`${BTN} border-sol-yellow/40 bg-sol-yellow/10 text-sol-yellow enabled:hover:bg-sol-yellow/20`}>{t("Request changes")}</button>
-      <button type="button" disabled={busy || !shownHash} onClick={() => void press("approve")} data-option={PLAN_APPROVE} className={`${BTN} border-sol-green/40 bg-sol-green/10 text-sol-green enabled:hover:bg-sol-green/20`}>{t("Approve")}</button>
+      <button type="button" disabled={count === 0 || busy || !shownHash || tooLong > 0} onClick={() => void press("changes")} data-option={PLAN_CHANGES} className={`${BTN} border-sol-yellow/40 bg-sol-yellow/10 text-sol-yellow enabled:hover:bg-sol-yellow/20`}>{t("Request changes")}</button>
+      <button type="button" disabled={busy || !shownHash || tooLong > 0} onClick={() => void press("approve")} data-option={PLAN_APPROVE} className={`${BTN} border-sol-green/40 bg-sol-green/10 text-sol-green enabled:hover:bg-sol-green/20`}>{t("Approve")}</button>
     </Bar>
   );
 }

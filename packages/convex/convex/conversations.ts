@@ -25,7 +25,8 @@ import { cloudPlacementFor,
   titleLine,
 } from "@codecast/shared/contracts";
 import { enqueueCloudSpawn } from "./cloudPlacement";
-import { SHARE_HIDDEN_CONVERSATION_FIELDS } from "./lib/shareHiddenFields";
+import { forkedFromDetails } from "./lib/forkedFromDetails";
+import { SHARE_LINK_CONVERSATION_FIELDS } from "./lib/shareLinkFields";
 import { codexProfileCarry, codexProfileForkTarget } from "./codexProfileLaunch";
 import { refuseOpencodeProfileFork, stampOpencodeStoreProfile } from "./opencodeProfileLaunch";
 import { claudeProfileCarry, claudeProfileForkTarget, claudeProfileModelPatch, orList, profileReconfigure, requireClaudeProfileRestart } from "./sessionLaunch";
@@ -927,10 +928,8 @@ async function computeOriginDivergentPreviews(
 }
 
 // The handoff link's display payload (`cast handoff --to`, handoff.start):
-// enough for a chip and a click-through, nothing that needs access rules of
-// its own — same contract as forked_from_details, which likewise names the
-// origin to anyone who can see this row. `getDoc` is the memo on the inbox
-// paths; a plain db.get elsewhere.
+// enough for a chip and a click-through. `getDoc` is the memo on the inbox
+// paths; the conversation page passes one that returns only what its reader can open.
 export type HandoffLinkDetails = {
   conversation_id: string;
   short_id: string;
@@ -1163,8 +1162,8 @@ export function conversationForAccess<T extends Record<string, any>>(
     return summary as T;
   }
   if (access === "team") return withoutOwnerSetup(conversation) as T;
-  const publicConversation: Record<string, any> = { ...conversation };
-  for (const key of SHARE_HIDDEN_CONVERSATION_FIELDS) delete publicConversation[key];
+  const publicConversation: Record<string, any> = {};
+  for (const key of SHARE_LINK_CONVERSATION_FIELDS) if (key in conversation) publicConversation[key] = conversation[key];
   return withNormalizedRemotes(publicConversation) as T;
 }
 
@@ -1191,7 +1190,6 @@ const SUMMARY_HIDDEN_CONVERSATION_FIELDS = [
   "first_prompt",
   "last_message_preview",
   "image_preview_url",
-  "last_comment_excerpt",
 ] as const;
 
 function matchChildByPrompt(
@@ -2553,6 +2551,8 @@ export const getConversationWithMeta = query({
       return await summaryOnlyConversation(ctx, authUserId, conversation);
     }
     const isOwner = access === "owner";
+    // The plan and task go to the same readers as in getConversation.
+    const hasFullAccess = isOwner || access === "team";
 
     const user = await ctx.db.get(conversation.user_id);
 
@@ -2563,35 +2563,16 @@ export const getConversationWithMeta = query({
     const { children: childConversations, map: childByParentUuid, agentNameEntries } =
       await findChildConversations(ctx, conversation._id, []);
 
-    let forkedFromDetails = null;
-    if (conversation.forked_from) {
-      const originalConv = await ctx.db.get(conversation.forked_from);
-      if (originalConv) {
-        const originalUser = await ctx.db.get(originalConv.user_id);
-        // The parent's share link is the parent owner's grant: hand it only to
-        // a viewer who can already open the parent, so a fork never spreads it
-        // further and rotating it still revokes past holders.
-        const parentAccess = originalConv.share_token
-          ? await checkConversationAccess(ctx, authUserId, originalConv)
-          : "denied";
-        forkedFromDetails = {
-          conversation_id: originalConv._id,
-          title: originalConv.title,
-          share_token: parentAccess === "denied" ? undefined : originalConv.share_token,
-          username: await personNameForAccess(originalUser, access, personNamer(ctx, authUserId)),
-          // Triage state for the client-side parent preload (same contract as
-          // mapForkDetails): a stashed/dismissed parent must seed as such, not
-          // as an active row that flashes into the inbox at boot.
-          ...inboxVisibilityFields(originalConv),
-        };
-      }
-    }
-
     const parentConversationId = await resolveSpawnParentId(ctx, conversation);
 
-    const getDocOnce = (id: any) => ctx.db.get(id);
-    const handedOffFromDetails = await handoffLinkDetails(getDocOnce, conversation.handed_off_from_conversation_id);
-    const handedOffToDetails = await handoffLinkDetails(getDocOnce, await handedOffToId(ctx, conversation));
+    // The session on either side of a handoff is named only to a reader who can
+    // open it, the rule the forks below follow.
+    const getOpenable = async (id: any) => {
+      const other = await ctx.db.get(id as Id<"conversations">);
+      return other && (await checkConversationAccess(ctx, authUserId, other)) !== "denied" ? other : null;
+    };
+    const handedOffFromDetails = await handoffLinkDetails(getOpenable, conversation.handed_off_from_conversation_id);
+    const handedOffToDetails = await handoffLinkDetails(getOpenable, await handedOffToId(ctx, conversation));
 
     const forkChildrenDetails = await getAccessibleForkChildren(ctx, authUserId, conversation._id);
 
@@ -2607,7 +2588,7 @@ export const getConversationWithMeta = query({
       forkSiblings,
     );
 
-    let effective_team_visibility = conversation.team_visibility;
+    let effective_team_visibility = hasFullAccess ? conversation.team_visibility : undefined;
     if (!effective_team_visibility && conversation.team_id && isOwner) {
       const membership = await ctx.db
         .query("team_memberships")
@@ -2619,13 +2600,13 @@ export const getConversationWithMeta = query({
     }
 
     let active_plan = null;
-    if (conversation.active_plan_id) {
+    if (hasFullAccess && conversation.active_plan_id) {
       const plan = await ctx.db.get(conversation.active_plan_id);
       if (plan) active_plan = { _id: plan._id, short_id: plan.short_id, title: plan.title, status: plan.status };
     }
 
     let active_task = null;
-    if (conversation.active_task_id) {
+    if (hasFullAccess && conversation.active_task_id) {
       const task = await ctx.db.get(conversation.active_task_id);
       if (task) active_task = { _id: task._id, short_id: task.short_id, title: task.title, status: task.status };
     }
@@ -2682,7 +2663,7 @@ export const getConversationWithMeta = query({
       agent_name_entries: agentNameEntries,
       fork_count: conversation.fork_count,
       forked_from: conversation.forked_from,
-      forked_from_details: forkedFromDetails,
+      forked_from_details: await forkedFromDetails(ctx, authUserId, access, conversation.forked_from),
       fork_children: forkChildrenDetails,
       fork_siblings: forkSiblings.length > 0 ? forkSiblings : undefined,
       parent_conversation_id: parentConversationId,
@@ -5420,6 +5401,7 @@ export const exportConversationMessagesPage = query({
           tool_calls: m.tool_calls,
           tool_results: m.tool_results,
           subtype: m.subtype || undefined,
+          covers_until: m.covers_until ? new Date(m.covers_until).toISOString() : undefined,
         });
       }
       return read >= pageSize;

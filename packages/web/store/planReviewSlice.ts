@@ -17,11 +17,12 @@ export function createPlanReviewSlice(get: () => any): PlanReviewActions {
     hydratePlanNotes: sync(function (this: any, key: string, notes: PlanNoteRow[], me: string) {
       hydratePlanBatch(this, key, notes, me, this.reviewEditingId);
     }) as PlanReviewActions["hydratePlanNotes"],
-    answerPlanReview: asyncAction(function (this: any, decisionId: string, verdict: "approve" | "changes", _hash: string, _notes: PlanNoteWire[]) {
+    answerPlanReview: asyncAction(function (this: any, decisionId: string, verdict: "approve" | "changes", _hash: string, _notes: PlanNoteWire[], _key: string) {
       paintPlanAnswer(this, decisionId, verdict);
     }) as PlanReviewActions["answerPlanReview"],
-    unpaintPlanAnswer: sync(function (this: any, decisionId: string) {
-      paintPlanAnswer(this, decisionId, null);
+    unpaintPlanAnswer: sync(function (this: any, decisionId: string, landed?: boolean) {
+      // Once the server has answered the call, a paint whose lock is gone was replaced by the server's own row: nothing to take off.
+      if (!landed || this.pending[`sessionDecisions:${decisionId}:status`]) paintPlanAnswer(this, decisionId, null);
     }) as PlanReviewActions["unpaintPlanAnswer"],
   };
 }

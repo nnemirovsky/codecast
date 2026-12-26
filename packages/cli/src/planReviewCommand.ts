@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { planFileRefusal } from "@codecast/shared/contracts/planReview";
+import { isSecretFile } from "./secretFileNames.js";
 
 export interface PlanReviewDeps {
   post: (route: string, body: Record<string, unknown>) => Promise<any>;
@@ -40,6 +41,8 @@ export function readPlanFile(folder: string, file: string, cwd: string = folder)
   } catch {
     return { error: `${file} does not exist` };
   }
+  // A plan goes up for others to read: a key, a credential or an .env never does, under the name it was typed or the one it leads to.
+  if (isSecretFile(path.basename(file)) || isSecretFile(path.basename(real))) return { error: `${file} looks like a secret file (a key, a credential or an .env), and a plan goes up for others to read: copy the plan into a .md file` };
   const relative = path.relative(root, real).split(path.sep).join("/");
   const inside = relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
   let fd: number | undefined;
@@ -52,8 +55,16 @@ export function readPlanFile(folder: string, file: string, cwd: string = folder)
     fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const stat = fs.fstatSync(fd);
     if (stat.ino !== before.ino || stat.dev !== before.dev) return { error: `${file} changed while it was read: run the command again` };
-    const text = fs.readFileSync(fd, "utf8");
-    const second = planFileRefusal(file, { relative, isFile: true, bytes: Buffer.byteLength(text), text });
+    // The name is resolved again now the file is open: a link swapped in between leads somewhere other than what was judged.
+    if (realPath(path.resolve(cwd, file)) !== real) return { error: `${file} changed while it was read: run the command again` };
+    const bytes = fs.readFileSync(fd);
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { error: `${file} is not valid UTF-8 text: save it as UTF-8, then run the command again` };
+    }
+    const second = planFileRefusal(file, { relative, isFile: true, bytes: bytes.length, text });
     return second ? { error: second } : { path: relative, text };
   } catch (err) {
     return { error: `${file} cannot be read: ${(err as Error).message}` };

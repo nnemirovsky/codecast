@@ -7133,7 +7133,7 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, PlanReviewActio
   applyTailMessages: (convId: string, anchorTs: number, msgs: Message[], lastTimestamp: number | null) => void;
   setUserMessages: (convId: string, msgs: UserMessage[], source?: "cache") => void;
   dropConversationContent: (convId: string) => void;
-  addOptimisticMessage: (convId: string, content: string, images?: Array<OptimisticImage>, clientId?: string) => string;
+  addOptimisticMessage: (convId: string, content: string, images?: Array<OptimisticImage>, clientId?: string, at?: number) => string;
   markOptimisticAsQueued: (convId: string, content: string) => void;
   markOptimisticAsFailed: (convId: string, clientId: string) => void;
   markOptimisticAsRetrying: (convId: string, clientId: string) => void;
@@ -8001,7 +8001,7 @@ function draftQueuedRow(draft: Draft, convId: string, content: string, clientId:
   }];
 }
 
-export function appendOptimisticMessage(draft: Draft, convId: string, content: string, images?: OptimisticImage[], clientId?: string): string {
+export function appendOptimisticMessage(draft: Draft, convId: string, content: string, images?: OptimisticImage[], clientId?: string, at = Date.now()): string {
   // A caller-supplied clientId lets a DIFFERENT window (the compose popup) seed
   // an optimistic bubble in this window that still dedupes against the server
   // echo of the send the popup already dispatched — the echo's client_id matches
@@ -8013,7 +8013,7 @@ export function appendOptimisticMessage(draft: Draft, convId: string, content: s
     _id: id,
     role: "user",
     content,
-    timestamp: Date.now(),
+    timestamp: at,
     _isOptimistic: true,
     ...(isInterruptControlMessage(content) ? {} : { _clientId: id }),
     // Snapshot the conversation's current server updated_at so the absence-prune
@@ -14094,8 +14094,8 @@ const inboxStoreConfig = (set: any, get: any) => ({
     if (source !== "cache") writeConversationUserMessages(convId, msgs);
   }),
 
-  addOptimisticMessage: sync(function (this: Draft, convId: string, content: string, images?: Array<OptimisticImage>, clientId?: string) {
-    return appendOptimisticMessage(this, convId, content, images, clientId);
+  addOptimisticMessage: sync(function (this: Draft, convId: string, content: string, images?: Array<OptimisticImage>, clientId?: string, at?: number) {
+    return appendOptimisticMessage(this, convId, content, images, clientId, at);
   }),
 
   markOptimisticAsQueued: sync(function (this: Draft, convId: string, content: string) {
@@ -16866,7 +16866,9 @@ function answerDecisionDraft(draft: Draft, decisionId: string, answer: DecisionA
   const row = draft.sessionDecisions[decisionId];
   // Open (pending, or still with its readers, whose people the page lets answer: takesAnswerFrom), or an answer on
   // record a person is changing (answerOpenToChange): the new pick is one more message, naming the answer it replaces.
-  if (!row || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
+  // A plan review's card is answered by answerPlanReview alone (it names the round and carries the notes): a pick or words from any
+  // other screen would tell the agent "approved" with neither. Only a dismissal is the card's own.
+  if (!row || (row.plan_review && !("dismiss" in answer)) || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
   const replaced = row.status === "answered" ? decisionAnswerLabel(row, { answer_index: row.answer_index, answer_text: row.answer_text, answer_json: row.answer_json }) : undefined;
   // A typed answer still waiting for its pause must not write the draft back.
   cancelDraftWrite(decisionDraftKey(decisionId));
