@@ -1,4 +1,5 @@
-// dispatch.ts: what a convCommand's patch may write before the command runs.
+// dispatch.ts: what a command's patch may write before the command runs: a convCommand's reconfigure fields, and
+// nothing of a plan review's card.
 
 // The row fields reconfigureSession writes from its own args. The web paints
 // them in the command's draft, so they ride its patch too; the command reads the
@@ -7,6 +8,12 @@
 const RECONFIGURE_WRITES = ["project_path", "git_root", "claude_profile", "claude_profile_model", "codex_profile", "codex_profile_model", "opencode_profile", "opencode_profile_model", "model", "effort", "agent_type"];
 
 export function withoutCommandWrites(action: string, actionArgs: unknown, patches: any): any {
+  // A plan review's card is answered by answerPlanReview alone (it writes the round, the notes and the one message): the
+  // paint the web makes of the answer rides no patch, which dispatch would refuse, since the answer carries no plan mark.
+  if (action === "answerPlanReview") {
+    const { session_decisions: _paint, ...rest } = patches ?? {};
+    return rest;
+  }
   if (action !== "convCommand" || !Array.isArray(actionArgs) || actionArgs[1] !== "reconfigureSession") return patches;
   const convId = actionArgs[0];
   const fields = typeof convId === "string" ? patches?.conversations?.[convId] : undefined;

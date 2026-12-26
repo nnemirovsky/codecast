@@ -17,20 +17,24 @@ const api = _api as any;
  */
 export function useSyncPlanReview(planId: string | undefined, docId: string | undefined): void {
   const { data } = useQueryNoThrow(api.reviewNotes.planReviewState, planId ? { plan_id: planId } : "skip");
-  const syncTable = useInboxStore((s) => s.syncTable);
-  useConvexSync(data, useCallback((result: { decisions: SessionDecisionItem[]; notes: PlanNoteRow[] } | null) => {
-    if (!result || !planId) return;
-    syncTable("sessionDecisions", result.decisions, { isDelta: true, pruneAbsentScope: (r: SessionDecisionItem) => r.in_queue === false && String(r.plan_review?.plan_id) === planId });
-    const state = useInboxStore.getState();
-    const me = String(state.currentUser?._id ?? "");
-    if (!docId || !me) return;
-    const key = `doc:${docId}`;
-    const upload = localOnlyNotes(state.reviewComments[key], result.notes);
-    state.hydratePlanNotes(key, result.notes, me);
-    // Notes written before the review began, or with no connection: the server has them from here.
-    const round = planReviewOf(Object.values(state.sessionDecisions) as any, planId)?.round;
-    if (upload.length && round) saveInChunks(state, planId, upload.map((c) => planNoteWire(c, round)));
-  }, [syncTable, planId, docId]));
+  useConvexSync(data, useCallback((result: PlanReviewState | null) => applyPlanReviewState(planId, docId, result), [planId, docId]));
+}
+
+type PlanReviewState = { decisions: SessionDecisionItem[]; notes: PlanNoteRow[] };
+
+/** What a push of the review's state does to the store: the cards into the decisions' home, the viewer's notes into the batch. The feeder and the whole-way tests (store/__tests__/fixtures/planWire) call it. */
+export function applyPlanReviewState(planId: string | undefined, docId: string | undefined, result: PlanReviewState | null): void {
+  if (!result || !planId) return;
+  const state = useInboxStore.getState();
+  state.syncTable("sessionDecisions", result.decisions, { isDelta: true, pruneAbsentScope: (r: SessionDecisionItem) => r.in_queue === false && String(r.plan_review?.plan_id) === planId });
+  const me = String(state.currentUser?._id ?? "");
+  if (!docId || !me) return;
+  const key = `doc:${docId}`;
+  const upload = localOnlyNotes(state.reviewComments[key], result.notes);
+  state.hydratePlanNotes(key, result.notes, me);
+  // Notes written before the review began, or with no connection: the server has them from here.
+  const round = planReviewOf(Object.values(useInboxStore.getState().sessionDecisions) as any, planId)?.round;
+  if (upload.length && round) saveInChunks(state, planId, upload.map((c) => planNoteWire(c, round)));
 }
 
 /** The plan's newest review card as the store holds it: what the bar and the page read. */
