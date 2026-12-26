@@ -33,7 +33,7 @@ import { commandGroup } from "./commandGroupLookup.js";
 import { placementLabel, type AnchorPlacement, type CodeAnchorText } from "@codecast/shared/comments";
 import { captureLocalAnchor, placeComments, readFileLines } from "./codeAnchorLocal.js";
 import { choiceOption } from "./argChecks.js";
-import { PAUSED_NOTE, postShepherd, wakesNotTaken, wakesOnText, wakesStatusText, type WakeChoice } from "./prShepherdWakes.js";
+import { PAUSED_NOTE, postShepherd, wakeLimit, wakesNotTaken, wakesOnText, wakesStatusText, type WakeChoice } from "./prShepherdWakes.js";
 
 // ── locating a pull request ──────────────────────────────────────────────────
 
@@ -153,12 +153,6 @@ export interface PrWatchEvent {
   from: string | null;
   to: string | null;
 }
-
-/** Who can wake a shepherd whose owner has no linked GitHub account, and how to change that. Null when anyone with a role can, or it is off. */
-export const wakeLimit = (shepherd: { enabled?: boolean; owner_unlinked?: boolean } | null | undefined): string | null =>
-  shepherd?.enabled && shepherd.owner_unlinked
-    ? "teammates with a linked GitHub account only. Link GitHub in Settings > Accounts to let other reviewers wake it"
-    : null;
 
 /** The fields a change of which is worth a line. */
 const WATCHED_FIELDS = [

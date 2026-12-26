@@ -21,6 +21,12 @@ export const wakesStatusText = (shepherd: { wakes?: string | null; trigger_statu
 /** What `on` adds when a choice was saved on a paused trigger: the choice changed, and still nothing wakes the session. */
 export const PAUSED_NOTE = "its trigger is paused, so nothing wakes it. Run this again without --wake to resume it";
 
+/** Who can wake a shepherd whose owner has no linked GitHub account, and how to change that. Null when anyone with a role can, or it is off. */
+export const wakeLimit = (shepherd: { enabled?: boolean; owner_unlinked?: boolean } | null | undefined): string | null =>
+  shepherd?.enabled && shepherd.owner_unlinked
+    ? "teammates with a linked GitHub account only. Link GitHub in Settings > Accounts to let other reviewers wake it"
+    : null;
+
 /**
  * Did the server take the choice that was asked for? An older server drops an
  * option it does not know and still answers ok, so the answer is read, not
