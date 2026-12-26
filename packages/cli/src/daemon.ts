@@ -7064,9 +7064,8 @@ async function killConversationBackends(
     // Its browser tabs too: a killed agent never drives them again. Not awaited.
     void reapOrphanEngines(sessionId).catch((e) => reaperLog(`engine reap for ${shortId(sessionId)} failed: ${(e as Error)?.message ?? e}`, false));
     sessionProcessCache.delete(sessionId);
-    resumeInFlight.delete(sessionId);
-    resumeInFlightStarted.delete(sessionId);
   }
+  for (const id of (await import("./claudeSdk/killTracking.js")).sessionIdsOfConversation(cache, conversationId, sessionId, sessionIdHint)) { resumeInFlight.delete(id); resumeInFlightStarted.delete(id); }
 
   // Last-resort sweep of anything still standing locally: a second pane for this
   // session, or an idle pre-warmed agent that outlived the in-memory

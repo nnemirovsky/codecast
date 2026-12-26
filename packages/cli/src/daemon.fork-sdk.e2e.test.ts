@@ -5,8 +5,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { sayForkNotices } from "./claudeSdk/forkNotice.js";
-import { hibernationConcurrencyForTests as h, resumeOrRepair, setClaudeSdkBackendForTests, setSyncServiceForTests, trackSessionPaneForTests } from "./daemon.js";
+import { ELSEWHERE_NOTICE, FALLBACK_NOTICE, KEPT_NOTICE, sayForkNotices } from "./claudeSdk/forkNotice.js";
+import { executeRemoteCommandForTests as runCommand, hibernationConcurrencyForTests as h, resumeOrRepair, setClaudeSdkBackendForTests, setSyncServiceForTests, trackSessionPaneForTests } from "./daemon.js";
 import type { Config } from "./config/types.js";
 import type { SyncService } from "./syncService.js";
 import type { ClaudeSdkBackend } from "./claudeSdk/backend.js";
@@ -56,6 +56,7 @@ describe.skipIf(!hasTmux())("a fork of a Claude session resumes on its parent's 
       owns: (c) => bound.has(c),
       conversationForSession: (s) => (o.parents?.includes(s) ? "parentConv" : [...bound].find(([, session]) => session === s)?.[0]),
       sessionFor: (c) => bound.get(c),
+      specFor: () => undefined,
       start: (c, spec, account) => {
         calls.start.push(spec);
         calls.accounts.push(account);
@@ -483,9 +484,8 @@ describe.skipIf(!hasTmux())("a fork of a Claude session resumes on its parent's 
     expect(b.calls.accounts).toEqual(["work"]);
     expect(written).toHaveLength(1);
     expect(written[0]![0]).toBe("conv-acct-gone");
-    expect(written[0]![1]).toContain("default Claude account");
-    expect(written[0]![1]).toContain('"work"');
-    expect(written[0]![1]).toContain("default Claude account");
+    expect(written[0]![1]).toBe(KEPT_NOTICE);
+    expect(written[0]![1]).not.toContain("work");
     // The server's own resume when the copy completes says nothing more.
     await forkCommand("conv-acct-gone", id, { fork_account: "kept" });
     expect(await resume(id, "conv-acct-gone", "")).toBe(true);
@@ -498,11 +498,11 @@ describe.skipIf(!hasTmux())("a fork of a Claude session resumes on its parent's 
     writeTranscript(PARENT, "the parent");
     backend();
     const written = account({ cc_account: null });
-    await forkCommand("conv-acct-elsewhere", id, { fork_account: "elsewhere", fork_account_name: "work" });
+    await forkCommand("conv-acct-elsewhere", id, { fork_account: "elsewhere" });
     expect(await resume(id, "conv-acct-elsewhere", "")).toBe(true);
     await waitFor(() => launches().length === 1, { timeoutMs: 15_000, label: "the tmux launch" });
     expect(written.map(([c]) => c)).toEqual(["conv-acct-elsewhere"]);
-    expect(written[0]![1]).toBe(`The original session is pinned to the Claude account "work". This fork runs on this machine's default account.`);
+    expect(written[0]![1]).toBe(ELSEWHERE_NOTICE);
     fs.rmSync(path.join(projectDir, `${PARENT}.jsonl`), { force: true });
   }, TIMEOUT);
 
@@ -526,7 +526,7 @@ describe.skipIf(!hasTmux())("a fork of a Claude session resumes on its parent's 
     expect(await resume(forked, "conv-why", "")).toBe(true);
     await waitFor(() => launches().length === 1, { timeoutMs: 15_000, label: "the tmux launch" });
     expect(written).toHaveLength(1);
-    expect(written[0]![1]).toBe("Could not start the direct connection, so this session runs in the terminal: host did not start");
+    expect(written[0]![1]).toBe(FALLBACK_NOTICE);
   }, TIMEOUT);
 
   test("the host is started on the account the row names when the pin lookup fails", async () => {
@@ -630,5 +630,31 @@ describe.skipIf(!hasTmux())("a fork of a Claude session resumes on its parent's 
     h.lastResumeAt.set(id, Date.now() + 1);
     gate.resolve();
     expect(await outcome).not.toBe("cancelled");
+  }, TIMEOUT);
+
+  /** The kill the server sends, through the daemon's own command: kill_session, with the session id the conversation holds when it is sent. */
+  const kill = (conversationId: string, sessionId: string | undefined) =>
+    runCommand(`kill-${process.pid}-${++commands}`, "kill_session", { site_url: `http://127.0.0.1:${exportServer!.port}`, auth_token: "t" } as Config, JSON.stringify({ conversation_id: conversationId, ...(sessionId ? { session_id: sessionId } : {}) }));
+
+  test("a kill_session that comes after the resume changed the fork's session id ends the fork, and no pane opens", async () => {
+    const forked = earlierFork();
+    const gate = Promise.withResolvers<void>();
+    const b = backend({ parents: [PARENT], gate: gate.promise });
+    await forkCommand("conv-kill-real", forked);
+    // The conversation cache holds the fork under the id the server created it with (the daemon writes it when it binds the conversation).
+    const cacheFile = path.join(process.env.CODECAST_DIR!, "conversations.json");
+    fs.writeFileSync(cacheFile, JSON.stringify({ [forked]: "conv-kill-real" }));
+    const outcome = command(forked, "conv-kill-real", () => resume(forked, "conv-kill-real", ""));
+    await pollUntil(() => b.calls.start.length > 0, "the host start");
+    // The rebuild changed the id: the host runs under the new one, the resume is tracked under the old.
+    const changed = uuidIn(b.calls.start);
+    expect(changed).not.toBe(forked);
+    sessions.add(changed);
+    await kill("conv-kill-real", changed);
+    gate.resolve();
+    expect(await outcome).toBe("cancelled");
+    expect(b.bound.size).toBe(0);
+    expect(launches()).toHaveLength(0);
+    fs.rmSync(cacheFile, { force: true });
   }, TIMEOUT);
 });

@@ -78,7 +78,9 @@ describe("a fork keeps the pinned Claude account of the session it came from", (
     const { row, commands } = await (await setup({ owner_device_id: "desktop" }, { ownerOnline: false })).fork();
     expect(row.cc_account).toBeUndefined();
     expect(commands.length).toBeGreaterThan(0);
-    for (const c of commands) expect(c).toMatchObject({ fork_account: "elsewhere", fork_account_name: "work" });
+    for (const c of commands) { expect(c.fork_account).toBe("elsewhere"); expect(c.fork_account_name).toBeUndefined(); expect(JSON.stringify(c)).not.toContain("work"); }
+    // The row's own copy of the command is read by the fork's readers: no account name in it.
+    expect(JSON.stringify(row)).not.toContain("work");
   });
 
   test("another machine and a pin the machine chose: nothing to say", async () => {
@@ -105,9 +107,9 @@ describe("a fork keeps the pinned Claude account of the session it came from", (
     expect(claudeAccountFork(source, "u1" as any, "claude", "laptop")).toEqual({ fields: {}, command: {} });
   });
 
-  test("a parent with no owner device may still land its fork on the right machine: the same person is told the name, the pin is not carried", () => {
+  test("a parent with no owner device may still land its fork on the right machine: the same person is told it could not be carried, and no name", () => {
     const source: any = { user_id: "u1", cc_account: "work" };
-    expect(claudeAccountFork(source, "u1" as any, "claude", "laptop")).toEqual({ fields: {}, command: { fork_account: "elsewhere", fork_account_name: "work" } });
+    expect(claudeAccountFork(source, "u1" as any, "claude", "laptop")).toEqual({ fields: {}, command: { fork_account: "elsewhere" } });
     expect(claudeAccountFork(source, "u2" as any, "claude", "laptop")).toEqual({ fields: {}, command: {} });
   });
 

@@ -5,12 +5,16 @@
 // (conversations.forkFromMessage). Where it cannot be carried, the fork opens on this machine's
 // own account, and the person is told instead of finding out from a limit:
 //   "elsewhere"  the server did not carry the pin (it may name another machine, or none is known):
-//                the original is pinned to the account `fork_account_name`, this fork is not. A
-//                name is a name on one machine, so it pins nothing here, even when this machine has
-//                an account of that name; the notice says which, and the person decides;
+//                the original is pinned to an account, this fork is not. A name is a name on one
+//                machine, so it pins nothing here;
 //   "kept"       the pin came along, but this machine cannot launch it (signed out, or gone).
 // Only a pin a person chose is worth a word: one the machine chose is the machine's own account
-// either way. A teammate's fork gets no `fork_account` at all, and so no notice and no account name.
+// either way. A teammate's fork gets no `fork_account` at all, and so no notice.
+//
+// The line is a FIXED text, with no account name, address or list of saved accounts: everyone who
+// can read the fork reads it, a teammate and a share-link reader included, and the row itself keeps
+// the account from them (readsSessionAccount, SHARE_HIDDEN_CONVERSATION_FIELDS). The detail (which
+// account, which are saved) goes to this machine's log only.
 //
 // A fork that was to open in an Agent SDK host and opens in tmux says why, as a manual switch does.
 //
@@ -29,7 +33,7 @@ import type { SyncService } from "../syncService.js";
 
 const NOTE_MS = 10 * 60_000;
 
-interface Pending { account?: "kept" | "elsewhere"; name?: string; fallback?: string; at: number }
+interface Pending { account?: "kept" | "elsewhere"; fallback?: string; at: number }
 const pending = new Map<string, Pending>();
 // Forks that were told (or had nothing to be told) in this process: the resume the server sends when its copy completes names the fork again.
 const told = new Set<string>();
@@ -58,11 +62,10 @@ export function noteForkAccount(command: { command?: string; args?: string }, no
   if (args.fork_account === "kept" || args.fork_account === "elsewhere") {
     const p = fresh(conversationId, now);
     p.account = args.fork_account;
-    if (typeof args.fork_account_name === "string" && args.fork_account_name) p.name = args.fork_account_name;
   }
 }
 
-/** A fork that was to open in an SDK host opens in tmux: the reason, for the session. A start that works clears it. */
+/** A fork that was to open in an SDK host opens in tmux: the reason, for this machine's log. A start that works clears it. */
 export function noteForkFallback(conversationId: string, reason: string | undefined, now = Date.now()): void {
   if (told.has(conversationId)) return;
   if (reason) fresh(conversationId, now).fallback = reason;
@@ -85,12 +88,16 @@ export async function sayInConversation(server: Pick<SyncService, "addMessages">
   }
 }
 
-/** A manual switch to the Agent SDK fell back to the terminal: the reason, as a line in the conversation. */
-export function sayBackendFallback(server: Pick<SyncService, "addMessages"> | null | undefined, conversationId: string, reason: string, log?: (line: string) => void, now = Date.now()): Promise<void> {
-  return sayInConversation(server, conversationId, switchNoticeUuid(conversationId, now), `${FALLBACK_NOTICE}${reason}`, log);
+/** A manual switch to the Agent SDK fell back to the terminal: a fixed line in the conversation. The reason (an error text can name a path or an account) goes to the log, and to the person who pressed the switch in the command's result. */
+export function sayBackendFallback(server: Pick<SyncService, "addMessages"> | null | undefined, conversationId: string, reason: string, log: (line: string) => void = () => {}, now = Date.now()): Promise<void> {
+  log(`[fork-notice] ${conversationId.slice(0, 12)} switch fell back to the terminal: ${reason}`);
+  return sayInConversation(server, conversationId, switchNoticeUuid(conversationId, now), FALLBACK_NOTICE, log);
 }
 
-const FALLBACK_NOTICE = "Could not start the direct connection, so this session runs in the terminal: ";
+// The texts name no account, address or machine. Each says what happened, what it runs on now, and what to do.
+export const FALLBACK_NOTICE = "Could not start the direct connection, so this session runs in the terminal. To try again, change Runs in from the session menu.";
+export const ELSEWHERE_NOTICE = "The original session is pinned to a Claude account. This fork runs on this machine's default account. To run it on another, switch this machine's account from the account chip in the header.";
+export const KEPT_NOTICE = "This fork's Claude account is not available on this machine, so it runs on this machine's default account. Sign in to that account again, or switch this machine's account from the account chip in the header.";
 
 /**
  * The fork's resume came back: say on the session what the fork could not keep. Returns `resumed`
@@ -104,15 +111,21 @@ export async function sayForkNotices(resumed: boolean, conversationId: string | 
   if (now - p.at >= NOTE_MS) return resumed;
   told.add(conversationId);
   const lines: string[] = [];
-  if (p.fallback) lines.push(`${FALLBACK_NOTICE}${p.fallback}`);
+  if (p.fallback) {
+    d.log(`[fork-notice] ${conversationId.slice(0, 12)} opened in the terminal: ${p.fallback}`);
+    lines.push(FALLBACK_NOTICE);
+  }
   try {
     if (p.account === "elsewhere") {
-      const problem = p.name ? (d.problem ?? (await import("../ccAccounts.js")).pinnedAccountProblem)(p.name) : "unknown";
-      lines.push(`The original session is pinned to ${p.name ? `the Claude account "${p.name}"` : "a Claude account"}${p.name && problem === null ? ", which this machine has under that name" : ""}. This fork runs on this machine's default account.`);
+      d.log(`[fork-notice] ${conversationId.slice(0, 12)} runs on this machine's default account: the original's pin was not carried (another machine, or none known)`);
+      lines.push(ELSEWHERE_NOTICE);
     } else if (p.account === "kept") {
       const pin = await d.server?.pinForResume(conversationId);
       const problem = pin?.cc_account && !pin.cc_account_auto ? (d.problem ?? (await import("../ccAccounts.js")).pinnedAccountProblem)(pin.cc_account) : null;
-      if (problem) lines.push(`This fork runs on this machine's default Claude account: ${problem}`);
+      if (problem) {
+        d.log(`[fork-notice] ${conversationId.slice(0, 12)} runs on this machine's default account: ${problem}`);
+        lines.push(KEPT_NOTICE);
+      }
     }
   } catch (err) {
     d.log(`[fork-notice] account check failed: ${err instanceof Error ? err.message : String(err)}`);

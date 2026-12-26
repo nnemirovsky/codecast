@@ -10,7 +10,7 @@ import { api } from "./_generated/api";
 import { allModules } from "./testModules.testkit";
 import { forkNoticeUuid } from "@codecast/shared/contracts";
 
-const TEXT = "This fork runs on this machine's default Claude account: the original is pinned to the account \"work\".";
+const TEXT = "The original session is pinned to a Claude account. This fork runs on this machine's default account.";
 
 async function running() {
   const t = convexTest(schema, allModules);
