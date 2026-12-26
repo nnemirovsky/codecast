@@ -16866,7 +16866,9 @@ function answerDecisionDraft(draft: Draft, decisionId: string, answer: DecisionA
   const row = draft.sessionDecisions[decisionId];
   // Open (pending, or still with its readers, whose people the page lets answer: takesAnswerFrom), or an answer on
   // record a person is changing (answerOpenToChange): the new pick is one more message, naming the answer it replaces.
-  if (!row || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
+  // A plan review's card is answered by answerPlanReview alone (it names the round and carries the notes): a pick or words from any
+  // other screen would tell the agent "approved" with neither. Only a dismissal is the card's own.
+  if (!row || (row.plan_review && !("dismiss" in answer)) || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
   const replaced = row.status === "answered" ? decisionAnswerLabel(row, { answer_index: row.answer_index, answer_text: row.answer_text, answer_json: row.answer_json }) : undefined;
   // A typed answer still waiting for its pause must not write the draft back.
   cancelDraftWrite(decisionDraftKey(decisionId));

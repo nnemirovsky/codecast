@@ -8,17 +8,17 @@
 // lib/planReviewFlow.ts, and nothing here imports sessionDecisions.ts, so the
 // answer chokepoint (decisionAccess) can import it.
 import type { Doc, Id } from "../_generated/dataModel";
+import { PLAN_ANSWER_ONLY_FROM_PLAN } from "@codecast/shared/contracts/planReview";
 import { canAccessConversation, canAccessPlan } from "./access";
 import { insertPlanVersion, versionWithHash } from "./docBody";
 import { sha256Hex } from "./hash";
-import { PLAN_FILE_MAX_BYTES, planLookOf, planUnderRevision, type PlanLook } from "@codecast/shared/contracts/planReview";
+import { PLAN_FILE_MAX_BYTES, PLAN_NOTE_MAX_CHARS, PLAN_NOTE_QUOTE_MAX_CHARS, planLookOf, planUnderRevision, type PlanLook } from "@codecast/shared/contracts/planReview";
 
 type Ctx = { db: any };
 type RoundRow = Doc<"plan_rounds">;
 
 export { PLAN_FILE_MAX_BYTES };
-export const PLAN_NOTE_MAX_CHARS = 20_000;
-export const PLAN_NOTE_QUOTE_MAX_CHARS = 2_000;
+export { PLAN_NOTE_MAX_CHARS, PLAN_NOTE_QUOTE_MAX_CHARS };
 export { PLAN_NOTES_PER_SAVE } from "@codecast/shared/contracts/planReview";
 
 /** The two answers, by option index: the card is a decision with exactly these. */
@@ -29,7 +29,7 @@ export const PLAN_OPTIONS = [
 export const APPROVE = 0;
 export const CHANGES = 1;
 
-export const PLAN_ANSWER_ONLY_FROM_PLAN = "A plan review is answered from the plan's page: Approve, or Request changes with your notes";
+export { PLAN_ANSWER_ONLY_FROM_PLAN };
 
 /** The doc key of a plan that lives in a file of a session: one plan per file per session, so the next round finds it. */
 export const planFileSource = (conversationId: string, path: string): string => `planfile/${conversationId}/${path}`;
