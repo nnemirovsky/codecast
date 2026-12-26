@@ -125,7 +125,6 @@ import {
   WorkspaceUnresolved,
   otherWorkspacesWith,
   elsewhereHint,
-  noTeamMessage,
   type Workspace,
 } from "./resolveWorkspace.js";
 import { listProfiles, saveProfile, verifyActiveIdentity, switchFleetTo, launchProfileName, deleteProfile, getAccountsHeartbeatPayload, CcAccountError, accountLaunchInfo, accountTokenInfo, writeAccountToken, removeAccountToken, ensureProfileStore, profileStoreDir, adoptProfileStoreCredential, auditProfileIdentities, repairProfileIdentities, credentialHealth, readActiveCredential, type ProfileAudit } from "./ccAccounts.js";
@@ -2988,9 +2987,9 @@ function groupDeps(): GroupDeps {
   return {
     getCliEndpoint, detectCurrentSessionId, resolveProjectId, readConfig,
     flow: {
-      cliPost, callingSession, subjectSession, realCwd: getRealCwd, pulseSession: detectCurrentSessionId,
+      cliPost, callingSession, unnamedAgent: () => !!findAgentAncestor(), subjectSession, realCwd: getRealCwd, pulseSession: detectCurrentSessionId,
       // Where a flow command reads (the team named, else the one this shell reads) and where a switch writes.
-      readWorkspace, writeWorkspace: (team?: string) => writeWorkspace(team, { teamRequired: true }),
+      readWorkspace, writeWorkspace: (team, opts) => writeWorkspace(team, { teamRequired: true, ...opts }),
       directoryWorkspace: async (subjects) => {
         const { directoryWorkspace, checkoutLocation } = await import("./directoryTeam.js");
         const cwd = getRealCwd();
@@ -6824,7 +6823,7 @@ program
       return;
     }
 
-    if (action === "focus") return void await (await import("./teamFocusCommand.js")).runTeamFocus(cliPost, await readWorkspace(teamArg), workspaceLabel, pathArg, !!options.dryRun, options.days ?? []);
+    if (action === "focus") return void await (await import("./teamFocusCommand.js")).runTeamFocus(cliPost, await (!options.dryRun && (pathArg?.trim() || options.days?.length) ? writeWorkspace(teamArg, { teamRequired: true }) : readWorkspace(teamArg)), workspaceLabel, pathArg, !!options.dryRun, options.days ?? []);
     if (action === "members" || action === "people") {
       const ws = await readWorkspace(pathArg);
       if (ws.kind !== "team") {
@@ -13670,25 +13669,19 @@ const anchor = program
   .showHelpAfterError(true)
   .hook("preAction", requireOrgFeatureHook);
 
-/** Which workspace's agent a verb means. A bare --team is the active team; a
- *  value is a team name or id, resolved the way every other --team is (a raw
+/** Which workspace's agent a verb means. A bare --team is the calling
+ *  session's own team, or the active one outside a session; a value is a team name or id, resolved the way every other --team is (a raw
  *  name sent as team_id matched no agent). No --team is the personal one. */
 async function anchorScope(team: string | boolean | undefined): Promise<{ scopeType: "team" | "user"; teamId?: string }> {
   if (!team) return { scopeType: "user" };
-  const teamId = workspaceArgs(await readWorkspace(typeof team === "string" ? team : undefined)).team_id;
-  if (!teamId) {
-    console.error(typeof team === "string"
-      ? `No team matches "${team}": pass --team <name|id> (cast teams lists them)`
-      : "No team named and the active workspace is personal: pass --team <name|id> (cast teams lists them)");
-    process.exit(1);
-  }
+  const teamId = workspaceArgs(await writeWorkspace(typeof team === "string" ? team : undefined, { teamRequired: true })).team_id;
   return { scopeType: "team", teamId };
 }
 
 anchor
   .command("create")
   .description("Seat the workspace's agent: its root role, Head of People by default (same as cast org staff)")
-  .option("--team [name|id]", "The team's agent: a team name or id, bare for the active team (default: your personal workspace's)")
+  .option("--team [name|id]", "The team's agent: a team name or id, bare for this session's own team, or your active team outside a session (default: your personal workspace's)")
   .option("-C, --dir <path>", "Project the agent lives and works in (default: current)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
@@ -13787,7 +13780,7 @@ anchor
   .command("wake")
   .description("Send a message to the workspace's agent (auto-resumes it if dormant)")
   .argument("<message>", stdinText("What to tell it"))
-  .option("--team [name|id]", "The team's agent: a team name or id, bare for the active team (default: your personal workspace's)")
+  .option("--team [name|id]", "The team's agent: a team name or id, bare for this session's own team, or your active team outside a session (default: your personal workspace's)")
   .action(async (message: string, options: any) => {
     const config = readConfig();
     if (!config?.auth_token || !config?.convex_url) {
@@ -13831,7 +13824,7 @@ anchor
 anchor
   .command("brief")
   .description("Re-send the workspace's agent its standing briefing (who it is, its routines, how it reaches people)")
-  .option("--team [name|id]", "The team's agent: a team name or id, bare for the active team (default: your personal workspace's)")
+  .option("--team [name|id]", "The team's agent: a team name or id, bare for this session's own team, or your active team outside a session (default: your personal workspace's)")
   .action(async (options: any) => {
     const { scopeType, teamId } = await anchorScope(options.team);
     const anchorRow = await cliPost("/cli/anchor/resolve", { scope_type: scopeType, team_id: teamId });
@@ -13854,7 +13847,7 @@ anchor
   .command("rm")
   .alias("decommission")
   .description("Retire the workspace's agent: stop it being persistent and drop its Slack mappings")
-  .option("--team [name|id]", "The team's agent: a team name or id, bare for the active team (default: your personal workspace's)")
+  .option("--team [name|id]", "The team's agent: a team name or id, bare for this session's own team, or your active team outside a session (default: your personal workspace's)")
   .action(async (options: any) => {
     const config = readConfig();
     if (!config?.auth_token || !config?.convex_url) {
@@ -13897,7 +13890,7 @@ anchor
   .command("link-channel")
   .description("Map a Slack channel to the workspace's agent so @mentions there wake it")
   .argument("<channel>", "Slack channel id (e.g. C0123ABCD)")
-  .option("--team [name|id]", "The team's agent: a team name or id, bare for the active team (default: your personal workspace's)")
+  .option("--team [name|id]", "The team's agent: a team name or id, bare for this session's own team, or your active team outside a session (default: your personal workspace's)")
   .option("-C, --dir <path>", "Project cwd for work from this channel")
   .action(async (channel: string, options: any) => {
     const config = readConfig();
@@ -13957,7 +13950,7 @@ anchor
       const sessionId = process.env.CODECAST_SESSION_ID || process.env.CODECAST_MANAGED_SESSION || undefined;
       // The workspace every chat command reads: --team by name or id, else
       // the calling session's team, else the active workspace when a team.
-      const ws = await sessionWorkspace(options.team);
+      const ws = await writeWorkspace(options.team);
       const teamId = workspaceArgs(ws).team_id;
       const body: Record<string, any> = {
         content: text,
@@ -14069,7 +14062,7 @@ roleGroup
   .option("--json", "Machine-readable output")
   .action(async (handle: string, options: any) => {
     if (!options.add.length && !options.remove.length) { console.error("Nothing to change: pass --add and/or --remove."); process.exit(1); }
-    const ws = await sessionWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const target = await resolveOrgTarget(handle, ws);
     if (target.kind !== "role") { console.error(`"${handle}" is a person, not a role.`); process.exit(1); }
     const from_session = process.env.CODECAST_SESSION_ID || process.env.CODECAST_MANAGED_SESSION || undefined;
@@ -14095,7 +14088,7 @@ roleGroup
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (handle: string, options: any) => {
-    const ws = await sessionWorkspace(options.team);
+    const ws = await (options.merge !== undefined || options.set ? writeWorkspace : sessionWorkspace)(options.team);
     const target = await resolveOrgTarget(handle, ws);
     if (target.kind !== "role") { console.error(`"${handle}" is a person, not a role.`); process.exit(1); }
     const from_session = process.env.CODECAST_SESSION_ID || process.env.CODECAST_MANAGED_SESSION || undefined;
@@ -14152,8 +14145,9 @@ function toldSuffix(told: { sessions?: number; roles?: number } | null | undefin
   return parts.length ? `${c.dim}; ${parts.join(", ")}${c.reset}` : "";
 }
 
-async function resolveRoleId(ref: string, team?: string): Promise<string> {
-  const ws = await sessionWorkspace(team);
+/** A role by handle in the workspace the command changes (or, with `read`, reads). */
+async function resolveRoleId(ref: string, team?: string, read = false): Promise<string> {
+  const ws = await (read ? sessionWorkspace : writeWorkspace)(team);
   const target = await resolveOrgTarget(ref, ws);
   if (target.kind !== "role") { console.error(`"${ref}" is a person, not a role.`); process.exit(1); }
   return target.role_id;
@@ -14224,7 +14218,7 @@ roleGroup
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (name: string, options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const reports_to = options.reportsTo ? await resolveOrgTarget(options.reportsTo, ws) : undefined;
     const project_ids = await Promise.all((options.project as string[]).map((r) => resolveProjectId(r)));
     const plan_ids = await Promise.all((options.plan as string[]).map((r) => resolvePlanId(r)));
@@ -14298,7 +14292,7 @@ roleGroup
   .option("--team <name|id>", "Team workspace")
   .option("--json", "Machine-readable output")
   .action(async (handle: string, options: any) => {
-    const role_id = await resolveRoleId(handle, options.team);
+    const role_id = await resolveRoleId(handle, options.team, true);
     const brief = await cliPost("/cli/brief/get", { role_id });
     if (!brief) { console.error("Role not found"); process.exit(1); }
     if (options.json) { console.log(JSON.stringify(brief, null, 2)); return; }
@@ -14548,7 +14542,7 @@ roleGroup
   .option("--team <name|id>", "Team workspace")
   .option("--json", "Machine-readable output")
   .action(async (handle: string, options: any) => {
-    const ws = await sessionWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const role_id = await resolveRoleId(handle, options.team);
     const people = async (refs: string[] | undefined): Promise<string[]> => {
       const out: string[] = [];
@@ -14599,7 +14593,7 @@ const briefCmd = program
   .option("--json", "Machine-readable output")
   .action(async (handle: string | undefined, options: any) => {
     let role_id: string;
-    if (handle) role_id = await resolveRoleId(handle, options.team);
+    if (handle) role_id = await resolveRoleId(handle, options.team, true);
     else {
       const self = await ownRole();
       if (!self) { console.error("Not inside a role's session: pass a handle (cast brief @handle)"); process.exit(1); }
@@ -14856,7 +14850,7 @@ org
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (ref: string, options: any) => {
-    const ws = await sessionWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     if (ws.kind !== "team") { console.error("Profiles belong to a team's members. Name the team: --team <name>"); process.exit(1); }
     const target = await resolveOrgTarget(ref, ws);
     if (target.kind !== "user") { console.error(`${ref} is a role. A role's charter: cast org show ${ref}`); process.exit(1); }
@@ -14886,7 +14880,7 @@ org
   .option("--charter <text>", stdinText("One or two sentences on what the role owns"))
   .option("--json", "Machine-readable output")
   .action(async (name: string, options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const reports_to = options.reportsTo ? await resolveOrgTarget(options.reportsTo, ws) : undefined;
     const role = await cliPost("/cli/org/create", { ...workspaceArgs(ws), name, handle: options.handle, reports_to, charter: options.charter, from_session: callingSession() });
     if (options.json) { console.log(JSON.stringify(role, null, 2)); return; }
@@ -14902,7 +14896,7 @@ org
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (subject: string, options: any) => {
-    const ws = await sessionWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const isOrg = /^or-\d+$/.test(subject) || subject.startsWith("@") || subject === "me";
     const from_session = callingSession();
     const who = isOrg ? await resolveOrgTarget(subject, ws) : null;
@@ -14928,7 +14922,7 @@ org
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (ref: string, options: any) => {
-    const ws = await sessionWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const target = await resolveOrgTarget(ref, ws);
     if (target.kind !== "role") { console.error(`"${ref}" is a person, not a role.`); process.exit(1); }
     const result = await cliPost("/cli/org/retire", { role_id: target.role_id, standing_session: options.standing, from_session: callingSession() });
@@ -14945,7 +14939,7 @@ org
   .option("-y, --yes", "Skip the confirmation")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const body = { ...workspaceArgs(ws), from_session: callingSession() };
     const preview = await cliPost("/cli/org/reset", { ...body, dry_run: true });
     const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -15001,7 +14995,7 @@ org
 // health (docs/architecture/org-init.md, org-staffing.md): the analyzer
 // prompt and the apply walk live in orgInitRun.ts, registered by orgInit.ts;
 // they attach to the org group above.
-const orgDeps = { cliPost, readWorkspace: sessionWorkspace, workspaceArgs, workspaceLabel, webUrl: () => readConfig()?.web_url || WEB_URL, callingSession, realCwd: getRealCwd };
+const orgDeps = { cliPost, readWorkspace: sessionWorkspace, writeWorkspace: (team?: string) => writeWorkspace(team), workspaceArgs, workspaceLabel, webUrl: () => readConfig()?.web_url || WEB_URL, callingSession, realCwd: getRealCwd };
 registerOrgInitCommands(program, orgDeps);
 registerOrgTemplateCommands(program, orgDeps);
 registerOrgRoleOpsCommands(program, { ...orgDeps, resolveRoleId });
@@ -15085,7 +15079,7 @@ chat
     // A WRITE resolves its workspace here and sends it explicitly. Letting the
     // server fall back to users.active_team_id is how `cast chat new` once put
     // a channel in team Union while the shell context said codecast.
-    const ws = await sessionWriteWorkspace(options.team, { teamRequired: true });
+    const ws = await writeWorkspace(options.team, { teamRequired: true });
     const result = await cliPost("/cli/chat/create-channel", {
       ...workspaceArgs(ws), name, topic: options.topic,
       ...(options.community ? { kind: "community" } : options.private ? { kind: "private" } : {}),
@@ -15486,9 +15480,10 @@ const SLACK_DIRECTION_ARROW: Record<string, string> = {
   both: "⇄", slack_to_codecast: "←", codecast_to_slack: "→",
 };
 
-// Slack is a team feature: every verb here, read or write, names a real team.
-async function slackWorkspace(options: any): Promise<Workspace> {
-  const ws = await writeWorkspace(options.team, { teamRequired: true });
+// Slack is a team feature: a verb that changes something names a real team, and
+// one that only lists (`read`) takes the team every chat list does.
+async function slackWorkspace(options: any, read = false): Promise<Workspace> {
+  const ws = read ? await chatReadWorkspace(options.team) : await writeWorkspace(options.team, { teamRequired: true });
   await requireWorkspaceFeature(ws, "chat");
   return ws;
 }
@@ -15535,10 +15530,10 @@ function slackPairLabel(chatName: string, link: any): string {
 chatSlack
   .command("ls", { isDefault: true })
   .description("The team's Slack connection and every mirrored channel pair")
-  .option("--team <name|id>", "Team to show (default: your active team)")
+  .option("--team <name|id>", "Team to show (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const status = await slackStatus(ws);
     if (options.json) {
       console.log(JSON.stringify(status, null, 2));
@@ -15578,10 +15573,10 @@ chatSlack
 chatSlack
   .command("channels")
   .description("Slack channels the app can see, and which ones are already mirrored")
-  .option("--team <name|id>", "Team whose Slack to list (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to list (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const result = await cliPost("/cli/chat/slack/channels", workspaceArgs(ws));
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
@@ -15604,7 +15599,7 @@ chatSlack
   .description("Mirror a chat channel with a Slack channel")
   .argument("<chat-channel>", "Codecast channel: #name or id")
   .argument("<slack-channel>", "Slack channel: #name or id (C…)")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--backfill <window>", "Pull Slack history in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "none")
   .option("--no-threads", "Roots only, no thread replies")
@@ -15671,7 +15666,7 @@ chatSlack
   .command("add")
   .description("Bring Slack channels into codecast as mirrored channels of the same name")
   .argument("<slack-channel...>", "Slack channels: #name or id (C…), one or more")
-  .option("--team <name|id>", "Team the new channels belong to (default: your active team)")
+  .option("--team <name|id>", "Team the new channels belong to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--history <window>", "Slack history to bring in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "30d")
   .option("--json", "Machine-readable output")
@@ -15725,7 +15720,7 @@ chatSlack
   .command("set")
   .description("Change a mirror's controls (which lines cross, direction) or run its history import again")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack")
   .option("--threads", "Mirror thread replies")
   .option("--no-threads", "Roots only")
@@ -15786,10 +15781,10 @@ chatSlack
 chatSlack
   .command("people")
   .description("People seen in the mirrored Slack channels and which teammate each one is")
-  .option("--team <name|id>", "Team whose Slack to read (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to read (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await slackWorkspace(options);
+    const ws = await slackWorkspace(options, true);
     const result = await cliPost("/cli/chat/slack/people", workspaceArgs(ws));
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
@@ -15813,7 +15808,7 @@ chatSlack
   .description("Say who a Slack person is: a teammate, or 'none' to keep their Slack name")
   .argument("<slack-user>", "Slack person: @handle, name, or id (U…)")
   .argument("<teammate>", "Teammate: @handle, name, email, or 'none'")
-  .option("--team <name|id>", "Team whose Slack to change (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to change (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (slackRef: string, teammateRef: string, options: any) => {
     const ws = await slackWorkspace(options);
@@ -15867,7 +15862,7 @@ chatSlack
   .command("dms")
   .description("Bring your Slack direct messages into codecast (on) or stop (off)")
   .argument("<on|off>", "on or off")
-  .option("--team <name|id>", "Team whose Slack you connected (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack you connected (default: this session's team; a personal session must name one; else your active team)")
   .option("--history <window>", "History to bring in when turning on: none, 1d, 7d, 30d, 90d, all", "30d")
   .option("--json", "Machine-readable output")
   .action(async (state: string, options: any) => {
@@ -15910,7 +15905,7 @@ chatSlack
   .command("pause")
   .description("Stop mirroring a channel pair without removing the link")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, true);
@@ -15920,7 +15915,7 @@ chatSlack
   .command("resume")
   .description("Resume a paused channel pair (also clears its last error)")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, false);
@@ -15930,7 +15925,7 @@ chatSlack
   .command("unlink")
   .description("Remove a channel's Slack mirror")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's team; a personal session must name one; else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     const ws = await slackWorkspace(options);
@@ -16999,17 +16994,6 @@ async function requireOrgFeatureHook(_group: Command, actionCommand: Command): P
 
 /** Workspace for an org, role or anchor read: --team, else the calling session's own workspace (its team, or personal), else the pointer (sessionTeamStamp). */
 async function sessionWorkspace(team?: string) { return readWorkspace(team, team ? null : await sessionTeamStamp(tryCliPost, callingSession())); }
-/** The same default for a create or reset. A personal session creates in personal, and a team-only create there names no team. */
-async function sessionWriteWorkspace(team?: string, opts: { teamRequired?: boolean } = {}): Promise<Workspace> {
-  if (team) return writeWorkspace(team, opts);
-  const ws = await sessionWorkspace();
-  if (ws.kind === "team") return writeWorkspace(ws.teamId, opts);
-  if (opts.teamRequired) {
-    console.error(noTeamMessage(await workspaceRoster()));
-    process.exit(1);
-  }
-  return ws;
-}
 /** Workspace for a chat read that names no room (channels, search). A personal session's workspace has no chat, so there it reads the pointer's team. */
 async function chatReadWorkspace(team?: string) {
   const stamp = team ? null : await sessionTeamStamp(tryCliPost, callingSession());
@@ -17063,14 +17047,12 @@ async function requireWorkspaceFeature(ws: Workspace, key: TeamFeatureKey): Prom
   process.exit(1);
 }
 
-/** Workspace for a WRITE. Exits with the list of real teams rather than
- *  letting the server guess where a created row belongs. */
-async function writeWorkspace(
-  explicitTeam?: string,
-  opts: { teamRequired?: boolean } = {},
-): Promise<Workspace> {
+/** Workspace for a WRITE: --team, else the calling session's own (writeWorkspace.ts), else at a person's shell the
+ *  pointer. Exits with the list of real teams rather than letting the server guess where a created row belongs. */
+async function writeWorkspace(explicitTeam?: string, opts: { teamRequired?: boolean } = {}): Promise<Workspace> {
+  const sessionStamp = explicitTeam ? undefined : await (await import("./writeWorkspace.js")).writerStamp(tryCliPost, callingSession(), () => !!findAgentAncestor());
   try {
-    return resolveWorkspaceForWrite(await workspaceRoster(), explicitTeam, opts);
+    return resolveWorkspaceForWrite(await workspaceRoster(), explicitTeam, { ...opts, sessionStamp });
   } catch (e) {
     if (e instanceof WorkspaceUnresolved) {
       console.error(e.message);
@@ -19264,7 +19246,7 @@ initiativeCmd
   .option("--milestone <title[=YYYY-MM-DD]>", "A step on the way, with the day it is due (repeatable): \"Private beta open=2026-11-01\"", collectRepeatable)
   .option("--source <ref>", "Where the goal was stated (repeatable): call:<id>#<line>, chat:<id>, doc:<id>, a session short id with an optional :line, ct-N, pl-N, a link, or the words said", collectRepeatable)
   .option("--labels <labels>", "Comma-separated labels")
-  .option("--team <name|id|personal>", "Workspace to create in (default: the active team)")
+  .option("--team <name|id|personal>", "Workspace to create in (default: this session's own, else the active team)")
   .action(async (title: string, options: any) => {
     // Read every argument before the workspace is resolved, so a mistyped one costs no call.
     const milestones = options.milestone?.map((m: string) => initiativeArg(readMilestoneArg(m)));
@@ -23017,7 +22999,7 @@ workflow
   .command("push [file]")
   .description("Push a workflow to the web UI")
   .option("--publish", "Publish it to a workspace's pool of flows (cast flow publish runs this)")
-  .option("--team <name>", "With --publish: the team whose pool it joins (default: your active team; personal keeps it yours)")
+  .option("--team <name>", "With --publish: the team whose pool it joins (default: this session's own, else your active team; personal keeps it yours)")
   .action(async (file: string | undefined, options: { publish?: boolean; team?: string }) => {
     const path = await import("path");
     const fs = await import("fs");
