@@ -1,13 +1,13 @@
-// The ledger behind noMemory.words.guard.test.ts: how many places in each convex module read a session's words straight off
-// a row (title, subtitle, idle_summary, thread_state, first_prompt and the headline of an insight, by the names the code gives a session). The
-// way a session's words reach an agent is `wordOf` (lib/searchSelf.ts); a direct read is allowed only where it is counted
-// here, and a new one fails the guard until a person says which of the two lists it belongs to and why.
+// The ledger behind noMemory.words.guard.test.ts: how many places in each convex module a /cli route reaches read a session's
+// words straight off a row (title, subtitle, idle_summary, thread_state, first_prompt and the headline of an insight, by the
+// names the code gives a session). The way a session's words reach an agent is `wordOf` (lib/searchSelf.ts). A direct read is
+// allowed only where it is counted here, and a new one fails the guard until a person has looked at where its answer goes.
 //
-// INSIDE: modules a /cli route reaches (the route's file names the module through `api.` or `internal.`, directly or through
-// the modules it imports and names in turn). A read here may end in an answer. It is counted, not traced: the route's own
-// answer is what noMemory.openRoutes.test.ts, noMemory.titles.test.ts and the per-route tests look at. The guard does trace
-// the functions a route calls itself (see the test): those must be behind MEMORY_ROUTES.
-export const READS_INSIDE: Record<string, number> = {
+// "Reaches": the route's file names the module through `api.` or `internal.`, or a module it reaches imports or names it. A
+// read here may end in an answer. It is counted, not traced: the route's own answer is what noMemory.openRoutes.test.ts,
+// noMemory.titles.test.ts and the per-route tests look at. The guard does trace the functions a route calls itself (see the
+// test): those must be behind MEMORY_ROUTES.
+export const SESSION_WORD_READS: Record<string, number> = {
   "accountSwitch": 2,
   "agentTasks": 6,
   "artifacts": 4,
@@ -44,6 +44,7 @@ export const READS_INSIDE: Record<string, number> = {
   "lib/decisionOrigin": 3,
   "lib/decisionRing": 1,
   "lib/folderMove": 1,
+  "lib/forkedFromDetails": 1,
   "lib/liveActivitySessions": 5,
   "lib/liveArtifactAccess": 1,
   "lib/orgSessionFiling": 2,
@@ -121,35 +122,4 @@ export const READS_INSIDE: Record<string, number> = {
   "users": 8,
   "userSends": 6,
   "workQueue": 1,
-};
-
-// OUTSIDE: modules no /cli route reaches by that closure (backfills, schema, the classifier, the web's own queries). A read here
-// reaches a person in the app, or a model, never an agent's answer. The guard fails when one of these becomes reachable.
-export const READS_OUTSIDE: Record<string, number> = {
-  "artifactsHttp": 2,
-  "debugTmp": 3,
-  "deployRefs": 3,
-  "forkHandoffRepair": 1,
-  "lib/castPlayer": 7,
-  "lib/sessionCard": 4,
-  "mcpTools": 2,
-  "migrationFolderHeld": 1,
-  "migrations": 1,
-  "modelOutageBackfill": 4,
-  "priorityClassifier": 7,
-  "priorityClassifierEval": 3,
-  "priorityPassEval": 1,
-  "prioritySessionTitleBackfill": 3,
-  "prioritySessionUnstash": 1,
-  "priorityShips": 1,
-  "schema": 4,
-  "sendBackfill": 3,
-  "sessionAgents": 1,
-  "sessionGuests": 1,
-  "sessionIcons": 2,
-  "sessionIndex": 3,
-  "sessionRecaps": 3,
-  "sessionThreads": 1,
-  "sheetQueries": 1,
-  "taskCommentRepair": 1,
 };

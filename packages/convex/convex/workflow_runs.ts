@@ -63,7 +63,7 @@ import { workspaceOfArgs } from "./lib/workspaceArg";
 import { checkVerdictOf, shipTrackOf } from "./lib/shipTrack";
 import { followUpFailure, prUnseen, type WithScheduler } from "./flowStops";
 import { runRepository } from "./runRepository";
-import { noMemoryFor } from "./lib/sessionStarts";
+import { noMemoryFor, startedInRun } from "./lib/sessionStarts";
 
 export { withAgentSessions };
 
@@ -1339,13 +1339,13 @@ export const updateProgress = mutation({
         .query("conversations")
         .withIndex("by_session_id", (q) => q.eq("session_id", sessionId))
         .first();
-      if (conv) {
+      if (conv && conv.user_id === auth.userId) {
         const isFirst = !run.primary_session_id;
         await ctx.db.patch(conv._id, {
           workflow_run_id: args.run_id,
           is_workflow_sub: !isFirst,
-          // A station takes the flag of the run it works in (lib/noMemory.ts): the run's primary, else the session that started it.
-          ...(await noMemoryFor(ctx, undefined, run.primary_conversation_id, run.spawner_conversation_id)),
+          // A station the run started takes the flag of the run (lib/noMemory.ts): the run's primary, else the session that started it.
+          ...(startedInRun(conv, run) ? await noMemoryFor(ctx, undefined, run.primary_conversation_id, run.spawner_conversation_id) : {}),
         });
         if (isFirst) {
           await ctx.db.patch(args.run_id, {

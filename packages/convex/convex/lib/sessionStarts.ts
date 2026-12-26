@@ -123,6 +123,11 @@ export async function noMemoryFor(ctx: { db: any }, requested: boolean | undefin
   return {};
 }
 
+/** Whether a session reported to a workflow run as a station can have been started by it: the same person's, and born after the run. An older one was only handed work, so the run's flag is not its own. */
+export function startedInRun(conv: Pick<Doc<"conversations">, "user_id" | "_creationTime">, run: Pick<Doc<"workflow_runs">, "user_id" | "_creationTime">): boolean {
+  return conv.user_id === run.user_id && conv._creationTime >= run._creationTime;
+}
+
 // A session that gets the flag after it has children (a parent linked later, a
 // spawner or a plan handoff learned late) hands it down to everything started
 // below it: its children, the sessions it spawned or was forked into, and the

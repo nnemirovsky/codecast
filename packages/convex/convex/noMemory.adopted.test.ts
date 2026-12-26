@@ -53,6 +53,25 @@ describe("adopting a session under another opens no read", () => {
     expect(read.body.error).toBe(NO_MEMORY_CALLER_REFUSAL);
   });
 
+  test("an ordinary session a person drags under one without memory keeps its own reads", async () => {
+    const w = await onTeam();
+    await w.conv({ title: "Started by other", session_id: "sess-mine", spawned_by_conversation_id: w.other });
+    expect((await adopt(w, "sess-other", "sess-quiet")).status).toBe(200);
+    for (const session of ["sess-other", "sess-mine"]) expect((await w.call("/cli/read", { conversation_id: session }, "sess-other")).status, session).toBe(200);
+    expect((await w.call("/cli/search", { query: "anything" }, "sess-other")).status).toBe(200);
+    // The one it was dragged under stays closed to it.
+    expect((await w.call("/cli/read", { conversation_id: "sess-quiet" }, "sess-other")).body.error).toBe(NO_MEMORY_TARGET_REFUSAL);
+  });
+
+  test("a session still reads what it started after a person drags that away", async () => {
+    const w = await onTeam();
+    const mine = await w.conv({ title: "Started quiet", session_id: "sess-mine", spawned_by_conversation_id: w.quiet, no_memory: true });
+    await w.t.run(async (ctx: any) => ctx.db.patch(mine, { team_id: (await ctx.db.get(w.quiet)).team_id }));
+    expect((await adopt(w, "sess-mine", "sess-other")).status).toBe(200);
+    expect((await w.call("/cli/read", { conversation_id: "sess-mine" }, "sess-quiet")).status).toBe(200);
+    expect((await w.call("/cli/read", { conversation_id: "sess-mine" }, "sess-other")).body.error).toBe(NO_MEMORY_TARGET_REFUSAL);
+  });
+
   test("what was started under an adopted session is not a start of its new parent, but the parent's own children still are", async () => {
     const w = await onTeam();
     await w.conv({ title: "Started here", session_id: "sess-child", parent_conversation_id: w.quiet, no_memory: true });
