@@ -5,8 +5,9 @@
 // calling session so the audit trail says which agent used what.
 //
 // Routes: /cli/vault/* in http.ts (convex/secrets.ts). Writes name their
-// workspace (--team, the repo profile's, else the active team, else
-// personal); the server refuses a write that names none.
+// workspace (--team, else inside a session its own, else at a person's shell
+// the repo profile's, the active team or personal: writeWorkspace.ts); the
+// server refuses a write that names none.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Option, type Command } from "commander";

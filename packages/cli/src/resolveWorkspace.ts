@@ -165,12 +165,12 @@ export function resolveWorkspaceForWrite(
       if (opts.teamRequired) throw new WorkspaceUnresolved(noTeamMessage(roster));
       return { kind: "personal" };
     }
-    throw new WorkspaceUnresolved(unknownTeamMessage(roster, explicitTeam));
+    throw new WorkspaceUnresolved(unknownTeamMessage(roster, explicitTeam, opts.teamRequired));
   }
   if (opts.sessionStamp !== undefined) {
     const hit = roster.teams.find((t) => `team:${t._id}` === opts.sessionStamp);
     if (hit) return { kind: "team", teamId: hit._id, name: hit.name };
-    if (opts.sessionStamp !== "personal") throw new WorkspaceUnresolved(sessionUnreadMessage(roster));
+    if (opts.sessionStamp !== "personal") throw new WorkspaceUnresolved(sessionUnreadMessage(roster, opts.teamRequired));
     if (opts.teamRequired) throw new WorkspaceUnresolved(noTeamMessage(roster));
     return { kind: "personal" };
   }
@@ -206,16 +206,19 @@ export async function teamIdForFlag(
   throw new WorkspaceUnresolved(`No team matching "${wanted}". Your teams:\n${teamList(roster)}`);
 }
 
-export function unknownTeamMessage(roster: WorkspaceRoster, wanted: string): string {
-  return `No team matching "${wanted}". Your teams:\n${teamList(roster)}\n  personal  your own workspace`;
+/** The choices a refusal lists: personal is one only where the command can write there. */
+const choices = (roster: WorkspaceRoster, teamRequired?: boolean) => `${teamList(roster)}${teamRequired ? "" : "\n  personal  your own workspace"}`;
+
+export function unknownTeamMessage(roster: WorkspaceRoster, wanted: string, teamRequired?: boolean): string {
+  return `No team matching "${wanted}". Your teams:\n${choices(roster, teamRequired)}`;
 }
 
 export function noTeamMessage(roster: WorkspaceRoster): string {
   return `This command writes to a team, and none is named. Pass --team <name|id>:\n${teamList(roster)}`;
 }
 
-export function sessionUnreadMessage(roster: WorkspaceRoster): string {
-  return `Nothing was saved: the workspace this session belongs to could not be read. Pass --team <name|id>:\n${teamList(roster)}\n  personal  your own workspace`;
+export function sessionUnreadMessage(roster: WorkspaceRoster, teamRequired?: boolean): string {
+  return `Nothing was saved: the workspace this session belongs to could not be read. Pass --team <name|id>:\n${choices(roster, teamRequired)}`;
 }
 
 export function stalePointerMessage(roster: WorkspaceRoster): string {

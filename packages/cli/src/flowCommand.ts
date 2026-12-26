@@ -48,8 +48,9 @@ export interface FlowDeps {
   readWorkspace: (team?: string) => Promise<Workspace>;
   /** The workspace this directory's flows are read from when no team is named (directoryTeam.ts). */
   directoryWorkspace: (subjects?: () => Promise<ReadonlyArray<string>>) => Promise<import("./directoryTeam.js").DirectoryWorkspace>;
-  /** The workspace a write names outright (a team, or it stops with why). */
-  writeWorkspace: (team?: string) => Promise<Workspace>;
+  /** The workspace a write names outright: the team given, else the calling session's own. It stops with why when there
+   *  is none, and when that is personal unless `teamRequired` is false. */
+  writeWorkspace: (team?: string, opts?: { teamRequired?: boolean }) => Promise<Workspace>;
   /** Stops with the team feature's own words unless Flows is on for the workspace (the team given, else this shell's).
    *  The commands that start work call it; reading and a run already going are left alone. */
   /** Stops the command, saying why, when Flows is off in this workspace. */
@@ -281,9 +282,12 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
   flow
     .command("publish <flow>")
     .description("Publish a repo flow to the team's pool, where every member sees and runs it (cast flow ls, the Flows page)")
-    .option("--team <name>", "The team whose pool it joins (default: your active team; personal keeps it yours)")
+    .option("--team <name>", "The team whose pool it joins (default: this session's own, else your active team; personal keeps it yours)")
     .action(async (slug: string, opts: { team?: string }) => {
-      await deps.requireFlows(await deps.readWorkspace(opts.team));
+      // Resolved once and named to the push below, so the workspace checked is the one written to.
+      const ws = await deps.writeWorkspace(opts.team, { teamRequired: false });
+      const team = ws.kind === "team" ? ws.teamId : "personal";
+      await deps.requireFlows(ws);
       const found = await findFlow(slug, deps);
       if (!found.file) { console.error(`${found.slug} ships with codecast; it is in every pool already`); process.exit(1); }
       if (found.where === "team" || found.where === "pushed") {
@@ -295,8 +299,8 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
         process.exit(1);
       }
       if (found.errors.length) { for (const e of found.errors) console.error(`✗ ${e}`); process.exit(1); }
-      const pool = await fetchPool(deps, poolWorkspace(deps, opts.team)).then((p) => p.flows, () => []);
-      const r = await cast(["workflow", "push", found.file, "--publish", ...(opts.team ? ["--team", opts.team] : [])], deps.realCwd());
+      const pool = await fetchPool(deps, poolWorkspace(deps, team)).then((p) => p.flows, () => []);
+      const r = await cast(["workflow", "push", found.file, "--publish", "--team", team], deps.realCwd());
       if (r.code !== 0) { console.error((r.err || r.out).trim()); process.exit(1); }
       const { flowPathWords } = await import("@codecast/shared/contracts/flowPool");
       console.log(`✓ ${found.label} published: ${flowPathWords(found).path}`);
@@ -675,7 +679,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     .command("hold <until> <why>")
     .description("Hold a live flow's new runs until a time (90m, 6h, 2d or a date and time, at most 48h): a second hold keeps the later end; cast flow unhold clears it")
     .option("--flow <flow>", "The live flow (default: the team's one)")
-    .option("--team <name>", "The team whose live flow it is (default: the workspace this directory reads)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
     .option("--json", "Print the hold as JSON")
     .action(async (until: string, why: string, opts: { flow?: string; team?: string; json?: boolean }) => {
       const at = holdUntil(until);
@@ -692,7 +696,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
   flow
     .command("unhold [flow]")
     .description("Clear a live flow's hold: its queue starts runs again (a team admin's act)")
-    .option("--team <name>", "The team whose live flow it is (default: the workspace this directory reads)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
     .option("--json", "Print the live flow as JSON")
     .action(async (name: string | undefined, opts: { team?: string; json?: boolean }) => {
       const ws = await deps.writeWorkspace(opts.team);
@@ -710,7 +714,7 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     .option("--findings <n>", "The findings that run a problem whatever it scored")
     .option("--quiet-days <n>", "Days a problem under the bar waits for another finding before it closes", "14")
     .option("--off", "Take the bar off: every problem runs, in score order")
-    .option("--team <name>", "The team whose live flow it is (default: the workspace this directory reads)")
+    .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
     .option("--json", "Print the result as JSON")
     .action(async (name: string | undefined, opts: { score?: string; findings?: string; quietDays: string; off?: boolean; team?: string; json?: boolean }) => {
       const num = (v: string | undefined) => (v === undefined ? NaN : Number(v));
@@ -727,12 +731,12 @@ export function registerFlowCommands(program: Command, deps: FlowDeps): Command 
     flow
       .command(`${on ? "on" : "off"} [flow]`)
       .description(on ? "Switch a live flow on: its queue starts problems by itself (a team admin's switch)" : "Switch a live flow off: nothing starts from its queue until it is on again (a team admin's switch)")
-      .option("--team <name>", "The team whose live flow it is (default: the workspace this directory reads)")
+      .option("--team <name>", "The team whose live flow it is (default: this session's own, else your active team)")
       .option("--json", "Print the live flow as JSON")
       .action(async (name: string | undefined, opts: { team?: string; json?: boolean }) => {
         // A switch is a write: it names its team outright, and the server decides who may turn it.
-        if (on) await deps.requireFlows(await deps.readWorkspace(opts.team));
         const ws = await deps.writeWorkspace(opts.team);
+        if (on) await deps.requireFlows(ws);
         const l: LiveFlow | null = await deps.cliPost(`/cli/flow/live/${on ? "on" : "off"}`, { ...(ws.kind === "team" ? { team_id: ws.teamId } : {}), ...(name ? { flow: name } : {}), from_session: deps.callingSession() });
         if (opts.json) { console.log(JSON.stringify(l, null, 2)); return; }
         if (!l) { console.error("No live flow to switch"); process.exit(1); }

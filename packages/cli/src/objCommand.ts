@@ -7,7 +7,6 @@ import { apiPost, type PublishDeps } from "./castApi.js";
 import { commandGroup } from "./commandGroupLookup.js";
 import { OBJECT_SHORT_ID_RE, objectStatusIsDone, type ModObjectKind } from "@codecast/shared/contracts/mods";
 import { webBaseUrl } from "./config/readLocalConfig.js";
-import type { Workspace } from "./resolveWorkspace.js";
 import type { WriteDeps } from "./writeWorkspace.js";
 
 function fail(message: string): never {
@@ -79,18 +78,12 @@ function line(o: any, kind?: ModObjectKind): string {
  */
 async function scope(deps: WriteDeps, team: string | undefined, write: boolean): Promise<{ team_id?: string; personal?: boolean }> {
   try {
-    const ws = write ? (await (await import("./writeWorkspace.js")).workspaceForWrite(deps, team)).ws : await readScope(deps, team);
+    const { workspaceForRead, workspaceForWrite } = await import("./writeWorkspace.js");
+    const ws = write ? (await workspaceForWrite(deps, team)).ws : await workspaceForRead(deps, team, deps.flow?.callingSession());
     return ws.kind === "team" ? { team_id: ws.teamId } : { personal: true };
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));
   }
-}
-
-async function readScope(deps: WriteDeps, team: string | undefined): Promise<Workspace> {
-  const { loadWorkspaceRoster, resolveWorkspaceForRead, sessionTeamStamp } = await import("./resolveWorkspace.js");
-  const roster = await loadWorkspaceRoster(async () => await apiPost(deps, "/cli/teams", {}, { read: true }));
-  const stamp = team ? null : await sessionTeamStamp((route, body) => apiPost(deps, route, body, { read: true, exitOnError: false }), deps.flow?.callingSession());
-  return resolveWorkspaceForRead(roster, team, stamp);
 }
 
 export function registerObjCommand(program: Command, deps: PublishDeps): void {

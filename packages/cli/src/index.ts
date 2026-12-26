@@ -2989,7 +2989,7 @@ function groupDeps(): GroupDeps {
     flow: {
       cliPost, callingSession, unnamedAgent: () => !!findAgentAncestor(), subjectSession, realCwd: getRealCwd, pulseSession: detectCurrentSessionId,
       // Where a flow command reads (the team named, else the one this shell reads) and where a switch writes.
-      readWorkspace, writeWorkspace: (team?: string) => writeWorkspace(team, { teamRequired: true }),
+      readWorkspace, writeWorkspace: (team, opts) => writeWorkspace(team, { teamRequired: true, ...opts }),
       directoryWorkspace: async (subjects) => {
         const { directoryWorkspace, checkoutLocation } = await import("./directoryTeam.js");
         const cwd = getRealCwd();
@@ -14223,7 +14223,7 @@ roleGroup
   .option("--team <name|id>", "Team workspace (default: this session's own, personal included, else the active workspace)")
   .option("--json", "Machine-readable output")
   .action(async (name: string, options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const reports_to = options.reportsTo ? await resolveOrgTarget(options.reportsTo, ws) : undefined;
     const project_ids = await Promise.all((options.project as string[]).map((r) => resolveProjectId(r)));
     const plan_ids = await Promise.all((options.plan as string[]).map((r) => resolvePlanId(r)));
@@ -14885,7 +14885,7 @@ org
   .option("--charter <text>", stdinText("One or two sentences on what the role owns"))
   .option("--json", "Machine-readable output")
   .action(async (name: string, options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const reports_to = options.reportsTo ? await resolveOrgTarget(options.reportsTo, ws) : undefined;
     const role = await cliPost("/cli/org/create", { ...workspaceArgs(ws), name, handle: options.handle, reports_to, charter: options.charter, from_session: callingSession() });
     if (options.json) { console.log(JSON.stringify(role, null, 2)); return; }
@@ -14944,7 +14944,7 @@ org
   .option("-y, --yes", "Skip the confirmation")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const body = { ...workspaceArgs(ws), from_session: callingSession() };
     const preview = await cliPost("/cli/org/reset", { ...body, dry_run: true });
     const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -15084,7 +15084,7 @@ chat
     // A WRITE resolves its workspace here and sends it explicitly. Letting the
     // server fall back to users.active_team_id is how `cast chat new` once put
     // a channel in team Union while the shell context said codecast.
-    const ws = await sessionWriteWorkspace(options.team, { teamRequired: true });
+    const ws = await writeWorkspace(options.team, { teamRequired: true });
     const result = await cliPost("/cli/chat/create-channel", {
       ...workspaceArgs(ws), name, topic: options.topic,
       ...(options.community ? { kind: "community" } : options.private ? { kind: "private" } : {}),
@@ -15534,7 +15534,7 @@ function slackPairLabel(chatName: string, link: any): string {
 chatSlack
   .command("ls", { isDefault: true })
   .description("The team's Slack connection and every mirrored channel pair")
-  .option("--team <name|id>", "Team to show (default: your active team)")
+  .option("--team <name|id>", "Team to show (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
     const ws = await slackWorkspace(options);
@@ -15577,7 +15577,7 @@ chatSlack
 chatSlack
   .command("channels")
   .description("Slack channels the app can see, and which ones are already mirrored")
-  .option("--team <name|id>", "Team whose Slack to list (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to list (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
     const ws = await slackWorkspace(options);
@@ -15603,7 +15603,7 @@ chatSlack
   .description("Mirror a chat channel with a Slack channel")
   .argument("<chat-channel>", "Codecast channel: #name or id")
   .argument("<slack-channel>", "Slack channel: #name or id (C…)")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--backfill <window>", "Pull Slack history in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "none")
   .option("--no-threads", "Roots only, no thread replies")
@@ -15670,7 +15670,7 @@ chatSlack
   .command("add")
   .description("Bring Slack channels into codecast as mirrored channels of the same name")
   .argument("<slack-channel...>", "Slack channels: #name or id (C…), one or more")
-  .option("--team <name|id>", "Team the new channels belong to (default: your active team)")
+  .option("--team <name|id>", "Team the new channels belong to (default: this session's own, else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack", "both")
   .option("--history <window>", "Slack history to bring in: none, 1d, 7d, 30d, 90d, all (up to 25000 lines)", "30d")
   .option("--json", "Machine-readable output")
@@ -15724,7 +15724,7 @@ chatSlack
   .command("set")
   .description("Change a mirror's controls (which lines cross, direction) or run its history import again")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
   .option("--direction <dir>", "both, from-slack, or to-slack")
   .option("--threads", "Mirror thread replies")
   .option("--no-threads", "Roots only")
@@ -15785,7 +15785,7 @@ chatSlack
 chatSlack
   .command("people")
   .description("People seen in the mirrored Slack channels and which teammate each one is")
-  .option("--team <name|id>", "Team whose Slack to read (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to read (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (options: any) => {
     const ws = await slackWorkspace(options);
@@ -15812,7 +15812,7 @@ chatSlack
   .description("Say who a Slack person is: a teammate, or 'none' to keep their Slack name")
   .argument("<slack-user>", "Slack person: @handle, name, or id (U…)")
   .argument("<teammate>", "Teammate: @handle, name, email, or 'none'")
-  .option("--team <name|id>", "Team whose Slack to change (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack to change (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (slackRef: string, teammateRef: string, options: any) => {
     const ws = await slackWorkspace(options);
@@ -15866,7 +15866,7 @@ chatSlack
   .command("dms")
   .description("Bring your Slack direct messages into codecast (on) or stop (off)")
   .argument("<on|off>", "on or off")
-  .option("--team <name|id>", "Team whose Slack you connected (default: your active team)")
+  .option("--team <name|id>", "Team whose Slack you connected (default: this session's own, else your active team)")
   .option("--history <window>", "History to bring in when turning on: none, 1d, 7d, 30d, 90d, all", "30d")
   .option("--json", "Machine-readable output")
   .action(async (state: string, options: any) => {
@@ -15909,7 +15909,7 @@ chatSlack
   .command("pause")
   .description("Stop mirroring a channel pair without removing the link")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, true);
@@ -15919,7 +15919,7 @@ chatSlack
   .command("resume")
   .description("Resume a paused channel pair (also clears its last error)")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     await slackPauseAction(chatRef, options, false);
@@ -15929,7 +15929,7 @@ chatSlack
   .command("unlink")
   .description("Remove a channel's Slack mirror")
   .argument("<chat-channel>", "Codecast channel: #name or id")
-  .option("--team <name|id>", "Team the chat channel belongs to (default: your active team)")
+  .option("--team <name|id>", "Team the chat channel belongs to (default: this session's own, else your active team)")
   .option("--json", "Machine-readable output")
   .action(async (chatRef: string, options: any) => {
     const ws = await slackWorkspace(options);
@@ -16998,11 +16998,6 @@ async function requireOrgFeatureHook(_group: Command, actionCommand: Command): P
 
 /** Workspace for an org, role or anchor read: --team, else the calling session's own workspace (its team, or personal), else the pointer (sessionTeamStamp). */
 async function sessionWorkspace(team?: string) { return readWorkspace(team, team ? null : await sessionTeamStamp(tryCliPost, callingSession())); }
-/** Workspace for a create or reset: --team, else the calling session's own (writeWorkspace.ts), else at a person's shell the pointer. */
-async function sessionWriteWorkspace(team?: string, opts: { teamRequired?: boolean } = {}): Promise<Workspace> {
-  const sessionStamp = team ? undefined : await (await import("./writeWorkspace.js")).writerStamp(tryCliPost, callingSession(), () => !!findAgentAncestor());
-  return writeWorkspace(team, { ...opts, sessionStamp });
-}
 /** Workspace for a chat read that names no room (channels, search). A personal session's workspace has no chat, so there it reads the pointer's team. */
 async function chatReadWorkspace(team?: string) {
   const stamp = team ? null : await sessionTeamStamp(tryCliPost, callingSession());
@@ -17056,14 +17051,12 @@ async function requireWorkspaceFeature(ws: Workspace, key: TeamFeatureKey): Prom
   process.exit(1);
 }
 
-/** Workspace for a WRITE. Exits with the list of real teams rather than
- *  letting the server guess where a created row belongs. */
-async function writeWorkspace(
-  explicitTeam?: string,
-  opts: { teamRequired?: boolean; sessionStamp?: string | null } = {},
-): Promise<Workspace> {
+/** Workspace for a WRITE: --team, else the calling session's own (writeWorkspace.ts), else at a person's shell the
+ *  pointer. Exits with the list of real teams rather than letting the server guess where a created row belongs. */
+async function writeWorkspace(explicitTeam?: string, opts: { teamRequired?: boolean } = {}): Promise<Workspace> {
+  const sessionStamp = explicitTeam ? undefined : await (await import("./writeWorkspace.js")).writerStamp(tryCliPost, callingSession(), () => !!findAgentAncestor());
   try {
-    return resolveWorkspaceForWrite(await workspaceRoster(), explicitTeam, opts);
+    return resolveWorkspaceForWrite(await workspaceRoster(), explicitTeam, { ...opts, sessionStamp });
   } catch (e) {
     if (e instanceof WorkspaceUnresolved) {
       console.error(e.message);
@@ -19262,7 +19255,7 @@ initiativeCmd
     // Read every argument before the workspace is resolved, so a mistyped one costs no call.
     const milestones = options.milestone?.map((m: string) => initiativeArg(readMilestoneArg(m)));
     const sources = options.source?.map(initiativeSourceArg);
-    const ws = await sessionWriteWorkspace(options.team);
+    const ws = await writeWorkspace(options.team);
     const body: Record<string, any> = { title, ...workspaceScope(ws) };
     if (options.metric) body.metrics = initiativeMetricsArg(options.metric);
     if (options.why) body.why = options.why;
@@ -23010,7 +23003,7 @@ workflow
   .command("push [file]")
   .description("Push a workflow to the web UI")
   .option("--publish", "Publish it to a workspace's pool of flows (cast flow publish runs this)")
-  .option("--team <name>", "With --publish: the team whose pool it joins (default: your active team; personal keeps it yours)")
+  .option("--team <name>", "With --publish: the team whose pool it joins (default: this session's own, else your active team; personal keeps it yours)")
   .action(async (file: string | undefined, options: { publish?: boolean; team?: string }) => {
     const path = await import("path");
     const fs = await import("fs");
@@ -23039,7 +23032,7 @@ workflow
 
     const { graph, slug, origin, body } = await (await import("./workflow/filePush.js")).filePushBody(filePath, deviceId());
     // A write names its workspace outright, so the flow never lands in a pool nobody was looking at.
-    const publish = options.publish ? workspaceScope(await sessionWriteWorkspace(options.team)) : null;
+    const publish = options.publish ? workspaceScope(await writeWorkspace(options.team)) : null;
     // A push is a save: a flow whose runs read the library takes it as its next version (ct-70169).
     const response = await cliFetch(`${siteUrl}/cli/workflows/upsert`, {
       method: "POST",
