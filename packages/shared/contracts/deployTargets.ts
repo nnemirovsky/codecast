@@ -422,10 +422,10 @@ export function fileShipsTo(t: TargetPaths, file: string): boolean {
 
 /**
  * Whether a commit ships to a target: it touches a file the target ships. A commit whose files are unknown (null)
- * counts; one known to change no file (`[]`, an empty merge whose work landed in an earlier commit) ships nowhere.
+ * counts unless the target exempts every path; one known to change no file (`[]`, an empty merge whose work landed in an earlier commit) ships nowhere.
  */
 export function commitTouchesTarget(t: TargetPaths, files: readonly string[] | null | undefined): boolean {
-  if (files == null) return true;
+  if (files == null) return !t.unless?.includes("**");
   if (!files.length) return false;
   if (!t.paths?.length && !t.unless?.length) return true;
   return files.some((f) => fileShipsTo(t, f));
@@ -595,6 +595,8 @@ export type ShippingRun = {
   /** What its task was made to wait for on purpose, still open; and who can answer the decision it waits on. */
   holds?: ShipHold[];
   ask?: ShipAsk | null;
+  /** A stopped change still owed to whoever shipped it: what happens to it next, and since when it is owed. */
+  owed?: { why: string; since: number } | null;
   /** The latest review verdict on its task since it began; null when none. */
   review?: ShipReview | null;
   /** The CI station's verdict and the reviewer's, as their stations reported them; the merge once it landed. */

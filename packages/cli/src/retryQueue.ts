@@ -68,6 +68,8 @@ export interface RetryQueueConfig {
   // empty" while messages pile into the queue. The drain side already refreshes
   // via the executor, so this hook only needs to cover enqueue.
   onEnqueue?: () => void;
+  /** What an operation is judged by when it is sent (queuedScope.ts), kept on it as `scope`. */
+  scopeOf?: (params: Record<string, unknown>) => object | undefined;
 }
 
 // Match the Convex addMessages sub-batch size in syncService. Queueing a
@@ -108,6 +110,10 @@ function definedOnly<T extends object>(value: T): Partial<T> {
 const messageUuidOf = (msg: unknown): string | undefined =>
   msg && typeof msg === "object" ? (msg as { messageUuid?: string }).messageUuid : undefined;
 
+/** The lines among `messages` that grow under one uuid (`grows` in syncService.ts), whose newest copy is the one to send. */
+export const growingUuids = (messages: unknown[]): Set<string> =>
+  new Set(messages.flatMap((m) => (m as { grows?: boolean } | null)?.grows ? messageUuidOf(m) ?? [] : []));
+
 const conversationIdOf = (op: { params: Record<string, unknown> }): string | null =>
   typeof op.params.conversationId === "string" ? op.params.conversationId : null;
 
@@ -121,7 +127,7 @@ const isAddMessagesFor = (op: RetryOperation, conversationId: string): boolean =
 /** The server no longer has (or no longer lets this account write) the conversation. */
 export function isStaleConversationError(error: string): boolean {
   return error.includes("Conversation not found") ||
-    error.includes("Unauthorized: can only add messages to your own conversations");
+    /Unauthorized: can only (add messages to|read) your own conversations/.test(error); // a retry reads first which lines it has
 }
 
 // Answers that mean "not now", never "not this op": the daemon's own transcript
@@ -173,8 +179,10 @@ function compactConversation(
   let createdAt = Date.now();
   let nextRetryAt = Date.now() + 1000;
   let lastError: string | undefined;
+  let scope: unknown;
 
   for (const op of ordered) {
+    scope = op.params.scope ?? scope; // the newest pass knows best
     attempts = Math.max(attempts, op.attempts);
     createdAt = Math.min(createdAt, op.createdAt);
     nextRetryAt = Math.min(nextRetryAt, op.nextRetryAt);
@@ -194,7 +202,7 @@ function compactConversation(
   const replacements = chunks.map((chunk, i) => ({
     id: `addMessages-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-c${i}`,
     type: "addMessages" as const,
-    params: { conversationId, messages: chunk },
+    params: { ...(scope ? { scope } : {}), conversationId, messages: chunk },
     attempts,
     nextRetryAt,
     createdAt,
@@ -350,8 +358,10 @@ export class RetryQueue {
   /** Per-conversation chunk ceiling, lowered each time a batch times out. */
   private readonly conversationChunkLimits = new Map<string, number>();
   private readonly log: (message: string, level?: LogLevel) => void;
+  private readonly scopeOf: RetryQueueConfig["scopeOf"];
 
-  constructor(config: RetryQueueConfig = {}) {
+  constructor({ scopeOf, ...config }: RetryQueueConfig = {}) {
+    this.scopeOf = scopeOf;
     const limits = this.conversationChunkLimits;
     const log = (this.log = config.onLog ?? (() => {}));
     // The package's constructor loads the persisted queue, so `onRestore` runs
@@ -426,7 +436,19 @@ export class RetryQueue {
     return uuids;
   }
 
+  /** Takes the older copies of lines that grow out of the queue, the one being sent included: should that fail, only the newest copy is tried again. */
+  private supersede(conversationId: string, uuids: Set<string>): void {
+    if (uuids.size === 0) return;
+    for (const op of this.getPendingOperations()) {
+      if (!isAddMessagesFor(op, conversationId) || !Array.isArray(op.params.messages)) continue;
+      const rest = op.params.messages.filter((m) => !uuids.has(messageUuidOf(m) ?? ""));
+      if (rest.length < op.params.messages.length) op.params = { ...op.params, messages: rest };
+    }
+  }
+
   add(type: RetryOperationType, params: Record<string, unknown>, error?: string): string {
+    const scope = this.scopeOf?.(params);
+    if (scope) params = { ...params, scope };
     if (type !== "addMessages") return this.queue.add(type, params, error);
 
     let msgs = (params as { messages?: unknown[] }).messages;
@@ -438,6 +460,7 @@ export class RetryQueue {
     // messages 12x. Server-side addMessages dedups by message_uuid anyway, so
     // dropping already-queued uuids here is purely a queue-size guard.
     if (Array.isArray(msgs) && typeof conversationId === "string") {
+      this.supersede(conversationId, growingUuids(msgs));
       const pending = this.pendingMessageUuids(conversationId);
       if (pending.size > 0) {
         const before = msgs.length;

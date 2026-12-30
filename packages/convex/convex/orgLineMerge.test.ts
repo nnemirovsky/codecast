@@ -5,6 +5,7 @@ import { landAgainCore, reaskRunCore } from "./workflow_runs";
 import { restartRunFresh } from "./lineTrial";
 import { MERGE_AUTHORITY_ID, checkMergeCore, clearForMergeCore, mergeAllowance, performSetLineMerge, prUrlFromEvidence, mergeProofCore, recordCiVerdictCore, recordMergeCore, recordReviewVerdictCore, recordRunLandingCore, recordRunPrCore, recordStationRebaseCore } from "./orgLineMerge";
 import { lineOfRole } from "./orgRoles";
+import { personAnswersIn, personVerdicts } from "./lib/taskVerdicts";
 import { DAY, HEAD, HOST, NOW, TEAM, card, solo } from "./orgLineMerge.testkit";
 
 // The line's merge step on the server (the-line.md L12): the allowance read
@@ -542,6 +543,45 @@ describe("a merge no role is behind", () => {
     // A role's answer on another run's card is no verdict either way.
     tables.session_decisions.push(card("sd_3", { workflow_run_id: "workflow_runs_0", answered_by: { kind: "role", id: "org_roles_x" }, resolved_at: NOW - 10 }));
     await expect(check(ctx)).rejects.toThrow("answered Revise on sd-2");
+  });
+
+  test("a Ship from someone the card did not ask authorizes nothing, on the run's own card or an earlier run's", async () => {
+    const outsider = { answered_by: { kind: "user", id: "u_out" }, asked_user_ids: [HOST] };
+    const own = solo();
+    own.tables.session_decisions.push(card("sd_1", { workflow_run_id: "workflow_runs_1", ...outsider }));
+    await expect(check(own.ctx)).rejects.toThrow("someone its card sd-1 did not ask answered Ship on it, so nothing authorizes the merge");
+    const earlier = solo();
+    earlier.tables.session_decisions.push(card("sd_2", { workflow_run_id: "workflow_runs_0", ...outsider, resolved_at: NOW - 1000 }));
+    await expect(check(earlier.ctx)).rejects.toThrow("no person answered Ship on a card");
+    // It does not outrank the Ship that was asked for either.
+    earlier.tables.session_decisions.push(card("sd_1", { workflow_run_id: "workflow_runs_0" }));
+    expect(await check(earlier.ctx)).toMatchObject({ allowed: true, authorized: { user_id: HOST, why: "ship on earlier run's card sd-1" } });
+  });
+
+  test("such a Ship clears no edit to CI, and no reader of the task's verdicts sees it before the Revise it followed", async () => {
+    const outsider = { workflow_run_id: "workflow_runs_1", answered_by: { kind: "user", id: "u_out" }, asked_user_ids: [HOST], resolved_at: NOW + 1 };
+    const s = solo();
+    s.run().ci_verdict.ci_changed = true;
+    s.tables.session_decisions.push(card("sd_1", { workflow_run_id: "workflow_runs_0", answer_index: 1 }), card("sd_2", outsider));
+    await expect(clear(s.ctx)).rejects.toThrow("a person must answer Ship on this run's card");
+    expect(await mergeProofCore(s.ctx, HOST as any, "workflow_runs_1")).toMatchObject({ ci_shipped: false });
+    const seen = async () => [await personVerdicts(s.ctx, "tasks_1" as any), await personAnswersIn(s.ctx, "conversations_hand" as any)].map((vs) => vs.map((v) => [v.ref, v.ship]));
+    expect(await seen()).toEqual([[["sd-1", false]], [["sd-1", false]]]);
+    // The same Ship from the person it was asked of is one, everywhere.
+    s.tables.session_decisions[1].answered_by = { kind: "user", id: HOST };
+    expect((await seen())[0]).toEqual([["sd-2", true], ["sd-1", false]]);
+    expect(await mergeProofCore(s.ctx, HOST as any, "workflow_runs_1")).toMatchObject({ ci_shipped: true });
+    expect(await clear(s.ctx)).toMatchObject({ node_id: "intent_gate" });
+  });
+
+  test("a teammate's own words on a question that ships nothing are an answer, a lone S too; on a run's card that S is a Ship", async () => {
+    const typed = { answered_by: { kind: "user", id: "u_mate" }, asked_user_ids: [HOST], answer_index: undefined, options: [{ label: "Small" }, { label: "Medium" }], workflow_run_id: undefined, task_id: undefined };
+    const s = solo();
+    s.tables.session_decisions.push(card("sd_1", { ...typed, answer_text: "S" }), card("sd_2", { ...typed, answer_text: "M" }));
+    const seen = async () => (await personAnswersIn(s.ctx, "conversations_hand" as any)).map((v) => [v.ref, v.label]).sort();
+    expect(await seen()).toEqual([["sd-1", "S"], ["sd-2", "M"]]);
+    for (const d of s.tables.session_decisions) d.workflow_run_id = "workflow_runs_1";
+    expect(await seen()).toEqual([["sd-2", "M"]]);
   });
 
   test("a person's dismissal is a verdict that is not Ship, on the run's own card or an earlier one", async () => {

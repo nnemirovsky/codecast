@@ -88,6 +88,19 @@ describe("render gallery", () => {
     expect(plan.split("\n").length).toBeGreaterThan(8);
   });
 
+  test("a commit and its push sit together with no message between them", () => {
+    const now = 1_790_000_000_000;
+    const { externalEvents, commits } = renderGalleryRecords(now, "u1", "team:t1", "c1");
+    const linked = commits.find((c) => "conversation_id" in c)!;
+    expect(externalEvents.map((e) => e.kind)).toEqual(["commit", "push", "commit"]);
+    const messages = renderGalleryMessages(now);
+    const before = messages.filter((m) => m.timestamp < externalEvents[0].created_at);
+    expect(before.at(-1)!.content).toContain("Git activity");
+    expect(messages[before.length].timestamp).toBeGreaterThan(externalEvents.at(-1)!.created_at);
+    expect(linked.timestamp).toBeGreaterThan(externalEvents.at(-1)!.created_at);
+    expect(messages[before.length].timestamp).toBeGreaterThan(linked.timestamp);
+  });
+
   test("ids are unique and prefixed, timestamps ascend", () => {
     expect(new Set(rows.map((r) => r._id)).size).toBe(rows.length);
     expect(rows.every((r) => r._id.startsWith("gallery-"))).toBe(true);

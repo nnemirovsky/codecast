@@ -14,9 +14,19 @@
 # for their team's objects. The Convex dashboard is admin-key access too and
 # is not recorded here.
 set -e
+# `convex run --push` sends this tree's code to the deployment first, with none
+# of deploy.sh's checks, and the CLI's own refusal knows only cloud production.
+# It is the one option of `run` and `data` that pushes (convex 1.36.1; --watch
+# only follows a query). Refused before anything is started or a key is read.
+for a in "$@"; do
+    case "$a" in --push|--push=*)
+        echo "run.sh: --push would send this tree's code to production with none of the checks a deploy makes. Code goes out through packages/convex/deploy.sh only; nothing was run." >&2
+        exit 2 ;;
+    esac
+done
 # For now the production key is for deploy.sh alone, reading included. Until
 # that ends this script goes on for a person at their own terminal, who is asked
-# first, and for the run and the person named below. Every other caller is
+# first, and for the runs and the person named below. Every other caller is
 # refused (exit 2) before a key is fetched or a file is moved.
 # KEY_FOR_DEPLOY_ONLY=no ends it.
 KEY_FOR_DEPLOY_ONLY=yes
@@ -33,9 +43,22 @@ by_hash_call() {
     esac
     case "$2" in /*) ;; *) return 1 ;; esac
 }
+# The named run of two approved mails (scripts/account-mail.mjs, which knows them by their sums). Ashot allowed it on
+# 2026-12-29 for the first and on 2026-12-30 for the second; it goes once both are out.
+#   CODECAST_PROD_RUN=account-mail run.sh accountNotice:<call> /path/to/mail.json /path/to/test-list '<options>'
+mail_call() {
+    case "$NAMED_RUN $#: ${1:-}" in
+        "account-mail 4: accountNotice:"count|"account-mail 4: accountNotice:"vaultUse|"account-mail 4: accountNotice:"test|"account-mail 4: accountNotice:"send|"account-mail 4: accountNotice:"sendNamed) ;;
+        "account-mail 4: accountNotice:"status|"account-mail 4: accountNotice:"stop|"account-mail 4: accountNotice:"resume) ;;
+        *) return 1 ;;
+    esac
+    case "$2" in /*) ;; *) return 1 ;; esac
+    case "$3" in /*) ;; *) return 1 ;; esac
+}
 # The named runs and the exact calls they may make.
 named_run_call() {
     by_hash_call "$@" && return
+    mail_call "$@" && return
     case "$NAMED_RUN: $*" in
         "product-fit: data teams --limit 5000 --format jsonArray") ;;
         "product-fit: data team_memberships --limit 20000 --format jsonArray") ;;
@@ -87,10 +110,15 @@ if [ "$KEY_FOR_DEPLOY_ONLY" = yes ]; then
     fi
 fi
 HASH_COUNT=""
+MAIL_LOG=""
 case "$*" in
     *apiTokens*ByHash*)
         by_hash_call "$@" || { echo "run.sh: this function is only for the named run row-check, with its hashes in a file" >&2; exit 2; }
         HASH_COUNT="$(node "$ROOT/packages/convex/scripts/rows-by-hash.mjs" count "$2" "$1")" || exit 2
+        ;;
+    *accountNotice*)
+        mail_call "$@" || { echo "run.sh: this function is only for the named run account-mail, with its text in a file" >&2; exit 2; }
+        MAIL_LOG="$(node "$ROOT/packages/convex/scripts/account-mail.mjs" log "$@")" || exit 2
         ;;
 esac
 cd "$ROOT/packages/convex"
@@ -103,6 +131,7 @@ FN="${1:-}"
 FN_ARGS="${2:-}"
 case "$FN_ARGS" in -*) FN_ARGS="" ;; esac
 [ -n "$HASH_COUNT" ] && FN_ARGS="{\"count\":$HASH_COUNT,\"confirm\":$([ "${3:-}" = confirm ] && echo true || echo false)}"
+[ -n "$MAIL_LOG" ] && FN_ARGS="$MAIL_LOG"
 if [ "$CMD" = data ]; then
     TABLE="" SKIP=""
     for a in "$@"; do
@@ -122,10 +151,16 @@ if [ -n "$FN" ] && [ "${FN#-}" = "$FN" ] && [ "$FN" != "accessLog:recordStaffRun
     if ! ${CONVEX_WITH_KEY[@]+"${CONVEX_WITH_KEY[@]}"} env -u CONVEX_DEPLOYMENT npx convex run accessLog:recordStaffRun "$LOG_ARGS" >/dev/null; then
         echo "run.sh: WARNING: this staff read was not recorded in the access log (accessLog:recordStaffRun failed)" >&2
         if [ -n "$HASH_COUNT" ] && [ "${3:-}" = confirm ]; then echo "run.sh: stopped, nothing was ended" >&2; exit 2; fi
+        # Stopping the send never waits for the log.
+        if [ -n "$MAIL_LOG" ] && [ "$FN" != accountNotice:stop ]; then echo "run.sh: stopped, the call was not made" >&2; exit 2; fi
     fi
 fi
 if [ -n "$HASH_COUNT" ]; then
     ${CONVEX_WITH_KEY[@]+"${CONVEX_WITH_KEY[@]}"} node scripts/rows-by-hash.mjs call "$2" "$1" "$HASH_COUNT" ${3:+"$3"}
+    exit
+fi
+if [ -n "$MAIL_LOG" ]; then
+    ${CONVEX_WITH_KEY[@]+"${CONVEX_WITH_KEY[@]}"} node scripts/account-mail.mjs call "$@"
     exit
 fi
 ${CONVEX_WITH_KEY[@]+"${CONVEX_WITH_KEY[@]}"} env -u CONVEX_DEPLOYMENT npx convex "$CMD" "$@"

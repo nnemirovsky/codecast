@@ -361,7 +361,10 @@ person sends it and the run waits. They are declared once, in the checkout:
   one deploy. Every target has at most one send open at a time, `start =
   "merge"` included. A send that exits 75 (`SEND_NOTHING_SENT`: the CLI
   release's CI verdict never came) tried nothing, so its commit is not held
-  back. A run that ended `infra` (the runner broke)
+  back. A step that exits 79 (`DEPLOY_CANCELLED`: stopped by hand, or replaced
+  while it waited, before anything rolled out) ends the deploy cancelled, not
+  failed, and files no regression; its commit stays held (`path_cancelled`),
+  so what somebody stopped is not sent again by itself. A run that ended `infra` (the runner broke)
   says nothing: never a pass, never a red. `after`,
   `ci` and `finish` give a release its order and steps, and `deadline` how
   long a change flow's Deploy stage waits for it (DP15).
@@ -395,18 +398,32 @@ holding its signing identity) is placed only by a publish from that machine
 (`deploySenders.ts placeTarget`). A publish from any other machine leaves it
 where it is, including a publish by an older cast that drops the key, so a
 pin is cleared only by a publish from its own machine of a file without the
-key. Until its own machine has published, a pinned target has no machine and
-nothing runs it. A `here` target's `standby` lists machines, by device id in
+key. If its own machine has not published yet, only a standby that has published can run it. A `here` target's `standby` lists machines, by device id in
 order, that take a send its machine cannot (`deploySenders.ts`). Each records
 its checkout when it publishes, and its publish leaves the target on its own
-machine. A Send that its machine stopped before the command ran (no room to
+machine. Before checkout, Send checks the checkout disk and the temporary
+directory disk using the same free-space rule as new worktrees (5% or 15 GiB,
+whichever is less, with a higher recovery threshold after a disk failure).
+A Send that its machine stopped before the command ran (no room to
 make the target's tree, or a tree that could not be made or set up), or that
-no daemon picked up in ten minutes (a sweep every two minutes), moves the
+no daemon picked up in ten minutes, moves the
 same dp-N to the first standby it has not been on that has published, is the
-asker's and is online. The machine it leaves has its unclaimed command closed,
-and its runner's exit report is set aside: the report names its machine, or
-its bound token does, and from an older cast naming neither it counts as the
-machine left while the standby has not claimed its command. A publish without
+asker's and is online. The sweep runs every two minutes. It moves an offline
+machine's unclaimed send immediately, or a claimed send after ten minutes
+offline before its run starts. A standby gets the first chance at a send
+that would otherwise go to GitHub. Codecast's mobile and desktop scripts
+report preparation and claim publication before the first external write.
+The runner identifies the guarded command when it starts and again at Send.
+After ten minutes offline the standby can take over during checkout or
+preparation. Older runners have to reach the script's preparation report
+first. A script that never claims publication cannot move once running.
+The server refuses the old machine's claim if it returns, and never moves
+a send after publication starts. A machine has to publish each target
+itself, even when the targets share mobile's standby list.
+The machine it leaves has its unclaimed command closed. After a move,
+only a report naming the current machine or authenticated by its bound
+token can change the deploy. The server ignores unidentified exits even
+after the standby picks up its command. A publish without
 the key keeps the list; `standby = []` clears it.
 The deploy goes back to requested with no run, its note says where it moved
 and why, and nothing is filed as a failure. With no standby left, it fails as
@@ -470,7 +487,12 @@ one team publishing a checkout of it), and into the caller's own workspace
   records a failed deploy. Uncommitted files under the step's paths when it
   ran are counted on the deploy (`dirty`), since they went out too.
   deploy.sh leaves the mark to the ship when it runs under one (`CAST_SHIP`).
-- **deploy.sh by hand** marks HEAD and its uncommitted file count
+- **deploy.sh by hand** first waits its turn in the repository's line (`cast repo
+  lease`), behind every landing and every other machine's deploy, and ends its
+  push if it loses that turn. Land and `cast ship checkout` hold the turn
+  already and say so with `CAST_SHIP_TIP`. `DEPLOY_NO_LEASE=1` skips the line; it
+  exists to repair the backend that keeps the line, while no other machine
+  deploys. It marks HEAD and its uncommitted file count
   (`cast ship mark --dirty`). Run by a codecast deploy (`CAST_DEPLOY_ID`), it
   names the deploy (`--deploy dp-N`), and the mark finishes that deploy with
   the sha that actually went out.
@@ -503,9 +525,7 @@ one team publishing a checkout of it), and into the caller's own workspace
 - **A release document.** `deployTargets.pollLiveReaders` (every five
   minutes) reads each `json` reader and records a deploy when it names a new
   commit or version: the CLI release goes live when latest.json says so.
-- **Release scripts.** scripts/deploy-all.sh marks `mobile` after `eas
-  update` and `desktop` after its release; release.sh marks `desktop` itself
-  when it commits the version.
+- **Release script.** release.sh marks `desktop` when it commits the version.
 - **A personal flow run's end.** A run in a `user:` workspace that ends is
   read for its deploy (`lib/runDeploy.ts`, scheduled by the runner's last
   report as `runDeploys.record`; `personalDeploysBackfill:run` for runs that
@@ -720,6 +740,11 @@ cancelled the macOS job after 16 minutes, and the commit was held.
 
 A deploy that goes live fires `deploy_live`, one that fails `deploy_failed`
 (trigger events, `source` the target), whoever sent it.
+They wake only a trigger whose folder is in the deploy's workspace
+(`triggerWorkspaceKey`). One that names a repository with published targets in
+another workspace will not hear those, so `cast trigger add`, `update`, `resume`
+and `show` name them and the way to fix it (`unheardDeploysNote`). Nothing is
+refused: a deploy can also be recorded in a workspace that published no target.
 
 ## DP14. Backfill
 
@@ -1098,14 +1123,23 @@ already runs the release latest.json names waits for a newer one rather
 than reinstall the same binary and restart below the floor on every
 check.
 
-A CLI release forces nothing when it goes live: the floor moves only to a
-release that has been live 8h with no rollback (sd-4745), so a bad build
-never reaches every daemon. Codecast's `cli` target has no `finish`. Once a
-release has soaked above the workspace's floor, `cast release sweep` lists it
-(`soaked`), which wakes the hourly check of a team's Release Captain, and the
-captain runs `cast force-update <version> --deploy dp-N` (releaseFinish.ts). In
-a team without one, codecast included, a team admin runs it. Forcing restarts every daemon, so it is
-worth it only when the daemon changed: the command compares the daemon build id
+Every CLI release of codecast's own is forced as it goes live (Ashot,
+2026-12-29). When the `cli` target's live reader reads a new release from
+latest.json, the server moves the floor of the team that ships it to that
+release (`teamCliFloor.forcePublishedRelease`), and the team's machines update
+within minutes. The reader sees every publication, so a release cut by
+GitHub's fallback (DP13) is forced like one cut by the Mac, and the daemon is
+not compared. Only a target of codecast's own repository, in the team whose
+GitHub App installation covers it, reading `https://dl.codecast.sh/latest.json`
+counts, because any member can publish a target. Other teams keep their own
+floor. The floor never moves down by itself: a bad release is answered by a
+newer one, and a team admin lowers the floor when none can go out. A live
+release the floor is still below 8h on is listed by `cast release sweep`
+(`soaked`) for a team admin or the team's Release Captain to force.
+
+`cast force-update <version> --deploy dp-N` (releaseFinish.ts) is the way to
+force by hand and record it on the deploy. It forces only when the daemon
+changed: it compares the daemon build id
 (daemonBuildIdCompute) of the tree at the deploy's sha with the one at the
 release the team's machines were last forced onto: the live deploy of the
 same target whose version is the team's effective floor, else the global
@@ -1116,7 +1150,8 @@ deploy's team floor to the release, then read the team's fleet
 (`teamCliFloor.fleet`: every member's machine seen in the last day) each
 minute for up to 20 minutes (`--wait`), until no online machine lags. The
 decision and the fleet (took it, lagging, offline, cannot update itself:
-a source checkout, a managed install, or automatic update turned off) are
+a source checkout or a managed install; one with automatic update off takes a
+forced release too) are
 appended to the deploy's note, re-read after the wait so a note written
 meanwhile is kept. A run whose caller may not raise the team's floor
 records "Not forced" with the refusal, and the team's @release hears it

@@ -16,7 +16,8 @@
  * overwritten by a file the gate refuses. Each gate mirrors what the harness
  * does with the grant — codex rotates its refresh token on refresh (so only a
  * live access-token JWT ships), Google does not rotate gemini's refresh token
- * (so `refresh_token` present is the whole test), grok ships only API-key
+ * (so `refresh_token` present is the whole test; antigravity's is the same
+ * grant, and travels only to hosts it is turned on for), grok ships only API-key
  * entries (its grok.com sign-in rotates, so each host signs in itself),
  * opencode/pi carry per-provider entries with their own `expires`.
  */
@@ -25,13 +26,14 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileAsync, spawnSync, whichBin } from "../proc.js";
+import { spawnSync, whichBin } from "../proc.js";
 import { PROVIDER_KEYS, type AgentClientId } from "@codecast/shared/contracts";
 import { MIRROR_EXCLUDED_ENV_VARS } from "../agentEnv.js";
 import { agentSpawnPath } from "../agentSpawnPath.js";
 import { codexAccessExpired, decodeCodexAuth } from "../codexAuthDecode.js";
 import { remapHome } from "../cloud/mirror/transform.js";
 import { awsProfileFiles, awsProfileNames, describeAwsProfiles, type AwsProfileSetting } from "./awsProfiles.js";
+import { ghConfigDir, readGhLogin } from "./ghLogin.js";
 import type { RemoteHost } from "./session-move.js";
 
 // ---------------------------------------------------------------------------
@@ -45,6 +47,8 @@ export interface AgentAuthFile {
   mode: number;
   /** codex only: epoch ms of the blob's `last_refresh`, for the host-fresher rule. */
   last_refresh?: number;
+  /** A digest of the part of the login that lasts, when the rest is refreshed hourly: bundleHash reads it instead of `content`. */
+  grant?: string;
   /** `content` is base64 of the bytes (a login store that is a database, gcloud's). */
   encoding?: "base64";
 }
@@ -68,6 +72,8 @@ export interface AuthGate {
   reason?: string;
   /** codex: epoch ms of `last_refresh`. */
   lastRefresh?: number;
+  /** AgentAuthFile.grant. */
+  grant?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +128,21 @@ export function geminiAuthHealth(raw: string | null): AuthGate {
   if (!isObject(parsed)) return { ship: null, reason: "malformed" };
   if (typeof parsed.refresh_token === "string" && parsed.refresh_token) return { ship: raw };
   return { ship: null, reason: "no refresh token" };
+}
+
+/**
+ * antigravity's login file (agy 1.6.4): `{ token: { access_token,
+ * refresh_token, expiry }, auth_method, unified }`. agy rewrites it each time
+ * it refreshes the hourly access token and keeps the refresh token, so the
+ * refresh token alone says whether the login changed.
+ */
+export function antigravityAuthHealth(raw: string | null): AuthGate {
+  if (raw === null) return { ship: null, reason: "no antigravity login" };
+  const parsed = parseJson(raw);
+  if (!isObject(parsed) || !isObject(parsed.token)) return { ship: null, reason: "malformed" };
+  const refresh = parsed.token.refresh_token;
+  if (typeof refresh !== "string" || !refresh) return { ship: null, reason: "no refresh token" };
+  return { ship: raw, grant: createHash("sha256").update(refresh).digest("hex") };
 }
 
 /** `expires`/`expires_at` in seconds or milliseconds → epoch ms, or undefined when absent/unparseable. */
@@ -201,17 +222,27 @@ export interface AgentAuthSource {
   read?: (home: string, env: NodeJS.ProcessEnv) => string | null;
   /** The name a host's login setting calls it by, when several files make one login (aws's two). Default: `id`. */
   login?: string;
+  /** Travels only to a host it was turned on for (HostLogins.also), and never to one open to other people (cloudHost toRemoteHost). */
+  optIn?: boolean;
   /** The file names laptop paths (a CLI that links directories): rewrite the home to the host's. */
   remapHome?: boolean;
 }
 
 const xdgData = (home: string, env: NodeJS.ProcessEnv) => env.XDG_DATA_HOME || path.join(home, ".local", "share");
 
+const ANTIGRAVITY_LOGIN_FILE = "antigravity-oauth-token-unified";
+const antigravityLogin = (h: string) => path.join(h, ".gemini", "antigravity-cli", ANTIGRAVITY_LOGIN_FILE);
+
 export const AGENT_AUTH_SOURCES: readonly AgentAuthSource[] = [
   { id: "codex", client: "codex", localPath: (h, e) => path.join(e.CODEX_HOME || path.join(h, ".codex"), "auth.json"), remotePath: "~/.codex/auth.json", gate: codexAuthHealth },
   { id: "grok", client: "grok", localPath: (h, e) => path.join(e.GROK_HOME || path.join(h, ".grok"), "auth.json"), remotePath: "~/.grok/auth.json", gate: grokAuthHealth },
   { id: "gemini", client: "gemini", localPath: (h) => path.join(h, ".gemini", "oauth_creds.json"), remotePath: "~/.gemini/oauth_creds.json", gate: (raw) => geminiAuthHealth(raw) },
   { id: "gemini-accounts", client: "gemini", localPath: (h) => path.join(h, ".gemini", "google_accounts.json"), remotePath: "~/.gemini/google_accounts.json", gate: (raw) => (raw === null ? { ship: null, reason: "absent" } : { ship: raw }), requires: "gemini", login: "gemini" },
+  // Opt in, for the reason in OPT_IN_RISK.
+  { id: "antigravity", client: "antigravity", localPath: antigravityLogin, remotePath: `~/.gemini/antigravity-cli/${ANTIGRAVITY_LOGIN_FILE}`, gate: antigravityAuthHealth, optIn: true },
+  // Two empty files, one for the keychain agy tries first and one for the login file it falls back to. With either missing, agy says it is not signed in, token or no token (1.6.4).
+  ...["~/.gemini/antigravity-unified-session", `~/.gemini/antigravity-cli/${ANTIGRAVITY_LOGIN_FILE}-session`].map((remotePath, i): AgentAuthSource => (
+    { id: `antigravity-session-${i + 1}`, client: "antigravity", localPath: antigravityLogin, read: () => "", remotePath, gate: () => ({ ship: "" }), requires: "antigravity", login: "antigravity", optIn: true })),
   { id: "opencode", client: "opencode", localPath: (h, e) => path.join(xdgData(h, e), "opencode", "auth.json"), remotePath: "~/.local/share/opencode/auth.json", gate: filterProviderAuthMap },
   { id: "pi", client: "pi", localPath: (h) => path.join(h, ".pi", "agent", "auth.json"), remotePath: "~/.pi/agent/auth.json", gate: filterProviderAuthMap },
 ];
@@ -251,86 +282,6 @@ export function liveOAuthLogin(expiresField: string, format: "json" | "toml" = "
 /** Where a CLI keeps its config on this OS: macOS's Library folder, else its dotfile path. */
 function platformPath(darwin: string, other: string) {
   return (home: string) => path.join(home, process.platform === "darwin" ? darwin : other);
-}
-
-// The daemon reads the gh login every minute to notice a change, and
-// `gh auth token` held the event loop for 1 to 15 seconds each time on a
-// loaded machine (2026-10-09). A login change rewrites hosts.yml, so the token
-// is reused while that file is unchanged, and asked again after
-// GH_TOKEN_TTL_MS to catch a re-login that left the file as it was. A failed
-// or timed out ask is remembered for GH_TOKEN_RETRY_MS: forgetting it made
-// every tick ask again and freeze the daemon for the full timeout once a
-// minute (2026-10-17). The daemon fills the cache with primeGhToken, off the
-// loop, so its own reads never spawn.
-const GH_TOKEN_TTL_MS = 30 * 60_000;
-const GH_TOKEN_RETRY_MS = 10 * 60_000;
-const GH_TOKEN_ARGS = ["auth", "token", "--hostname", "github.com"];
-let ghTokenCache: { dir: string; hosts: string; token: string; at: number } | null = null;
-
-const ghTokenOptions = (env: NodeJS.ProcessEnv) => ({ encoding: "utf-8" as const, timeout: 10_000, env: { ...env, PATH: agentSpawnPath() } });
-
-const ghConfigDir = (home: string, env: NodeJS.ProcessEnv) => env.GH_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "gh");
-
-/** hosts.yml and its folder, or null when gh is not logged in here. */
-function ghHosts(home: string, env: NodeJS.ProcessEnv): { dir: string; hosts: string } | null {
-  const dir = ghConfigDir(home, env);
-  try { return { dir, hosts: fs.readFileSync(path.join(dir, "hosts.yml"), "utf-8") }; } catch { return null; }
-}
-
-const ghTokenInline = (hosts: string) => /^\s+oauth_token:\s*\S/m.test(hosts);
-
-/** The remembered answer ("" for a failed ask) while it is still good, else undefined. */
-function cachedGhToken(dir: string, hosts: string, now: number): string | undefined {
-  const c = ghTokenCache;
-  if (!c || c.dir !== dir || c.hosts !== hosts) return undefined;
-  return now - c.at < (c.token ? GH_TOKEN_TTL_MS : GH_TOKEN_RETRY_MS) ? c.token : undefined;
-}
-
-function rememberGhToken(dir: string, hosts: string, stdout: string | undefined, now: number): string {
-  const token = (stdout ?? "").trim();
-  ghTokenCache = { dir, hosts, token, at: now };
-  return token;
-}
-
-function ghKeychainToken(dir: string, hosts: string, env: NodeJS.ProcessEnv, now: number): string {
-  const cached = cachedGhToken(dir, hosts, now);
-  if (cached !== undefined) return cached;
-  const r = spawnSync("gh", GH_TOKEN_ARGS, ghTokenOptions(env));
-  return rememberGhToken(dir, hosts, r.status === 0 ? r.stdout : "", now);
-}
-
-/** Ask gh for the keychain token without holding the event loop, so the next readGhLogin answers from the cache. */
-export async function primeGhToken(home: string, env: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<void> {
-  const found = ghHosts(home, env);
-  if (!found || ghTokenInline(found.hosts) || cachedGhToken(found.dir, found.hosts, now) !== undefined) return;
-  let stdout = "";
-  try { stdout = (await execFileAsync("gh", GH_TOKEN_ARGS, ghTokenOptions(env))).stdout; } catch {}
-  rememberGhToken(found.dir, found.hosts, stdout, now);
-}
-
-/**
- * gh's hosts.yml as the host must hold it. On a Mac gh keeps the token in the
- * keychain and hosts.yml only names the user, so the token comes from
- * `gh auth token` and the file is written with it inline, gh's own format when
- * no keyring is present (the host has none).
- */
-export function readGhLogin(home: string, env: NodeJS.ProcessEnv, now = Date.now()): string | null {
-  const found = ghHosts(home, env);
-  if (!found) return null;
-  const { dir, hosts } = found;
-  if (ghTokenInline(hosts)) return hosts;
-  const token = ghKeychainToken(dir, hosts, env, now);
-  if (!token) return null;
-  const user = /^github\.com:[\s\S]*?^\s+user:\s*(\S+)/m.exec(hosts)?.[1];
-  const protocol = /^github\.com:[\s\S]*?^\s+git_protocol:\s*(\S+)/m.exec(hosts)?.[1] ?? "https";
-  return [
-    "github.com:",
-    ...(user ? ["    users:", `        ${user}:`, `            oauth_token: ${token}`] : []),
-    `    git_protocol: ${protocol}`,
-    `    oauth_token: ${token}`,
-    ...(user ? [`    user: ${user}`] : []),
-    "",
-  ].join("\n");
 }
 
 const homeFile = (rel: string) => (home: string) => path.join(home, rel);
@@ -395,8 +346,10 @@ export function collectGcloudLogin(home: string, env: NodeJS.ProcessEnv): AgentA
  * login, which is what hosts registered before the setting existed keep. The
  * Claude credential is not in it: it travels to every host. `aws` narrows the
  * aws login, while it travels, to named profiles (remote/awsProfiles.ts).
+ * `also` names the opt-in logins turned on here: no other setting, "every
+ * login" included, sends one of those unless `only` names it.
  */
-export type HostLogins = ({ off: string[] } | { only: string[] }) & { aws?: AwsProfileSetting };
+export type HostLogins = ({ off: string[] } | { only: string[] }) & { aws?: AwsProfileSetting; also?: string[] };
 
 /** The name a host's login setting calls this source by. */
 export const hostLoginName = (s: AgentAuthSource) => s.login ?? s.id;
@@ -404,7 +357,24 @@ export const hostLoginName = (s: AgentAuthSource) => s.login ?? s.id;
 /** Every name a host's login setting accepts. */
 export const HOST_LOGIN_NAMES: readonly string[] = [...new Set([...AGENT_AUTH_SOURCES, ...TOOL_AUTH_SOURCES].map(hostLoginName)), "gcloud"];
 
+/** The logins that travel only where they were turned on. */
+export const OPT_IN_LOGINS: ReadonlySet<string> = new Set([...AGENT_AUTH_SOURCES, ...TOOL_AUTH_SOURCES].filter((s) => s.optIn).map(hostLoginName));
+
+/** Why antigravity, the one opt-in login, is not copied unasked: said where a person turns it on. */
+export const OPT_IN_RISK = "Google does not say whether you may copy an Antigravity login between your machines, and has warned that passing it through another app can get the account suspended from Antigravity.";
+
+/** The files those logins are, on the host. */
+export const OPT_IN_PATHS: ReadonlySet<string> = new Set([...AGENT_AUTH_SOURCES, ...TOOL_AUTH_SOURCES].filter((s) => s.optIn).map((s) => s.remotePath));
+
+/** The setting with its opt-in logins taken out, for a host other people can use. */
+export function withoutOptInLogins(logins: HostLogins | undefined): HostLogins | undefined {
+  if (!logins) return logins;
+  const { also: _also, ...rest } = logins;
+  return "only" in rest ? { ...rest, only: rest.only.filter((n) => !OPT_IN_LOGINS.has(n)) } : rest;
+}
+
 export function hostLoginTravels(logins: HostLogins | undefined, name: string): boolean {
+  if (OPT_IN_LOGINS.has(name)) return !!logins && (!!logins.also?.includes(name) || ("only" in logins && logins.only.includes(name)));
   if (!logins) return true;
   return "only" in logins ? logins.only.includes(name) : !logins.off.includes(name);
 }
@@ -427,12 +397,32 @@ export function hostLoginSetting(current: HostLogins | undefined, o: { off?: str
   if (given.length > 1) throw new Error(`use one of --off, --only, --on and --all, not ${given.map((k) => `--${k}`).join(" and ")}`);
   // Which logins travel and which AWS profiles are separate choices: none of these options widens aws back to every profile.
   const aws = current?.aws ? { aws: current.aws } : {};
-  if (o.all) return { off: [], ...aws };
-  if (o.off !== undefined) return { off: parseHostLoginNames(o.off), ...aws };
+  const also = (names: string[]) => (names.length ? { also: names } : {});
+  const kept = [...OPT_IN_LOGINS].filter((n) => hostLoginTravels(current, n));
+  if (o.all) return { off: [], ...aws, ...also(kept) };
+  if (o.off !== undefined) {
+    const off = parseHostLoginNames(o.off);
+    // Only opt-in logins named: that takes them back and leaves the rest of the setting. As a new list it would turn on every login the old one held back.
+    if (off.length && off.every((n) => OPT_IN_LOGINS.has(n))) {
+      if (!current || !off.some((n) => kept.includes(n))) return current;
+      const { also: _also, ...rest } = current;
+      return { ...("only" in rest ? { ...rest, only: rest.only.filter((n) => !off.includes(n)) } : rest), ...also((current.also ?? []).filter((n) => !off.includes(n))) };
+    }
+    return { off: off.filter((n) => !OPT_IN_LOGINS.has(n)), ...aws, ...also(kept.filter((n) => !off.includes(n))) };
+  }
   if (o.only !== undefined) return { only: parseHostLoginNames(o.only), ...aws };
-  if (o.on === undefined || !current) return current;
+  if (o.on === undefined) return current;
   const names = parseHostLoginNames(o.on);
-  return "only" in current ? { only: [...new Set([...current.only, ...names])], ...aws } : { off: current.off.filter((n) => !names.includes(n)), ...aws };
+  const turnedOn = names.filter((n) => OPT_IN_LOGINS.has(n));
+  if (!current && !turnedOn.length) return current;
+  if (current && "only" in current) return { only: [...new Set([...current.only, ...(current.also ?? []), ...names])], ...aws };
+  return { off: (current?.off ?? []).filter((n) => !names.includes(n)), ...aws, ...also([...new Set([...kept, ...turnedOn])]) };
+}
+
+/** What to do about a login its gate refused, or null. An expired Codex access token is routine, and a new Codex sign-in ends the login on every machine that has it. */
+export function skippedLoginAdvice(s: { id: string; reason: string }): string | null {
+  if (s.id === "codex" && s.reason === "access token expired") return "Codex renews it the next time it runs on this machine; a new sign-in would end it on every machine that has it, so ask whoever looks after them first";
+  return s.reason === "access token expired" || s.reason === "logged-out stub" ? `run ${s.id} login on this machine` : null;
 }
 
 /** One kept file from the receiver (session-move parseAgentAuthReceiverOutput's `kept`), as the line that says why and what to do. */
@@ -445,21 +435,26 @@ export function keptLoginNote(kept: string): string {
   if (alone) return `${alone[1]} is not on the host, so its other ~/.aws file stays as it is: the two only change together, and nothing is added there`;
   if (kept === "~/.aws other-profiles") return "~/.aws kept: the host holds another set of AWS profiles than this machine's setting for it, and its files and its setting stay as they are (cast hosts logins <host> shows both)";
   if (kept.endsWith(" not-there")) return `${kept.slice(0, -" not-there".length)} login not there, so not added`;
+  const held = /^(.*) held$/.exec(kept);
+  if (held) return `${held[1]} kept: the host keeps its records (its never-touch list, cast ws hold), so a push deletes nothing there`;
+  const env = /^(.*) env-held$/.exec(kept);
+  if (env) return `${env[1]} in the host's ~/.claude/settings.json kept as it is: the host keeps its records (its never-touch list, cast ws hold), so a push removes no key there and overwrites none that no laptop is known to have put there`;
   const pinned = /^(.*) host-profile$/.exec(kept);
   if (pinned) return `${pinned[1]} kept: the host was given its own AWS profiles by a newer change on another machine (cast hosts logins <host> shows and changes this machine's setting)`;
-  return `${kept} — the host's copy is newer; run codex login on this machine to re-own the grant`;
+  return `${kept} — the host's copy is newer, so it stays`;
 }
 
 /** The setting in a few words, for `cast hosts ls`. */
 export function describeHostLogins(logins: HostLogins | undefined): string {
   if (!logins) return "all";
   const aws = hostLoginTravels(logins, "aws") ? describeAwsProfiles(logins.aws) : "";
-  if ("only" in logins) return (logins.only.length ? `only ${logins.only.join(", ")}` : "none but claude") + aws;
-  return (logins.off.length ? `all but ${logins.off.join(", ")}` : "all") + aws;
+  const also = logins.also?.length ? `, plus ${logins.also.join(", ")}` : "";
+  if ("only" in logins) return (logins.only.length ? `only ${logins.only.join(", ")}` : "none but claude") + aws + also;
+  return (logins.off.length ? `all but ${logins.off.join(", ")}` : "all") + aws + also;
 }
 
 /** The exact filenames the daemon's fs.watch reacts to, per source directory. */
-export const AGENT_AUTH_WATCH_FILES: ReadonlySet<string> = new Set(["auth.json", "oauth_creds.json", "google_accounts.json", "settings.json"]);
+export const AGENT_AUTH_WATCH_FILES: ReadonlySet<string> = new Set(["auth.json", "oauth_creds.json", "google_accounts.json", "settings.json", ANTIGRAVITY_LOGIN_FILE]);
 
 /** The directories the daemon watches for a login change (existing ones only). */
 export function agentAuthWatchDirs(home: string, env: NodeJS.ProcessEnv = process.env): string[] {
@@ -616,7 +611,7 @@ export function collectAgentAuthBundle(opts: CollectOptions): CollectedBundle {
     const gate = source.gate(raw, now);
     if (gate.ship === null) { skipped.push({ id: source.id, reason: gate.reason ?? "not pushable" }); continue; }
     shipped.add(source.id);
-    files.push({ path: source.remotePath, content: gate.ship, mode: 0o600, ...(gate.lastRefresh !== undefined ? { last_refresh: gate.lastRefresh } : {}) });
+    files.push({ path: source.remotePath, content: gate.ship, mode: 0o600, ...(gate.lastRefresh !== undefined ? { last_refresh: gate.lastRefresh } : {}), ...(gate.grant ? { grant: gate.grant } : {}) });
   }
   // One narrowed file without the other would leave the host's old one beside it: send both or neither.
   const awsWhole = !awsOnly || (shipped.has("aws-config") && shipped.has("aws-credentials"));
@@ -648,7 +643,7 @@ export function bundleHash(bundle: AgentAuthBundle): string {
   const canonical = {
     user_id: bundle.origin.user_id,
     device_id: bundle.origin.device_id,
-    files: [...bundle.files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, content: f.content, mode: f.mode, last_refresh: f.last_refresh ?? null })),
+    files: [...bundle.files].sort((a, b) => a.path.localeCompare(b.path)).map((f) => ({ path: f.path, content: f.grant ?? f.content, mode: f.mode, last_refresh: f.last_refresh ?? null })),
     absent: [...bundle.absent].sort(),
     claudeEnv: bundle.claudeEnv ? Object.keys(bundle.claudeEnv).sort().map((k) => [k, bundle.claudeEnv![k]]) : null,
     codexTrustPaths: [...bundle.codexTrustPaths].sort(),
@@ -675,7 +670,7 @@ export function assertNoLaptopPaths(bundle: AgentAuthBundle, home: string): void
 
 /** The bundle's one-line description for logs: which harnesses ship. */
 export function describeBundle(bundle: AgentAuthBundle): string {
-  const ids = [...new Set(bundle.files.map((f) => [...AGENT_AUTH_SOURCES, ...TOOL_AUTH_SOURCES].find((s) => s.remotePath === f.path)?.id ?? (f.path.startsWith(`~/${GCLOUD_LOGIN_DIR}/`) ? "gcloud" : f.path)))].filter((id) => id !== "gemini-accounts");
+  const ids = [...new Set(bundle.files.map((f) => [...AGENT_AUTH_SOURCES, ...TOOL_AUTH_SOURCES].find((s) => s.remotePath === f.path)?.id ?? (f.path.startsWith(`~/${GCLOUD_LOGIN_DIR}/`) ? "gcloud" : f.path)))].filter((id) => id !== "gemini-accounts" && !id.startsWith("antigravity-session"));
   const env = bundle.claudeEnv ? Object.keys(bundle.claudeEnv).length : 0;
   return `${ids.length ? ids.join(", ") : "no logins"}${env ? `, ${env} env key${env === 1 ? "" : "s"}` : ""}${bundle.codexTrustPaths.length ? `, trust ${bundle.codexTrustPaths.length}` : ""}`;
 }
@@ -727,9 +722,7 @@ export function planAgentAuthPush(hosts: RemoteHost[], hash: string, lastByHost:
  * cloud session with `--agent opencode` must not find an auth file and no binary.
  */
 // Each entry is the client's BINARY name, which every user of this list probes
-// (`<bin> --version`, ~/.local/bin/<bin>): Antigravity's is `agy`. agy keeps its
-// login in the OS keychain, not a file, so no auth source ships it; a host signs
-// in itself.
+// (`<bin> --version`, ~/.local/bin/<bin>): Antigravity's is `agy`.
 export type InstallableClient = "claude" | "codex" | "gemini" | "grok" | "opencode" | "pi" | "agy";
 export const INSTALLABLE_CLIENTS: readonly InstallableClient[] = ["claude", "codex", "gemini", "grok", "opencode", "pi", "agy"];
 

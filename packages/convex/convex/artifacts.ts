@@ -24,7 +24,8 @@ import { currentMembershipVisibility } from "./teamVisibility";
 import { v } from "convex/values";
 import { MAX_ARTIFACT_BYTES, MAX_ARTIFACT_MB, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_MB, accessSummary, artifactUrl, lineDiff, teamGateRefusal, type DiffOp } from "./lib/artifactRules";
 export { MAX_ARTIFACT_BYTES, MAX_ARTIFACT_MB, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_MB, accessSummary, artifactUrl, lineDiff, teamGateRefusal, type DiffOp };
-import { query, mutation, internalQuery, internalMutation } from "./_generated/server";
+import { query, mutation as rawMutation, internalQuery, internalMutation } from "./_generated/server";
+import { liveSignInMutation } from "./lib/auth";
 import { internal } from "./_generated/api";
 import { patchPageAccess } from "./lib/heldCopies";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -46,8 +47,8 @@ import type { WorkspaceKey } from "./lib/accessKeys";
 import { pageWorkspace, stampPageWorkspace } from "./lib/pageWorkspace";
 import { pageThreadParticipants, touchThread } from "./threadReads";
 import { evidencePatch, resolveEvidenceBinding } from "./taskEvidence";
-import { CARD_GATE_MESSAGE, editLinkOpens, gateFailure, isExpired, isGated, isMemberGated, mTokenHolder, teamGateMessage } from "./lib/artifactGates";
-import { type GateReads, gateKeysFor, mayNamePage, memberGateAdmits, memberKeysFor, opensWith, pageToUpdate, readerKeyAdmits, audienceChange } from "./lib/cardPages";
+import { CARD_GATE_MESSAGE, editLinkOpens, gateFailure, isExpired, isGated, isMemberGated, isReaderKey, mTokenHolder, READER_KEY_READS, teamGateMessage } from "./lib/artifactGates";
+import { type GateReads, gateKeysFor, mayNamePage, memberGateAdmits, memberKeysFor, opensWith, pageToUpdate, readerKeyAdmits, startsClosed, audienceChange, listKeepsPageReaders } from "./lib/cardPages";
 import { CLI_LIST_LIMIT, cliListRow, everyPage, toCliRow, pageStanding } from "./lib/artifactList";
 import { regulatedTeamFor, teamPolicyRefusal } from "./lib/teamPolicyGuard";
 import { isRegulatedTeam } from "./lib/accessLog";
@@ -79,6 +80,8 @@ export const MAX_COMMENT_CHARS = 2000;
 // Slugs and keys come from a leaf module so other features (guest call
 // links) mint unguessable strings the same way without loading this graph.
 import { newSecret, newSlug } from "./lib/slug";
+
+const mutation = liveSignInMutation(rawMutation);
 export { newSecret, newSlug };
 
 // ---------------------------------------------------------------------------
@@ -522,7 +525,7 @@ type AccessPatch = {
 function buildAccessPatch(set: AccessPatch): Partial<Doc<"artifacts">> {
   const patch: Record<string, unknown> = {};
   if (set.team_gate) patch.team_gate = set.team_gate;
-  if (set.card_only === false) patch.card_gate = undefined;
+  if (set.card_only === false) Object.assign(patch, { card_gate: undefined, opened_on_purpose: true });
   if (set.password_hash !== undefined) patch.password_hash = set.password_hash ?? undefined;
   if (set.email_gate !== undefined) patch.email_gate = set.email_gate || undefined;
   if (set.expires_at !== undefined) patch.expires_at = set.expires_at ?? undefined;
@@ -733,6 +736,8 @@ export const upsertFromPublish = internalMutation({
     slug: v.optional(v.string()),
     owner_key: v.optional(v.string()),
     access: v.optional(accessPatchValidator),
+    // The action let live data through because the new page starts closed, so it does, whatever changed in between.
+    closed: v.optional(v.boolean()),
     assets: v.optional(assetInputValidator),
     thumb_storage_id: v.optional(v.id("_storage")),
     // The parsed "app" block of the page's declaration (shared/contracts/pageApp).
@@ -824,7 +829,8 @@ export const upsertFromPublish = internalMutation({
       slug = newSlug();
     }
     const ownerKey = args.owner_key ?? newSecret();
-    const accessPatch = { ...(args.access ? buildAccessPatch(args.access) : {}), ...gatePatch(null, args.access?.team_gate), ...(args.access?.card_only ? { card_gate: [] } : {}) };
+    const closed = args.closed || (await startsClosed(ctx, { user_id: args.user_id, source_path: args.source_path, session: args.session_conversation_id, force_new: args.force_new, card_only: args.access?.card_only }));
+    const accessPatch = { ...(args.access ? buildAccessPatch(args.access) : {}), ...gatePatch(null, args.access?.team_gate), ...(closed ? { card_gate: [] } : {}) };
 
     const id = await ctx.db.insert("artifacts", {
       slug,
@@ -865,6 +871,7 @@ export const upsertFromPublish = internalMutation({
       url: artifactUrl(slug),
       version: 1,
       updated: false,
+      ...(closed && !args.access?.card_only ? { note: `New page, closed, because this file's page belongs to another session. ${fresh.team_gate ? "It opens for you and its team's members, signed in." : "It opens for you alone until a decision uses it."}` } : {}),
       owner_key: ownerKey,
       edit_url: fresh.edit_mode === "link" && fresh.edit_key ? `${artifactUrl(slug)}#ed=${fresh.edit_key}` : null,
     };
@@ -915,7 +922,7 @@ export const ownPage = internalQuery({
   },
 });
 
-type AudienceAnswer = Awaited<ReturnType<typeof pageStanding>> & Awaited<ReturnType<typeof audienceChange>>["said"] & { done: boolean };
+type AudienceAnswer = Awaited<ReturnType<typeof pageStanding>> & Omit<Awaited<ReturnType<typeof audienceChange>>["said"], "skip"> & { skip: Awaited<ReturnType<typeof audienceChange>>["said"]["skip"] | "not_known"; done: boolean };
 
 export const applyManage = internalMutation({
   args: {
@@ -940,7 +947,7 @@ export const applyManage = internalMutation({
     // Apart from `card_only`, which a publish sends for every page a decision carries and which leaves an open one open.
     // It is judged and written in this one transaction, and the answer says how the page stood and what was done.
     audience: v.optional(v.union(v.literal("team"), v.literal("public"))),
-    dry_run: v.optional(v.boolean()),
+    dry_run: v.optional(v.boolean()), from_list: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<{ ok: true; page?: AudienceAnswer }> => {
     if (args.dry_run && !args.audience) throw new Error("dry_run goes with audience");
@@ -953,7 +960,11 @@ export const applyManage = internalMutation({
       const refusal = gate ? teamGateRefusal(gate.team_name, access) : null;
       if (refusal) throw new Error(refusal);
       const change = args.audience ? await audienceChange(ctx, row, args.audience, !!gate) : null;
-      if (change) page = { ...(await pageStanding(ctx, row)), ...change.said, done: !!change.patch && !args.dry_run };
+      // A list must not lose a decision, including one filed since its preflight. This check and the write are atomic.
+      const held = args.from_list && args.audience === "team" && !!change?.patch && (!!change.said.older_decisions || !(await listKeepsPageReaders(ctx, row, change.patch.card_gate ?? [])));
+      if (change) page = { ...(await pageStanding(ctx, row)), ...change.said, ...(held ? { skip: "not_known" as const, decisions: [], teams: [], older_decisions: 0 } : {}), done: !!change.patch && !args.dry_run && !held };
+      // Said of a page that is open already, it is a choice all the same, and a later decision leaves it open.
+      if (args.audience === "public" && page?.skip === "already_open" && !args.dry_run) await ctx.db.patch(row._id, { opened_on_purpose: true });
       if (change && !page?.done) return { ok: true, page };
       const patch: Record<string, unknown> = { ...buildAccessPatch(access), ...change?.patch, ...gatePatch(row, gate?.team_id) };
       if (title !== undefined) patch.title = title.slice(0, 200);
@@ -994,7 +1005,7 @@ export const recordView = mutation({
       .query("artifacts")
       .withIndex("by_slug", (q) => q.eq("slug", args.slug))
       .first();
-    if (!artifact) return { ok: false };
+    if (!artifact || isReaderKey(args.m)) return { ok: false }; // a reader key writes nothing, a view included
     if (await gateFailure(artifact, { k: args.k, e: args.e, m: args.m }, (h) => teamGateAdmitsHolder(ctx, artifact, h))) return { ok: false };
     // A regulated team's page: one audit entry per reader per open (lib/accessLog),
     // ahead of the view budget: repeats collapse there, so an over-budget open is still recorded.
@@ -1253,6 +1264,7 @@ export async function commentAdmission(
   presented: { owner_key?: string; edit_key?: string; identity_token?: string; k?: string; e?: string; m?: string; from_app?: boolean },
 ): Promise<PageAdmission> {
   const admission = await pageAdmission(ctx, artifact, presented);
+  if (isReaderKey(presented.m)) return { ...admission, blocked: READER_KEY_READS };
   if (!admission.blocked || !presented.from_app || presented.identity_token || !admission.identity) return admission;
   const inApp = admission.role === "owner"
     || (admission.role === "teammate" && !isExpired(artifact) && (await passesMemberGate(ctx, artifact, admission.identity.user._id)));
@@ -1930,9 +1942,9 @@ export async function viewerSeesPage(ctx: { db: QueryCtx["db"] }, viewerId: Id<"
 /** Whether a member-gated page's token admits whoever presents it: it must be
  * a genuine token for this page, and the gate must still admit the person it
  * was handed to today (memberGateAdmits). */
-export async function teamGateAdmitsHolder(ctx: { db: QueryCtx["db"] }, artifact: Doc<"artifacts">, holder: string): Promise<boolean> {
+export async function teamGateAdmitsHolder(ctx: { db: QueryCtx["db"] }, artifact: Doc<"artifacts">, holder: string, now = Date.now()): Promise<boolean> {
   const userId = ctx.db.normalizeId("users", holder);
-  return userId ? await memberGateAdmits(ctx, artifact, userId) : await readerKeyAdmits(ctx, artifact, holder);
+  return userId ? await memberGateAdmits(ctx, artifact, userId) : await readerKeyAdmits(ctx, artifact, holder, now);
 }
 
 /** Whether a teammate who sees the page may act on it from the app, where no key is presented: always on a page with no
@@ -1953,14 +1965,15 @@ export const pageDataRefusal = internalQuery({
   },
 });
 
-/** For the serve route: whether `m` opens this member-gated page right now. */
+/** For the serve route: whether `m` opens this member-gated page right now. A reader key ends by the clock, so its caller
+ *  says the time (`at`): the answer is never one kept from before. */
 export const teamGateAdmits = internalQuery({
-  args: { artifact_id: v.id("artifacts"), m: v.string() },
+  args: { artifact_id: v.id("artifacts"), m: v.string(), at: v.optional(v.number()) },
   handler: async (ctx, args): Promise<boolean> => {
     const artifact = await ctx.db.get(args.artifact_id);
     if (!artifact || !isMemberGated(artifact)) return false;
     const holder = await mTokenHolder(artifact, args.m);
-    return !!holder && (await teamGateAdmitsHolder(ctx, artifact, holder));
+    return !!holder && (await teamGateAdmitsHolder(ctx, artifact, holder, args.at));
   },
 });
 

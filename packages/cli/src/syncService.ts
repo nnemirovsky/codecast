@@ -30,28 +30,9 @@ import { MAX_USER_FILE_SIZE, fileBasename, mediaTypeForFile } from "@codecast/sh
 import { filesForWire, type SyncFile } from "./userFiles.js";
 import { callFrameAtPath, referenceCallFrames } from "./callFrameRefs.js";
 import type { DriftMessage, FolderDriftTracker } from "./folderDrift.js";
+import { wellFormedJsonBody } from "./wellFormedJson.js";
+export { wellFormedJsonBody };
 export { filesForWire, type SyncFile } from "./userFiles.js";
-
-// The backend parses every request's args with serde_json, which refuses a
-// string escape holding half of a UTF-16 surrogate pair; the call then fails
-// as "Invalid arguments provided" before any function runs, on every retry.
-// Transcripts hold such halves wherever a tool or the agent cut an emoji, so
-// one old message could make a whole addMessages chunk undeliverable (dropped
-// after 15 retries, 2026-12-14).
-//
-// JSON.stringify writes a paired surrogate as the raw character and only a
-// lone half as a `\udXXX` escape, so in its output every such escape preceded
-// by an odd run of backslashes is a lone half. Each becomes U+FFFD, the same
-// replacement the backend makes on writes (convex/lib/wellFormed.ts): a cut
-// emoji costs one character, not the message.
-const LONE_SURROGATE_ESCAPE = /(?<!\\)((?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
-
-/** A JSON.stringify output with every lone-surrogate escape replaced by U+FFFD. */
-export function wellFormedJsonBody(body: string): string {
-  LONE_SURROGATE_ESCAPE.lastIndex = 0;
-  if (!LONE_SURROGATE_ESCAPE.test(body)) return body;
-  return body.replace(LONE_SURROGATE_ESCAPE, "$1\\ufffd");
-}
 
 const fetchWithIngestDeadline = ((input, init) => {
   const deadline = currentTranscriptDeadline();
@@ -895,25 +876,18 @@ export class SyncService {
     });
   }
 
-  private async existingMessageUuids(conversationId: string, messageUuids: string[]): Promise<Set<string> | null> {
+  /** A failure throws. To a retry, no answer read as "none of them" would write an old copy over the line the server has. */
+  private async existingMessageUuids(conversationId: string, messageUuids: string[]): Promise<Set<string>> {
     if (messageUuids.length === 0) return new Set();
     await this.throttle();
-    try {
-      return await this.guarded(async () => {
-        const existing = await this.client.query(
-          "messages:existingMessageUuids" as any,
-          {
-            conversation_id: conversationId,
-            message_uuids: messageUuids,
-            api_token: this.apiToken,
-          }
-        );
-        return new Set(Array.isArray(existing) ? existing : []);
-      });
-    } catch (error) {
-      if (error instanceof AuthExpiredError) throw error;
-      return null;
-    }
+    return this.guarded(async () => {
+      const existing = await withTimeout(
+        this.client.query("messages:existingMessageUuids" as any, { conversation_id: conversationId, message_uuids: messageUuids, api_token: this.apiToken }),
+        ADD_MESSAGES_BATCH_TIMEOUT_MS,
+        "existingMessageUuids"
+      );
+      return new Set(Array.isArray(existing) ? existing : []);
+    });
   }
 
   /** One stat or read of a file an agent named, bounded (LOCAL_FILE_IO_TIMEOUT_MS). */
@@ -1509,6 +1483,7 @@ export class SyncService {
     model?: string;
     usage?: import("./parser.js").ClaudeUsage;
     apiMessageId?: string;
+    coversUntil?: number;
   }): Promise<string> {
     await whenVaultSettled();
     await this.throttle();
@@ -1583,6 +1558,7 @@ export class SyncService {
           timestamp: params.timestamp,
           usage: params.usage,
           api_message_id: params.apiMessageId,
+          covers_until: params.coversUntil,
           api_token: this.apiToken,
         }
       );
@@ -1606,8 +1582,11 @@ export class SyncService {
       model?: string;
     usage?: import("./parser.js").ClaudeUsage;
     apiMessageId?: string;
+      coversUntil?: number;
     /** The uuid the turn was sent under, when Claude recorded it under its own (parser.ts ParsedMessage.sourceUuid). Read by the ledger stamp; never uploaded. */
     sourceUuid?: string;
+    /** A line of a live stream, sent again under its uuid as it grows. A retry holds the newest copy, so it is sent also when the server has the line. */
+    grows?: boolean;
     /** Set by the ledger stamp below; a caller never passes it. */
     deliveryIds?: string[];
     }>;
@@ -1693,25 +1672,10 @@ export class SyncService {
         timestamp: msg.timestamp,
         usage: msg.usage,
         api_message_id: msg.apiMessageId,
+        covers_until: msg.coversUntil,
         ...(msg.deliveryIds?.length ? { delivery_ids: msg.deliveryIds } : {}),
       });
       preparedIndexes?.set(preparedMessages[preparedMessages.length - 1], inputIndex);
-    }
-
-    let sendMessages = preparedMessages;
-    if (params.reconcileRemoteExisting) {
-      const uuids = sendMessages
-        .map((msg) => msg.message_uuid)
-        .filter((uuid): uuid is string => typeof uuid === "string" && uuid.length > 0);
-      if (uuids.length > 0) {
-        const existing = await this.existingMessageUuids(params.conversationId, uuids);
-        if (existing && existing.size > 0) {
-          sendMessages = sendMessages.filter((msg) => !msg.message_uuid || !existing.has(msg.message_uuid));
-          if (sendMessages.length === 0) {
-            return { inserted: 0, ids: [] };
-          }
-        }
-      }
     }
 
     // Batch by bytes, not just count. A single message can carry a large
@@ -1722,11 +1686,19 @@ export class SyncService {
     // every retry identically, and because sync advances the file position only
     // after a batch lands, the whole tail behind it stays stuck forever. An
     // oversized single message still goes out alone (one message can't split).
-    const batches = chunkMessagesBySize(sendMessages);
-
+    //
     // Serialize the actual writes per conversation so concurrent sync triggers
-    // don't stampede the one conversation doc (see conversationWriteChains).
+    // don't stampede the one conversation doc (see conversationWriteChains). What
+    // the server has is asked in here too: a pass that holds the lock may be sending it.
     return this.withConversationLock(params.conversationId, async () => {
+      let sendMessages = preparedMessages;
+      if (params.reconcileRemoteExisting) {
+        const uuids = sendMessages.map((msg) => msg.message_uuid).filter((uuid): uuid is string => typeof uuid === "string" && uuid.length > 0);
+        const existing = await this.existingMessageUuids(params.conversationId, uuids);
+        const growing = new Set(params.messages.flatMap((msg) => (msg.grows && msg.messageUuid) || []));
+        sendMessages = sendMessages.filter((msg) => !msg.message_uuid || !existing.has(msg.message_uuid) || growing.has(msg.message_uuid));
+      }
+      const batches = chunkMessagesBySize(sendMessages);
       let totalInserted = 0;
       const allIds: string[] = [];
 
@@ -2381,7 +2353,7 @@ export class SyncService {
   // looping session keeps working out of the user's active queue; a plain
   // stash pops back into the inbox on the wake. Human/agent sends omit it.
   // A `clientId` makes a retried send land once.
-  async sendMessageToSession(conversationId: string, content: string, origin?: "scheduler", clientId?: string): Promise<string | null> {
+  async sendMessageToSession(conversationId: string, content: string, origin?: "scheduler", clientId?: string, triggerClaim?: { task_id: string; generation: number; daemon_id: string }): Promise<string | null> {
     if (!this.apiToken) return null;
     return this.guarded(async () => {
       const result = await this.mutate(
@@ -2391,6 +2363,7 @@ export class SyncService {
           content,
           ...(origin ? { origin } : {}),
           ...(clientId ? { client_id: clientId } : {}),
+          ...(triggerClaim ? { trigger_claim: triggerClaim } : {}),
           api_token: this.apiToken,
         },
       );
@@ -2648,13 +2621,13 @@ export class SyncService {
     }
   }
 
-  async checkManagedSession(conversationId: string): Promise<{ managed: boolean; session_id?: string; pid?: number } | null> {
+  async checkManagedSession(conversationId: string): Promise<{ managed: boolean; session_id?: string; pid?: number; permission_mode?: string } | null> {
     try {
-      const result = await this.client.query("managedSessions:isSessionManaged" as any, {
+      // A resume waits on this: a half-open connection must not hold it.
+      return await withTimeout(this.client.query("managedSessions:isSessionManaged" as any, {
         conversation_id: conversationId,
         api_token: this.apiToken,
-      });
-      return result;
+      }), 5_000, "isSessionManaged");
     } catch {
       return null;
     }
@@ -2862,7 +2835,7 @@ export class SyncService {
     if (!this.apiToken) return null;
     return await this.mutate(
       "agentTasks:claimTask" as any,
-      { api_token: this.apiToken, task_id: taskId, daemon_id: daemonId, ...(requireWatch ? { require_watch: true } : {}) }
+      { api_token: this.apiToken, task_id: taskId, daemon_id: daemonId, delivery_protocol: "claim-v1", ...(requireWatch ? { require_watch: true } : {}) }
     );
   }
 
@@ -2874,6 +2847,12 @@ export class SyncService {
     } catch {
       return null;
     }
+  }
+
+  /** Gives back firings this daemon claimed and never started. Throws when the backend does not answer. */
+  async handBackFirings(firings: Array<{ task_id: string; claimed_at?: number }>, daemonId: string): Promise<number> {
+    if (!this.apiToken) return 0;
+    return await this.mutate("agentTasks:handBackFirings" as any, { api_token: this.apiToken, daemon_id: daemonId, firings });
   }
 
   async renewTaskLease(taskId: string, daemonId: string): Promise<boolean | null> {
@@ -2889,7 +2868,7 @@ export class SyncService {
     }
   }
 
-  async completeTaskRun(taskId: string, daemonId: string, summary?: string, conversationId?: string, runSessionUuid?: string): Promise<boolean> {
+  async completeTaskRun(taskId: string, daemonId: string, summary?: string, conversationId?: string, runSessionUuid?: string, firingGeneration?: number): Promise<boolean> {
     if (!this.apiToken) return false;
     try {
       const result = await this.mutate(
@@ -2901,6 +2880,7 @@ export class SyncService {
           summary,
           conversation_id: conversationId,
           run_session_uuid: runSessionUuid,
+          ...(firingGeneration !== undefined ? { firing_generation: firingGeneration } : {}),
         }
       );
       return result as boolean;
@@ -2909,12 +2889,12 @@ export class SyncService {
     }
   }
 
-  async failTaskRun(taskId: string, daemonId: string, error?: string, runSessionUuid?: string): Promise<boolean> {
+  async failTaskRun(taskId: string, daemonId: string, error?: string, runSessionUuid?: string, firingGeneration?: number): Promise<boolean> {
     if (!this.apiToken) return false;
     try {
       const result = await this.mutate(
         "agentTasks:failTaskRun" as any,
-        { api_token: this.apiToken, task_id: taskId, daemon_id: daemonId, error, run_session_uuid: runSessionUuid }
+        { api_token: this.apiToken, task_id: taskId, daemon_id: daemonId, error, run_session_uuid: runSessionUuid, ...(firingGeneration !== undefined ? { firing_generation: firingGeneration } : {}) }
       );
       return result as boolean;
     } catch {

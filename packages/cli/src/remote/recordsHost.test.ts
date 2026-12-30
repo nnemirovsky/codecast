@@ -1,5 +1,5 @@
 /** What a laptop's copies do per machine, through the real functions and a stand-in ssh that runs each command in a throwaway home. */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +8,7 @@ import { mirrorHomeToHost, runMirrorTick } from "../cloud/mirror/push";
 import { startStandaloneMirror } from "../cloud/mirror/runner";
 import { mirrorForPrepare, readyHostHome, type ReadyHostHomeOptions } from "../cloud/prepare";
 import { syncChoice } from "../hosts/syncChoice";
+import { collectAgentAuthBundle } from "./agentAuth";
 import { AGENT_AUTH_RECEIVER } from "./agentAuthReceiver.py";
 import { credentialPushScript, replaceFromStdin } from "./credentialPush";
 import { functionBlock } from "../test-helpers/sourceRegion";
@@ -16,6 +17,10 @@ import { LoginRounds, readKeyStore } from "./loginRounds";
 import { copiesTo, withReservation } from "./recordsHost";
 import { copyAgentAuthToRemote, copyAgentAuthToRemoteAsync, copyCredentialToRemote, copyCredentialToRemoteAsync, copyProviderKeysToRemoteAsync, ensureRemoteCodexTrust, shq, sshBase, sshDestination, type RemoteHost } from "./session-move";
 import { SHARED_HOST_PUSH_GUARD } from "./sharedHostGuard";
+
+// The copies start dozens of real shells and Pythons, which take seconds on a
+// busy host. A test cut off midway goes on copying into the next one's home.
+setDefaultTimeout(60_000);
 
 const READ = Date.parse("2026-12-01T00:00:00Z");
 let dir: string, there: string, saved: NodeJS.ProcessEnv;
@@ -186,6 +191,46 @@ describe("the login copies", () => {
     expect((await copyAgentAuthToRemoteAsync(host, bundle)).said).toBe("the agent logins in step");
     expect(fs.readdirSync(there).sort()).toEqual([".claude", ".codecast"]);
     expect(fs.readdirSync(path.join(there, ".codecast"))).toEqual(["provider-keys.json"]);
+  });
+
+  test("an opt-in login pushed before the machine was kept for its records is not renewed there", async () => {
+    const token = (access: string) => {
+      const f = path.join(process.env.HOME!, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, JSON.stringify({ token: { access_token: access, refresh_token: "made-up" } }));
+    };
+    const push = (host: RemoteHost) => copyAgentAuthToRemote(host, collectAgentAuthBundle({ home: process.env.HOME!, env: {}, userId: "U", deviceId: "D", logins: host.logins, withClaudeEnv: false }).bundle);
+    const arrived = () => fs.readFileSync(path.join(there, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "utf-8");
+    const said = (reserved_for?: string) => async () => [{ ...row("i-1", reserved_for), shared_team_ids: [] }];
+    writeHosts([entry("i-1", { deviceId: "d-i-1", logins: { off: [], also: ["antigravity"] } })]);
+    token("first");
+    const [free] = await hostReservations(said());
+    const inHand = toRemoteHost(free!.host);
+    expect(push(inHand).pushed).toBe(true);
+    const before = arrived();
+    expect(before).toContain("first");
+    token("second");
+    push(await withReservation(inHand, said("records, until further notice")));
+    expect(arrived()).toBe(before);
+    push(toRemoteHost((await hostReservations(said("records, until further notice")))[0]!.host));
+    expect(arrived()).toBe(before);
+    // Free again, it is renewed.
+    push(toRemoteHost((await hostReservations(said()))[0]!.host));
+    expect(arrived()).toContain("second");
+  });
+
+  test("a machine kept for its records and for CI: no copy reaches it, one label on each of two entries at its address or both on one", async () => {
+    const host = { ...records, reservedFor: "records", alsoForCi: "ci: pool" };
+    for (const entries of [[host], [{ ...records, reservedFor: "records" }, { ...records, id: "i-9", reservedFor: "ci: pool" }]]) {
+      writeHosts(entries);
+      const h = toRemoteHost(entries[0]!);
+      expect(copiesTo(h)).toMatchObject({ signIns: "none", home: false, why: expect.stringContaining("nothing is sent there") });
+      const outcomes = [copyCredentialToRemote(h), await copyCredentialToRemoteAsync(h), await copyProviderKeysToRemoteAsync(h, "{}"), await copyProviderKeysToRemoteAsync(h, null),
+        copyAgentAuthToRemote(h, bundle), await copyAgentAuthToRemoteAsync(h, bundle), ensureRemoteCodexTrust(h, "/w", { userId: "U", deviceId: "D" })];
+      expect(outcomes.every((o) => o.pushed && !!o.said)).toBe(true);
+      await mirrorHomeToHost(h, { force: true });
+      expect(calls()).toEqual([]);
+    }
   });
 
   test("no provider keys here, or a trust entry for a moved session: nothing is sent at all", async () => {
@@ -405,7 +450,7 @@ describe("the daemon's login rounds", () => {
     expect(agents.match(/\w*Hosts\(/g)).toEqual(["pushAgentAuthToRemoteHosts(", "reachableTransferHosts("]);
     expect(agents).toContain("of agentAuthPushGroups(reachable, remoteHome)");
     expect(agents).toContain("const hosts = planAgentAuthPush(members, hash, lastPushedAgentAuthHashByHost, opts);\n");
-    expect(agents).toMatch(/for \(const host of hosts\) \{\s+const key = agentAuthHostKey\(host\);\s+loginRounds\.renewalsOnly\(host\);\s+const res = await copyAgentAuthToRemoteAsync\(host, bundle\);/);
+    expect(agents).toMatch(/for \(const host of hosts\) \{\s+const key = agentAuthHostKey\(host\);\s+loginRounds\.renewalsOnly\(host\);\s+const sent = await bundleToSend\(host, bundle\);\s+const res = await copyAgentAuthToRemoteAsync\(host, sent\);/);
     // No host is skipped before its copy: the one `continue` follows a failed one.
     expect(agents.match(/\bcontinue\b/g)).toHaveLength(1);
     expect(agents.indexOf("continue")).toBeGreaterThan(agents.indexOf("if (!res.pushed)"));
@@ -462,6 +507,28 @@ describe("a wake or a start", () => {
       fs.rmSync(path.join(dir, "calls"), { recursive: true });
       fs.mkdirSync(path.join(dir, "calls"));
     }
+  });
+
+  test("opened to a team, or turned off, while it is set up: the Antigravity login is not sent, and the rest is", async () => {
+    const put = (rel: string, text: string) => { const f = path.join(dir, "home", rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
+    put(".gemini/antigravity-cli/antigravity-oauth-token-unified", JSON.stringify({ token: { access_token: "a", refresh_token: "made-up" } }));
+    put(".netrc", "machine x login a password b\n");
+    const cloud = entry("i-1", { deviceId: "d-i-1", logins: { off: [], also: ["antigravity"] } });
+    const antigravity = ["~/.gemini/antigravity-cli/antigravity-oauth-token-unified", "~/.gemini/antigravity-cli/antigravity-oauth-token-unified-session", "~/.gemini/antigravity-unified-session"];
+    const start = async (during: (teams: string[]) => void) => {
+      writeHosts([cloud]);
+      const teams: string[] = [];
+      let sent: string[] = [];
+      await steps(cloud, {
+        reservations: async () => [{ ...row("i-1"), shared_team_ids: [...teams] }],
+        hostSetup: () => { during(teams); return { report: { ok: true, applied: true }, spec: { packages: [], services: [], run: [] } }; },
+        loginsDeps: { pushClaude: () => ({ pushed: true }), push: (_h, b) => { sent = b.files.map((f) => f.path).sort(); return { pushed: true, kept: [] }; }, sources: () => ({ home: path.join(dir, "home"), env: {}, now: 0, deviceId: "D" }) },
+      });
+      return sent;
+    };
+    expect(await start(() => {})).toEqual([...antigravity, "~/.netrc"].sort());
+    expect(await start((teams) => { teams.push("team"); })).toEqual(["~/.netrc"]);
+    expect(await start(() => { patchHost("i-1", { logins: undefined }); })).toEqual(["~/.netrc"]);
   });
 
   test("a label set since the last read holds for this very start", async () => {

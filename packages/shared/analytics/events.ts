@@ -79,6 +79,8 @@ export const CODECAST_EVENTS = defineCatalog({
     model: { type: "string", max: 48 },
     ok: { type: "boolean" },
     estimated: { type: "boolean" },
+    // Why it gave no answer.
+    error: { type: "string", max: 120, optional: true },
     input_tokens: COUNT,
     output_tokens: COUNT,
   },
@@ -100,6 +102,9 @@ export const CODECAST_EVENTS = defineCatalog({
   scheduled_job_lag: { seconds: COUNT, waiting: { type: "boolean" } },
 
   // Install and activation funnel (Convex, identified by users._id).
+  phone_panel_opened: { source: { type: "string", values: ["setup", "notifications", "settings"] } },
+  phone_pairing_started: {},
+  phone_paired: {},
   setup_token_generated: {},
   cli_authed: { method: { type: "string", values: ["browser", "setup_token"] } },
   cli_daemon_connected: {

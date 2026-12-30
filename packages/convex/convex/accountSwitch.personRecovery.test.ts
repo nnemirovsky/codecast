@@ -17,6 +17,12 @@ test("a person's recovery mode applies to every machine they run", async () => {
     // Two laptops online that disagree: the fresher one says "off".
     await ctx.db.insert("devices", { user_id: id, device_id: "mac-a", last_seen: now - 10_000, cc_auto_continue: true, cc_accounts: { profiles: [] } } as any);
     await ctx.db.insert("devices", { user_id: id, device_id: "mac-b", last_seen: now - 1_000, cc_accounts: { profiles: [] } } as any);
+    for (const fleet_store of [true, false]) {
+      await ctx.db.insert("devices", {
+        user_id: id, device_id: fleet_store ? "cloud" : "pushed", is_remote: true,
+        last_seen: now, cc_accounts: { profiles: [], fleet_store },
+      } as any);
+    }
     return id;
   });
   const as = t.withIdentity({ subject: `${userId}|session` });
@@ -29,8 +35,10 @@ test("a person's recovery mode applies to every machine they run", async () => {
   expect((await as.query(api.accountSwitch.recoveryStatus, {}))?.mode).toBe("resume");
   const roster = await as.query(api.accountSwitch.listAccountProfiles, {});
   expect(roster?.devices.map((d) => [d.device_id, d.auto_continue]).sort()).toEqual([
+    ["cloud", true],
     ["mac-a", true],
     ["mac-b", true],
+    ["pushed", true],
   ]);
 });
 
@@ -56,4 +64,24 @@ test("the inbox sees a machine's waiting sessions until the queue drains", async
   await t.run(ctx => ctx.db.patch(device, { cc_accounts: { profiles: [] } }));
   expect(await read()).toBeUndefined();
   expect(await seenAt()).toBeUndefined();
+});
+
+test("the inbox sees which stopped sessions a machine is waking, until the last has gone", async () => {
+  const t = convexTest(schema, allModules);
+  const now = Date.now();
+  const { userId, device, ids } = await t.run(async ctx => {
+    const userId = await ctx.db.insert("users", { name: "Ada", email: "ada@example.com" } as any);
+    const conv = () => ctx.db.insert("conversations", { user_id: userId, agent_type: "claude_code", session_id: crypto.randomUUID(), started_at: now, updated_at: now, message_count: 1, is_private: true, status: "active" } as any);
+    const ids = [await conv(), await conv()];
+    const device = await ctx.db.insert("devices", {
+      user_id: userId, device_id: "mac", last_seen: now, cc_accounts: { profiles: [] },
+      cc_auto_switch_state: { throttle_check_at: now + 120_000, limit_probe: { conversation_id: ids[0], at: now, kind: "limit", bucket: 1, staged: ids } },
+    } as any);
+    return { userId, device, ids };
+  });
+  const viewer = t.withIdentity({ subject: `${userId}|session` });
+  const read = async () => (await viewer.query(api.accountSwitch.listAccountProfiles, {}))?.devices[0]?.auto_switch_state?.releasing;
+  expect(await read()).toEqual({ ids, since: now, next_at: now + 120_000 });
+  await t.run(ctx => ctx.db.patch(device, { cc_auto_switch_state: { last_action: "continue" } }));
+  expect(await read()).toBeUndefined();
 });

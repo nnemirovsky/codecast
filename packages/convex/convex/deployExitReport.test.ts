@@ -1,3 +1,4 @@
+import { linkReaderFor } from "./lib/access";
 import { describe, expect, test } from "bun:test";
 import { api } from "./_generated/api";
 import { setup } from "./deployRecord.testkit";
@@ -68,7 +69,7 @@ describe("the output tail", () => {
     expect(after.output_tail!.endsWith("\nthe cause\n")).toBe(true);
     const got = await s.t.query(api.deploys.get, { api_token: s.tokens.ana, ref: "dp-904" });
     expect(got!.output_tail).toBe(after.output_tail);
-    const listed = await s.t.run(async (ctx) => shapeView(ctx, (await ctx.db.get(id))!));
+    const listed = await s.t.run(async (ctx) => shapeView(ctx, (await ctx.db.get(id))!, linkReaderFor(ctx, s.ids.ana)));
     expect("output_tail" in listed).toBe(false);
   });
 });
@@ -104,7 +105,7 @@ describe("the claim names the machine", () => {
     });
     await s.t.mutation(api.users.claimDaemonCommand, { api_token: s.tokens.ana, command_id: cloud, boot_id: "boot-1", device_id: "dev-line3" });
     await s.t.mutation(api.users.claimDaemonCommand, { api_token: s.tokens.ana, command_id: unknown, boot_id: "boot-2", device_id: "dev-gone" });
-    expect((await row(s, id))!.machine).toBe("union-line-3");
+    expect((await row(s, id))!.machine).toBe("Union Line 3");
     expect((await row(s, other))!.machine).toBe("dev-gone");
   });
 

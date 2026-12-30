@@ -21,16 +21,18 @@ import { internal } from "./_generated/api";
 import { grantsContentsWrite, installationForRepo } from "./githubApp";
 import { getInstallationToken } from "./lib/githubAppToken";
 import { installationSaysCanPush, viewerCanPush } from "./lib/githubRest";
+import { appPushAsk, appPushRefusal, type AppPushAsk } from "./lib/hostPushAccess";
 import { Id } from "./_generated/dataModel";
 import { DEVICE_ONLINE_MS } from "./deviceRouting";
 import { enqueueStartSession } from "./lib/startQueue";
 import { enqueuePendingMessage } from "./pendingMessages";
 import { releasePreviousOwner } from "./sessionRelease";
 import { requireClaudeProfileOn } from "./sessionLaunch";
-import { checkoutInUseMessage, CLOUD_AUTOSCALE_MAX_EXTRA_CHOICES, CLOUD_HOST_ACTIONS, isCloudHostSize, CLOUD_LEAVE_OUT_MAX, CLOUD_PLACEMENT_LINE_CHARS, CLOUD_PLACEMENT_LINES_MAX, CLOUD_PLACEMENT_STEPS, fromConvexAgentType, isHttpOrigin, LOCAL_MIRROR_MODES, LOCAL_MIRROR_STATUSES, mirrorLaptops, parseOwnerRepo, type CloudHostAction, type CloudWorkspaceMode, type LocalMirrorMode, type MirrorResolve } from "@codecast/shared/contracts";
+import { requireTakeable } from "./lib/machineChange";
+import { checkoutInUseMessage, CLOUD_AUTOSCALE_MAX_EXTRA_CHOICES, CLOUD_HOST_ACTIONS, CLOUD_HOST_MIN_MEMORY_GB, isOfferedCloudHostSize, CLOUD_LEAVE_OUT_MAX, CLOUD_PLACEMENT_LINE_CHARS, CLOUD_PLACEMENT_LINES_MAX, CLOUD_PLACEMENT_STEPS, fromConvexAgentType, isHttpOrigin, LOCAL_MIRROR_MODES, LOCAL_MIRROR_STATUSES, mirrorLaptops, parseOwnerRepo, type CloudHostAction, type CloudPlacementProgress, type CloudWorkspaceMode, type LocalMirrorMode, type MirrorResolve } from "@codecast/shared/contracts";
 import { resolveConversationRefRanked } from "./conversationSessionLookup";
 import { cloudHostReportValidator, cloudPlacementProgressValidator, hostReadinessValidator, localMirrorFields } from "./lib/cloudHostValidators";
-import { cloudSeedArg, cloudWorkspaceValidator, findSharedCheckoutOccupant } from "./cloudPlacement";
+import { cloudSeedArg, cloudWorkspaceValidator, findSharedCheckoutOccupant, placementFailureText, spawnerNotice } from "./cloudPlacement";
 import { githubAccessAdvice, githubAccessGap, githubTokenFor } from "@codecast/shared/contracts/githubScopes";
 import { handleCancelPeerBrowserExec, handleRequestPeerBrowserExec, handleRequestPeerBrowserLink } from "./lib/peerBrowser";
 
@@ -109,6 +111,7 @@ export const placeConversation = mutation({
 
     const fence = placementFence(conv, args.expect_token);
     if (fence) return { placed: false as const, reason: fence, command_id: null, owner_device_id: conv.owner_device_id ?? null };
+    await requireTakeable(ctx, conv, args.device_id);
     const priorOwner: string | undefined = conv.owner_device_id;
     const mode: CloudWorkspaceMode | undefined = args.cloud_workspace
       ?? (conv.cloud_workspace as CloudWorkspaceMode | undefined)
@@ -137,7 +140,12 @@ export const placeConversation = mutation({
       cloud_placement_token: undefined,
       cloud_placement_failed_at: undefined,
       cloud_context_too_large: undefined,
-      cloud_placement_progress: undefined,
+      cloud_machine_default: undefined,
+      // A session that went to another host than the one asked for keeps
+      // saying so; any other placement leaves nothing behind.
+      cloud_placement_progress: conv.cloud_placement_progress?.moved_from
+        ? { ...conv.cloud_placement_progress, host_device_id: args.device_id, lines: [], placed_at: Date.now() }
+        : undefined,
       session_error: undefined,
       updated_at: Date.now(),
     });
@@ -207,6 +215,7 @@ export const claimSharedCheckout = mutation({
     if (conv.cloud_placement !== "pending") return { claimed: false as const, reason: "not_pending" as const };
     const fence = placementFence(conv, args.expect_token);
     if (fence) return { claimed: false as const, reason: fence };
+    await requireTakeable(ctx, conv, args.device_id);
     const occupant = await findSharedCheckoutOccupant(ctx, userId, args.device_id, { projectPath: args.project_path, excludeId: args.conversation_id.toString() });
     if (occupant) throw new Error(checkoutInUseMessage(args.project_path, occupant));
     requireClaudeProfileOn(conv, device);
@@ -270,11 +279,14 @@ export const reportPlacementFailure = mutation({
     if (!conv || conv.user_id.toString() !== userId.toString()) return { recorded: false as const, reason: "not_yours" };
     const fence = placementFence(conv, args.placement_token);
     if (fence) return { recorded: false as const, reason: fence };
-    const progress = (conv as any).cloud_placement_progress;
+    const progress = conv.cloud_placement_progress?.token === args.placement_token ? conv.cloud_placement_progress : undefined;
+    const error = await placementFailureText(ctx, userId, progress as CloudPlacementProgress | undefined, args.error);
+    const notice = await spawnerNotice(ctx, conv, error, args.placement_token);
+    if (notice) await enqueuePendingMessage(ctx, notice.spawner, conv.user_id, notice.message);
     await ctx.db.patch(args.conversation_id, {
-      session_error: args.error,
+      session_error: error,
       cloud_placement_failed_at: Date.now(),
-      ...(progress && progress.token === args.placement_token ? { cloud_placement_progress: { ...progress, failed_at: Date.now() } } : {}),
+      ...(progress ? { cloud_placement_progress: { ...progress, failed_at: Date.now() } } : {}),
       cloud_context_too_large: args.context_too_large?.files.length ? { ...args.context_too_large, files: args.context_too_large.files.slice(0, CLOUD_LEAVE_OUT_MAX) } : undefined,
       updated_at: Date.now(),
     });
@@ -334,6 +346,7 @@ export const placementTarget = query({
       cloud_workspace: (conv as any).cloud_workspace ?? null,
       cloud_checkout_path: (conv as any).cloud_checkout_path ?? null,
       cloud_start_from: (conv as any).cloud_start_from ?? null,
+      machine_default: conv.cloud_machine_default === true,
       git_remote_url: normalizeRemoteAddress(conv.git_remote_url ?? null),
       worktree_name: conv.worktree_name ?? null,
       model: conv.model ?? null,
@@ -687,6 +700,7 @@ export const hostGitInstallation = internalQuery({
       viewer_github_gap: githubAccessGap(user, "repo"),
       viewer_github_login: user?.github_username ?? null,
       viewer_github_id: user?.github_id ?? null,
+      ...(await appPushAsk(ctx, user, args, resolved)),
     };
   },
 });
@@ -704,6 +718,8 @@ export type HostGitInstallationAnswer = {
   viewer_github_gap?: "link" | "connect" | null;
   viewer_github_login: string | null;
   viewer_github_id?: string | null;
+  /** Only for a listed machine (lib/hostPushAccess.ts): GitHub is asked with the app's own token. */
+  app_push?: AppPushAsk;
 };
 
 /**
@@ -722,7 +738,8 @@ export type HostGitInstallationAnswer = {
  * any repository on the caller's OWN GitHub account the App covers, one at a
  * time. Any other installation is wider than one person's access, so before
  * minting from one this asks GitHub whether they may push to that repository
- * (viewerCanPush, or installationSaysCanPush for a personal installation).
+ * (viewerCanPush, or installationSaysCanPush for a personal installation, or
+ * appPushRefusal for a listed machine).
  *
  * A refusal is an answer, not an error — the helper exits quietly and git
  * falls through to its next credential helper (the device key over ssh, or the
@@ -750,7 +767,10 @@ export const hostGitCredential = action({
     // An installation covers repositories this person may not be able to push to
     // on GitHub, so GitHub decides, with their own credential. Only the
     // installation on their own GitHub account needs no second opinion.
-    if (!resolved.personal) {
+    if (resolved.app_push) {
+      const reason = await appPushRefusal(ctx, resolved.app_push, resolved);
+      if (reason) return { reason };
+    } else if (!resolved.personal) {
       let allowed = await viewerCanPush(resolved.repository, resolved.viewer_github_token);
       // A personal installation on an organization worked without a repo grant, so it asks GitHub with the App's token instead of asking the person for one.
       if ((allowed === null || allowed === "expired") && resolved.own_install && resolved.viewer_github_login && resolved.viewer_github_id) {
@@ -1054,22 +1074,21 @@ export const reportCloudHost = mutation({
   },
 });
 
-/**
- * Settings > Machines: turn autoscale on or off with this Linux host as the
- * template. Only the policy is stored; the laptop that prepares a placement
- * reads it and does the waking and launching (cli cloud/hostHeadroom).
- */
+/** The CLI and web save the policy here. The preparing laptop applies it in cloud/hostHeadroom. */
 export async function performSetCloudAutoscale(ctx: any, userId: Id<"users">, hostDeviceId: string, policy: { enabled: boolean; max_extra: number; size: string }) {
   const host = await ctx.db.query("devices").withIndex("by_user_id", (q: any) => q.eq("user_id", userId)).filter((q: any) => q.eq(q.field("device_id"), hostDeviceId)).first();
   if (!host?.is_remote) throw new Error("Not a cloud host of yours");
   if (!/linux/i.test(host.platform ?? "")) throw new Error("Autoscale adds Linux hosts; a Mac needs a dedicated host first");
+  if (!policy.enabled) {
+    // Older clients echo the saved size. Stopping never needs a new size or cap.
+    if (host.cloud_autoscale) await ctx.db.patch(host._id, { cloud_autoscale: { ...host.cloud_autoscale, enabled: false, at: Date.now() } });
+    return;
+  }
   if (!(CLOUD_AUTOSCALE_MAX_EXTRA_CHOICES as readonly number[]).includes(policy.max_extra)) throw new Error(`autoscale adds 1 to ${Math.max(...CLOUD_AUTOSCALE_MAX_EXTRA_CHOICES)} hosts`);
-  if (!isCloudHostSize(policy.size)) throw new Error(`unknown host size ${policy.size}`);
+  if (!isOfferedCloudHostSize(policy.size)) throw new Error(`host size ${policy.size} is not offered: cloud hosts get at least ${CLOUD_HOST_MIN_MEMORY_GB} GB`);
   await ctx.db.patch(host._id, { cloud_autoscale: { enabled: policy.enabled, max_extra: policy.max_extra, size: policy.size, at: Date.now() } });
 }
 
-/** Set a host's autoscale policy: the CLI's `cast hosts autoscale`. The web
- *  writes it through the store's setCloudAutoscale dispatch. */
 export const setCloudAutoscale = mutation({
   args: {
     api_token: v.optional(v.string()),
@@ -1078,11 +1097,11 @@ export const setCloudAutoscale = mutation({
     max_extra: v.number(),
     size: v.string(),
   },
-  handler: async (ctx, args) => {
-    const userId = await getAuthenticatedUserId(ctx, args.api_token);
+  handler: async (ctx, { api_token, host_device_id, ...policy }) => {
+    const userId = await getAuthenticatedUserId(ctx, api_token);
     if (!userId) throw new Error("Authentication required");
-    await performSetCloudAutoscale(ctx, userId, args.host_device_id, { enabled: args.enabled, max_extra: args.max_extra, size: args.size });
-    return { enabled: args.enabled, max_extra: args.max_extra, size: args.size };
+    await performSetCloudAutoscale(ctx, userId, host_device_id, policy);
+    return policy;
   },
 });
 
@@ -1108,8 +1127,8 @@ export const autoscalePolicies = query({
 export async function performCloudHostAction(ctx: any, userId: Id<"users">, hostDeviceId: string, action: CloudHostAction, arg?: string) {
   if (!CLOUD_HOST_ACTIONS.includes(action)) throw new Error(`unknown action ${action}`);
   // The one argument an action takes: the image to delete, or the size of the
-  // new host a clone launches (CLOUD_HOST_SIZES, the sizes the app prices).
-  if (action === "clone" && !isCloudHostSize(arg)) throw new Error(`unknown host size ${arg}`);
+  // new host a clone launches (CLOUD_HOST_OFFERED_SIZES, at or above the memory floor).
+  if (action === "clone" && !isOfferedCloudHostSize(arg)) throw new Error(`host size ${arg} is not offered: cloud hosts get at least ${CLOUD_HOST_MIN_MEMORY_GB} GB`);
   const devices = await ctx.db.query("devices").withIndex("by_user_id", (q: any) => q.eq("user_id", userId)).collect();
   const host = devices.find((d: any) => d.device_id === hostDeviceId);
   if (!host?.is_remote) throw new Error("Not a cloud host of yours");

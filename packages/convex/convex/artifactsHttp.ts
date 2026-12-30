@@ -595,11 +595,19 @@ export const publish = httpAction(async (ctx, request) => {
       plan_id: binding.plan_id,
       data_workspace: dataSet?.workspace,
     });
+    // Live data goes on a closed page or an open one: how a page there is stands after this publish, or how a new one starts.
+    const newPageClosed: boolean = !!dataSet && !gate && !existing && (await ctx.runQuery(internal.pageData.newPageClosed, {
+      user_id: who.user_id,
+      source_path: source_path || undefined,
+      session: sessionConversationId as never,
+      force_new: !!force_new,
+      card_only: accessSet?.card_only as boolean | undefined,
+    }));
     if (gate) {
       const refusal = teamGateRefusal(gate.team_name, (accessSet ?? {}) as { edit_mode?: string });
       if (refusal) return json({ error: refusal }, 403);
       accessSet = { ...(accessSet ?? {}), team_gate: gate.team_id };
-    } else if (dataSet && !(existing ? existing.card_gate && access?.card_only !== false : access?.card_only)) {
+    } else if (dataSet && !(existing ? existing.card_gate && access?.card_only !== false : newPageClosed)) {
       // Live data from a team that turned public sharing off never goes on an
       // open page, whatever device publishes it (a member-gated page is not open).
       const refusal = await ctx.runQuery(internal.managedDevices.publishRefusal, { api_token, workspace: dataSet.workspace });
@@ -664,6 +672,7 @@ export const publish = httpAction(async (ctx, request) => {
       slug,
       owner_key: ownerKey,
       access: accessSet as never,
+      closed: newPageClosed || undefined,
       assets: assets as never,
       thumb_storage_id: thumbStorageId,
       task_id: binding.task_id,
@@ -771,14 +780,15 @@ export const manage = httpAction(async (ctx, request) => {
 /** `cast publish set <page> --team`, and --public for a list: close one of the caller's own pages to its decision's team, or
  *  open it again. Says how the page stood and what was done; `dry_run` stops before the change. */
 export const setAudience = action({
-  args: { api_token: v.string(), slug: v.string(), audience: v.union(v.literal("team"), v.literal("public")), dry_run: v.optional(v.boolean()) },
+  args: { api_token: v.string(), slug: v.string(), audience: v.union(v.literal("team"), v.literal("public")), dry_run: v.optional(v.boolean()), from_list: v.optional(v.boolean()) },
   handler: async (ctx, args): Promise<any> => {
     const who = await ctx.runQuery(internal.artifacts.verify, { api_token: args.api_token });
     if (!who) throw new Error("Unauthorized");
     const artifact_id = await ctx.runQuery(internal.artifacts.ownPage, { user_id: who.user_id, slug: args.slug });
     if (!artifact_id) return { slug: args.slug, result: "not_found" };
-    const { page } = await ctx.runMutation(internal.artifacts.applyManage, { artifact_id, audience: args.audience, dry_run: args.dry_run });
+    const { page } = await ctx.runMutation(internal.artifacts.applyManage, { artifact_id, audience: args.audience, dry_run: args.dry_run, from_list: args.from_list });
     const { skip, done, ...row } = page!;
+    if (skip === "not_known") return { slug: args.slug, result: "not_known", note: "This page was not closed. Close pages one by one by name." };
     const word = args.audience === "team" ? (done ? "closed" : "would_close") : done ? "opened" : "would_open";
     return { ...row, result: skip ?? word };
   },
@@ -1143,7 +1153,10 @@ const pageDocResponse = (html: string, cache: string, version: number, host: boo
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Expose-Headers": "X-Cast-Version",
       "X-Cast-Version": String(version),
-      ...(host ? HOST_HEADERS : {}),
+      // Let an embedding browser impose a stricter CSP on a public copy.
+      // The warm frame forbids every subresource. This additional policy
+      // cannot relax the sandbox, and is never offered for gated documents.
+      ...(host ? HOST_HEADERS : cache.startsWith("public,") ? { "Allow-CSP-From": "*" } : {}),
     },
   });
 
@@ -1216,7 +1229,7 @@ export const serve = httpAction(sayingWhenItCloses(async (ctx, request, page) =>
   const presentedM = q.get("m");
   const memberGated = isMemberGated(artifact);
   const mToken = memberGated && presentedM
-    && (await ctx.runQuery(internal.artifacts.teamGateAdmits, { artifact_id: artifact._id, m: presentedM }))
+    && (await ctx.runQuery(internal.artifacts.teamGateAdmits, { artifact_id: artifact._id, m: presentedM, ...(isReaderKey(presentedM) ? { at: Date.now() } : {}) }))
     ? presentedM
     : null;
   // The keys this request opened the page with, for the URLs ?app=1 hands back.
@@ -1228,6 +1241,9 @@ export const serve = httpAction(sayingWhenItCloses(async (ctx, request, page) =>
   }
   // A card's readers were sent by the page's author: their key passes the walls below too.
   const readerKey = isReaderKey(mToken);
+  // It opens the page as it is now, whose pictures name its version: an earlier one may have been another decision's.
+  const asked = [q.get("v"), tail.match(/^_v\/([^/]+)/)?.[1]].filter((v) => v != null);
+  if (readerKey && (q.has("diff") || asked.some((v) => v !== String(artifact.version)))) return json({ error: "Locked" }, 403);
   let kToken = "";
   if (artifact.password_hash && !readerKey) {
     kToken = await kTokenFor(artifact.password_hash, slug);
@@ -1282,7 +1298,7 @@ export const serve = httpAction(sayingWhenItCloses(async (ctx, request, page) =>
         // has not been answered by a newer version yet.
         agent: extras.agent,
         gated: { team: memberGated, password: !!artifact.password_hash, email: !!artifact.email_gate },
-        versions: extras.versions,
+        versions: readerKey ? [] : extras.versions,
       }),
       {
         status: 200,

@@ -310,7 +310,7 @@ export const LOCAL_ONLY_UNDO_KEYS: Record<string, string> = {
     "A per-window view of the pictures of a call on public links; written only by deleteCallFrameShare, which takes a picture off its link and is never undoable.",
   roomKnocks:
     "Who is waiting at the door right now; written only by admitGuestKnock, denyGuestKnock and removeCallGuest, answers to a person at the door that are never undoable.",
-  teams: "Team create, delete and membership visibility are never undoable.",
+  teams: "Team create, delete, membership visibility and setVaultAdminsOnly (through a confirm) are never undoable.",
   teamMembers: "Only the viewer's own presence status writes it, a setting; never undoable.",
   bookmarks: "toggleBookmark's spec carries an inverse (the same toggle), which reaches the server as the toggle itself.",
   mcpConnections: "Written only by disconnectAgent, which revokes an outside agent's access (a delete); never undoable.",
@@ -326,7 +326,7 @@ export const LOCAL_ONLY_UNDO_KEYS: Record<string, string> = {
   workflowRuns: "Written only by respondToGate, a gate answer that resumes the run; never undoable.",
   currentUser: "Profile and preference settings; never undoable, and the undo binding ignores the key.",
   migrationBatches:
-    "Written only by startResourceOffload, cancelResourceOffload and retryMigrationBatch, which start, cancel or re-queue a migration batch on hosts; machine control is never undoable.",
+    "Written only by startResourceOffload, cancelResourceOffload, retryMigrationBatch, moveMigrationNow and startMovedSession, which start, cancel, re-queue or hurry a migration batch on hosts; machine control is never undoable.",
   opsSources:
     "Written by createOpsSource, removeOpsSource, setOpsSourceStatus, setOpsSourceProject and the replay import's start and stop: a create, a delete, a setting and a running job, none of them undoable.",
   opsGroups:

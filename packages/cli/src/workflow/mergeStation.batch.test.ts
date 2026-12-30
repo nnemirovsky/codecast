@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { spawnSync } from "../proc.js";
 import { T, setup } from "./mergeStation.testkit";
 import { defaultExec, type Exec } from "../lineMerge";
-import { withRunTrailer } from "./landBatch";
+import { BATCH_MAX, withRunTrailer } from "./landBatch";
 import { MATE_HOLDER, RUN, fast, holderClone, line, mate, mateLands, onOrigin, subjects, type Setup } from "./mergeStation.batch.testkit";
 
 // The waiting half of Land as a merge queue (landBatch.ts): a `cast ship land` that waits in line leaves its head on
@@ -163,6 +163,7 @@ describe("cast ship land waiting in line", () => {
       const brief = "CI (acme-ci) failed on a batch of 3 at 0123456789; this change was the first red.\n\ntest-cli\n  src/sum.test.ts:3  adds";
       let takes = 0;
       s.answers["/cli/repo-lease"] = (body) => {
+        if (body.op === "park") return { parked: true, until: Date.now() + 600_000 };
         if (body.op !== "take") return body.op === "release" ? { released: true } : held();
         if (++takes === 3) redMarker(s, holderStacks(s), brief);
         return inLine;
@@ -172,7 +173,28 @@ describe("cast ship land waiting in line", () => {
       expect(s.originMain()).toBe(main);
       expect(onOrigin(s, `refs/heads/land-red/${RUN}`)).toBe("");
       expect(onOrigin(s, `refs/heads/land/${RUN}`)).toBe("");
-      expect(s.posts.filter((p) => p.path === "/cli/repo-lease").at(-1)!.body.op).toBe("release");
+      // Its place is parked, and the fixed change asks again as the same waiter.
+      const asks = () => s.posts.filter((p) => p.path === "/cli/repo-lease").map((p) => p.body);
+      expect(asks().map((b) => b.op)).toEqual(["take", "take", "take", "park"]);
+      s.answers["/cli/repo-lease"] = (body) => (body.op === "release" ? { released: true } : held());
+      expect((await s.land(head, fast)).code).toBe(0);
+      expect(new Set(asks().map((b) => b.token)).size).toBe(1);
+    } finally { s.done(); }
+  }, T);
+
+  test("found red between two visits: the place the first one kept is parked, not given up", async () => {
+    const s = setup();
+    try {
+      s.answers["/cli/repo-lease"] = (body) => (body.op === "park" ? { parked: true, until: Date.now() + 600_000 } : inLine);
+      const asks = () => s.posts.filter((p) => p.path === "/cli/repo-lease").map((p) => p.body);
+      const brief = "CI is red on it: fix it";
+      const next = s.branch("later.txt", "new\n");
+      expect((await s.land(next, { ...fast, leaseLineMs: 0 })).code).toBe(4);
+      const token = asks().at(-1)!.token;
+      redMarker(s, next, brief);
+      expect((await s.land(next, fast)).code).toBe(7);
+      expect(asks().at(-1)).toMatchObject({ op: "park", token });
+      expect(readFileSync(join(s.runDir, "merge-lease-token"), "utf-8")).toBe(token);
     } finally { s.done(); }
   }, T);
 
@@ -457,16 +479,17 @@ describe("cast ship land holding the lease: a batch", () => {
     } finally { s.done(); }
   }, T);
 
-  test("a batch takes at most 3 mates, and an invalid note stops it there", async () => {
+  test("a batch takes at most 23 mates, and an invalid note stops it there", async () => {
     const s = setup();
     try {
       const head = s.branch("feature.txt", "new\n");
-      const m = ["run_2", "run_3", "run_4", "run_5"].map((run) => mate(s, run, [[`${run}.txt`, `${run}\n`]]));
+      const behind = Array.from({ length: BATCH_MAX }, (_, i) => i + 2);
+      const m = behind.map((i) => `run_${i}`).map((run) => mate(s, run, [[`${run}.txt`, `${run}\n`]]));
       line(s, m.map((x) => x.place));
       const r = await s.land(head, fast);
       expect(r.code).toBe(0);
-      expect(subjects(s, `${r.line}..${s.originMain()}`)).toEqual(["run_2: run_2.txt", "run_3: run_3.txt", "run_4: run_4.txt"]);
-      expect(onOrigin(s, `refs/heads/land/run_5`)).toBe(m[3].sha);
+      expect(subjects(s, `${r.line}..${s.originMain()}`)).toEqual(behind.slice(0, -1).map((i) => `run_${i}: run_${i}.txt`));
+      expect(onOrigin(s, `refs/heads/land/run_${behind.at(-1)}`)).toBe(m.at(-1)!.sha);
     } finally { s.done(); }
 
     const t = setup();
@@ -536,6 +559,33 @@ describe("cast ship land holding the lease: a batch", () => {
       expect(s.logged.some((l) => l.startsWith("run run_2 stopped waiting after it was stacked"))).toBe(true);
     } finally { s.done(); }
   }, T);
+
+  for (const same of [true, false]) {
+    test(`a stacked mate whose run waits on another commit by then ${same ? "lands when it is the same change rebased, with no second CI run" : "goes out of the batch when it dropped part of the change"}`, async () => {
+      const s = setup();
+      try {
+        s.advanceMain("two.txt", "a\nb\nc\nd\ne\nf\ng\nh\n");
+        const old = s.originMain();
+        const head = s.branch("feature.txt", "new\n");
+        const two = mate(s, "run_2", [["two.txt", "A\nb\nc\nd\ne\nf\ng\nH\n"]]);
+        const waiting = [two.place];
+        s.advanceMain("other.txt", "main moved\n");
+        const p = line(s, waiting, "success", (n) => {
+          if (n > 1) return;
+          const dir = holderClone(s);
+          if (!same) s.git(dir, "checkout", "-q", "--detach", old);
+          s.write(dir, "two.txt", same ? "A\nb\nc\nd\ne\nf\ng\nH\n" : "A\nb\nc\nd\ne\nf\ng\nh\n");
+          s.git(dir, "commit", "-qam", "run_2: two.txt");
+          s.git(dir, "push", "-q", "--force", "origin", "HEAD:refs/heads/land/run_2");
+          if (!same) waiting.length = 0;
+        });
+        const r = await s.land(head, fast);
+        expect(r.code).toBe(0);
+        expect(subjects(s, `${old}..${s.originMain()}`).includes("run_2: two.txt")).toBe(same);
+        expect(p.asks.length).toBe(same ? 1 : 2);
+      } finally { s.done(); }
+    }, T);
+  }
 
   test("a batch with no deploy step still writes one ship pass naming every landing it carried", async () => {
     const s = setup();

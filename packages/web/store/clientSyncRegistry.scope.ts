@@ -23,6 +23,7 @@ export const DATA_SCOPE = {
   repoBrowse: "entity",
   repoBrowseAccess: "entity",
   settingsData: "viewer",
+  queryAnswers: "viewer",
   // The inbox spans every workspace by design; inbox_scope and the team id
   // set (teamInboxIds, keyed by team) gate which rows a board shows.
   sessions: "viewer",
@@ -129,6 +130,7 @@ export const DATA_SCOPE = {
   teamDeploys: "workspace",
   deployReach: "entity",
   commitCi: "entity",
+  cleanThreads: "entity",
   deployDetails: "entity",
   deployLines: "entity",
   shippingRuns: "workspace",

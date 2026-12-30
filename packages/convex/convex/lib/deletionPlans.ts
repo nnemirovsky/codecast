@@ -6,6 +6,7 @@
 // The coverage map (which tables hold a conversation's or a team's content,
 // and which are left out and why) is checked against the schema by
 // regulatedDeletion.test.ts, so a new table that holds content cannot slip past.
+import { tombstoneOrdinaryDelete } from "./deletedSessions";
 import { CONVERSATION_ROW_TABLES, conversationRowEffects } from "./conversationRows";
 import { addCount, deleteStored, type PurgeNode } from "./purgeTree";
 import { clearHeldCopies } from "./heldCopies";
@@ -86,11 +87,14 @@ function plans() {
       for (const f of [...(row.images ?? []), ...(row.files ?? [])]) await deleteStored(ctx, counts, f.storage_id);
     },
   };
+  // A decision's searchable words (lib/decisionParkWake.ts) go with it.
+  const decision: Partial<PurgeNode> = { children: [under("decision_search", "by_decision", "decision_id")] };
   const conversationRows: PurgeNode[] = [
     ...CONVERSATION_ROW_TABLES.map(([table, index, field = "conversation_id"]): PurgeNode =>
       under(table, index, field, {
         ...(HEAVY_TABLES.has(table) ? HEAVY : {}),
         ...(table === "messages" ? message : {}),
+        ...(table === "session_decisions" ? decision : {}),
         before: async (ctx, row, counts) => {
           await conversationRowEffects(ctx, table, row);
           if (table === "messages") await message.before!(ctx, row, counts);
@@ -133,12 +137,7 @@ function plans() {
         await killConversation(ctx, row.user_id, { conversation_id: row._id, mark_completed: true }, { cause: "delete" });
       }
       if (row.session_id) {
-        await ctx.db.insert("deleted_sessions", {
-          user_id: row.user_id,
-          session_id: row.session_id,
-          conversation_id: String(row._id),
-          deleted_at: Date.now(),
-        });
+        await tombstoneOrdinaryDelete(ctx, row);
       }
     },
   };
@@ -215,6 +214,7 @@ function plans() {
   const secretRows = [
     under("secret_versions", "by_secret", "secret_id"),
     under("secret_values", "by_secret", "secret_id"),
+    under("secret_uses", "by_secret", "secret_id"),
     under("secret_events", "by_secret_at", "secret_id"),
     under("secret_approvals", "by_secret_conversation", "secret_id"),
     under("secret_access_asks", "by_secret_user", "secret_id"),
@@ -244,6 +244,7 @@ function plans() {
     byWorkspace("patterns", "by_workspace"),
     byTeam("session_insights", "by_team_generated_at"),
     byTeam("session_decisions", "by_team_status_created", {
+      ...decision,
       before: async (ctx, row) => conversationRowEffects(ctx, "session_decisions", row),
     }),
     byTeam("decision_stacks", "by_team"),
@@ -331,6 +332,7 @@ function plans() {
     byTeam("team_join_requests", "by_team_status"),
     byTeam("team_memberships", "by_team_id"),
     byTeam("team_groups", "by_team", { children: [under("team_group_members", "by_group", "group_id")] }),
+    byTeam("vault_closings", "by_team"),
     byTeam("directory_team_mappings", "by_team_id"),
     byTeam("call_members", "by_team"),
     byTeam("device_shares", "by_team"),
@@ -381,7 +383,9 @@ export const LEFT_OUT: Record<string, string> = {
   // Kept on purpose.
   data_deletions: "the record of each delete; it must outlive the data",
   access_log: "the audit log; it must outlive the data",
+  replaced_workspace_keys: "the old reader key of a row that went back to its owner, kept by person: ids, no content",
   deleted_sessions: "tombstones that stop a daemon re-uploading a deleted transcript",
+  left_session_ids: "the session ids a conversation left, which keep a temporary session's tombstone off an id a deleted conversation held",
   users: "accounts belong to people, not to the team; retireTeam repoints their team",
   team_subscriptions: "billing records",
   user_send_daily: "per-person counts, no content",
@@ -391,7 +395,7 @@ export const LEFT_OUT: Record<string, string> = {
   user_activity_daily: "per-person counts, no content",
   project_task_counts: "counts, no content",
   ci_workflows: "which workflow files of a repository are CI, read from GitHub: paths, no content",
-  ci_leases: "which pool host runs CI for a repository's sha: repository, sha, host and status, no content; indexed by repository first",
+  ci_leases: "which pool host runs CI for a repository's sha: repository, sha, host and status, no content",
   ci_pools: "a repository's CI pool: its branch, lanes and last host, no content; indexed by repository first",
   job_probes: "when the job that measures the scheduler was asked for and started: one row, no content",
   priority_pass_schedules: "when a person's next pass runs, no content; indexed by person first",

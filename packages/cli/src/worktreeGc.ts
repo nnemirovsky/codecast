@@ -49,7 +49,9 @@ import {
   type GitCapabilityStore,
 } from "./gitCapability.js";
 import { execFileAsync } from "./proc.js";
-import { fetchRemote, waitAtMost } from "./gitFetch.js";
+import { fetchRemote, gitCommonDir, waitAtMost } from "./gitFetch.js";
+import { fetchHold, noteHoldSeen, SPARING_FETCH } from "./workspace/ownReservation.js";
+import { planPrune } from "./workspace/goneNames.js";
 import { locateWorktree, worktreeOwner } from "./worktreeEnv.js";
 import { deleteInBackground, trashWhile, type TrashHooks } from "./workspace/trash.js";
 import { heldReason, refuseHeld } from "./workspace/treePolicy.js";
@@ -155,8 +157,17 @@ async function fetchPrune(cwd: string, repoKey: string): Promise<void> {
   const run = (async () => {
     try {
       if (!(await git(cwd, ["remote"])).split("\n").includes("origin")) return;
+      // A machine kept for its records fetches nothing; a held one keeps every name and starts none of git's clean-up.
+      // Only the file the git sweep keeps is read here (workspace/ownReservation.ts), never the server.
+      const common = (await gitCommonDir(cwd)) ?? cwd;
+      const hold = fetchHold(cwd, common);
+      if (hold === "records" || hold === "held") noteHoldSeen(hold, common);
+      if (hold === "records") return;
+      // After a hold the git sweep saves the names origin dropped before it prunes; until it has, neither does this fetch.
+      const spare = hold !== null || !(await planPrune(cwd, common, { log: () => {}, ask: false })).prune;
+      const how = spare ? { args: SPARING_FETCH.args, opts: { config: SPARING_FETCH.config, env: { ...process.env, ...SPARING_FETCH.env } } } : { args: ["--prune"], opts: {} };
       // A slow download goes on without this release, which then judges from the refs on disk.
-      await waitAtMost(fetchRemote(cwd, ["origin", "--quiet", "--prune"]), 10_000);
+      await waitAtMost(fetchRemote(cwd, ["origin", "--quiet", ...how.args], how.opts), 10_000);
     } catch {
       /* offline or no remote: decide from the refs we already have */
     }
@@ -404,6 +415,15 @@ export async function releaseTree(repoRoot: string, worktreePath: string, hooks?
   deleteInBackground(await trashWhile(worktreePath, () => pruneWorktrees(repoRoot, 30_000), hooks), repoRoot);
 }
 
+/** Why releasing `worktreePath` would be refused, or null: what releaseTree and releaseWorkspace refuse on, asked with nothing changed. */
+export async function releaseKeepReason(repoRoot: string, worktreePath: string): Promise<string | null> {
+  const lock = treeLock(worktreePath);
+  return heldReason(worktreePath)
+    ?? (await (await import("./launchPaths.js")).launchPathKeepReason(worktreePath))
+    ?? (await (await import("./workspace/nestedTrees.js")).nestedKeepReason(worktreePath, repoRoot))
+    ?? (lock !== null && lockHolds(lock) ? `locked${lock ? `: ${lock}` : ""}` : null);
+}
+
 /** The reason a worktree is locked with ("" when it gives none), or null when it is not locked. */
 export function treeLock(worktreePath: string): string | null {
   const gitDir = treeGitDir(worktreePath);
@@ -484,7 +504,8 @@ export async function releaseSessionMadeWorktrees(
   const agents = subagentIds(deps.claudeProjects ?? path.join(process.env.HOME || "", ".claude", "projects"), sessionId);
   if (agents.size > 0) {
     const { parseWorktreeList } = await import("./land/scan.js");
-    for (const e of parseWorktreeList(await git(repoRoot, ["worktree", "list", "--porcelain"]))) {
+    const { listWorktrees } = await import("./workspace/acquireLeftovers.js");
+    for (const e of parseWorktreeList(await listWorktrees(repoRoot, 30_000))) {
       const id = /\/\.claude\/worktrees\/agent-([0-9a-z]+)$/.exec(e.path)?.[1];
       if (id && agents.has(id)) candidates.add(e.path);
     }

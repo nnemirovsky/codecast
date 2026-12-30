@@ -1,3 +1,5 @@
+import { scheduleNeedsInputCheck } from "./managedSessions";
+import { allModules } from "./testModules.testkit";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { internal } from "./_generated/api";
@@ -5,7 +7,7 @@ import schema from "./schema";
 import { isNavigableUserMessage } from "./userMessagesFilter";
 import { slowModel } from "./lib/modelClock.testkit";
 import { captureFetch, goldenBody, recordGolden, loadGolden, type GoldenCase } from "./__golden__/golden.testkit";
-import { buildSettlePrompt, parseSettleReply, parseSettleVerdict, settleRequest, settleRequests, shapeFinalMessage, shapeSettleTail, SETTLE_FINAL_HEAD_CHARS, SETTLE_FINAL_TAIL_CHARS, SETTLE_CONTEXT_CHARS, SETTLE_TAIL_MESSAGES } from "./idleSummary";
+import { placedNeedsInput, buildSettlePrompt, parseSettleReply, parseSettleVerdict, settleRequest, settleRequests, shapeFinalMessage, shapeSettleTail, unansweredAsk, SETTLE_FINAL_HEAD_CHARS, SETTLE_FINAL_TAIL_CHARS, SETTLE_CONTEXT_CHARS, SETTLE_TAIL_MESSAGES } from "./idleSummary";
 
 // The settle classifier's pure half. What the model is asked, and how its
 // answer is read, must be stable: the settle eval (`./evals check settle`)
@@ -88,11 +90,30 @@ describe("buildSettlePrompt / parseSettleReply", () => {
     expect(buildSettlePrompt(tail)).not.toContain("The status the agent pinned");
   });
 
+  test("names the person, the ask they have not answered, and another agent's message", () => {
+    const wake = shapeSettleTail([{ role: "assistant", content: "Noted, the build is green." }, { role: "user", content: '<session-message from="jx7abcd">green</session-message>' }]);
+    const p = buildSettlePrompt(wake, { requests: [], people: ["Ada"], openAsk: "Choose blue or green for the sign" });
+    expect(p).toContain("The person is Ada.");
+    expect(p).toContain("they have not written since\nChoose blue or green for the sign");
+    expect(p).toContain("Another agent: <session-message");
+    expect(p).not.toContain("User: ");
+  });
+
+  test("an ask stays open over a machine's turn, until its person writes", () => {
+    const row = { settle_verdict: "needs_input", settle_verdict_at: 10, settle_ask: { need: "decision", text: "Pick one" }, last_turn_origin: "machine" } as const;
+    expect(unansweredAsk(row)).toBe("Pick one");
+    expect(unansweredAsk({ ...row, last_person_turn_at: 5 })).toBe("Pick one");
+    expect(unansweredAsk({ ...row, last_person_turn_at: 11 })).toBeNull();
+    expect(unansweredAsk({ ...row, last_turn_origin: "person" })).toBeNull();
+    expect(unansweredAsk({ ...row, settle_ask: { text: "Tell the agent to go on" } })).toBeNull();
+    expect(unansweredAsk({ ...row, settle_verdict: "machine_wait" })).toBeNull();
+  });
+
   test("parses the reply and ignores anything but the four verdicts, a stall being its person's to restart", () => {
     expect(parseSettleReply("ASKED: fix login\nLEFT: nothing\nVERDICT: done\nNEED: none\nSUMMARY: Shipped the fix")).toEqual({ verdict: "done", need: null, summary: "Shipped the fix" });
     expect(parseSettleReply("VERDICT: needs input\nNEED: decision\nSUMMARY: Choose an option")).toEqual({ verdict: "needs_input", need: "decision", summary: "Choose an option" });
     expect(parseSettleReply("VERDICT: machine wait\nSUMMARY: Waiting on CI").verdict).toBe("machine_wait");
-    expect(parseSettleReply("VERDICT: stalled\nNEED: none\nSUMMARY: Tell it to run the native build")).toEqual({ verdict: "needs_input", need: null, summary: "Tell it to run the native build" });
+    expect(parseSettleReply("VERDICT: stalled\nNEED: none\nSUMMARY: Tell it to run the native build")).toEqual({ verdict: "needs_input", need: null, stalled: true, summary: "Tell it to run the native build" });
     // A stale "dormant" (older prompt) is not a verdict: the row keeps its needs-input default.
     expect(parseSettleReply("VERDICT: dormant\nSUMMARY: Waiting on CI").verdict).toBeNull();
     expect(parseSettleVerdict("DONE")).toBe("done");
@@ -138,6 +159,28 @@ describe("settle_ask", () => {
     await set({ settle_verdict: "done", settle_need: "none", idle_summary: "Shipped" });
     expect((await row())!.settle_ask).toBeUndefined();
   });
+});
+
+describe("a machine turn that ends unfinished under a dormant pin with a reminder set", () => {
+  for (const [verdict, waits] of [["stalled", false], ["stalled\nNEED: step", true], ["needs_input", true]] as const)
+    test(`${verdict.replace("\n", ", ")} ${waits ? "reaches the person" : "leaves it to the reminder"}`, async () => {
+      const t = convexTest(schema, allModules);
+      const at = Date.now() - 60_000;
+      const conversation_id = await t.run(async (ctx) => {
+        const user_id = await ctx.db.insert("users", { name: "Fixture" } as any);
+        const id = await ctx.db.insert("conversations", {
+          user_id, agent_type: "claude_code", session_id: "carry", started_at: at, updated_at: at,
+          message_count: 2, last_message_role: "assistant", is_private: true, status: "active", armed_trigger_kind: "once",
+          thread_state_status: "dormant", thread_state: "Waiting on CI", thread_state_at: at - 1_000,
+          last_turn_at: at, last_turn_origin: "machine",
+        } as any);
+        await ctx.db.insert("managed_sessions", { session_id: "carry", user_id, pid: 1, started_at: at, last_heartbeat: Date.now(), conversation_id: id, agent_status: "idle", agent_status_updated_at: at } as any);
+        return id;
+      });
+      const reply = parseSettleReply(`VERDICT: ${verdict}\nSUMMARY: Choose which region to deploy to`);
+      await t.mutation(internal.idleSummary.setIdleSummary, { conversation_id, silent: true, idle_summary: reply.summary, settle_verdict: reply.verdict!, settle_need: reply.need ?? undefined, settle_stalled: reply.stalled });
+      expect(await t.run(async (ctx) => placedNeedsInput(ctx, (await ctx.db.get(conversation_id))!))).toBe(waits);
+    });
 });
 
 // ── Request golden ───────────────────────────────────────────────────────────
@@ -273,7 +316,7 @@ describe("settle request from rows", () => {
     for (const fx of settleFixtures) {
       const newestFirst = [...fx.rows].reverse().slice(0, SETTLE_TAIL_MESSAGES);
       const prompts = fx.rows.filter(isPrompt);
-      const context = { requests: settleRequests([...prompts].reverse(), prompts[0]), pin: null };
+      const context = { requests: settleRequests([...prompts].reverse(), prompts[0]), pin: null, people: ["Fixture"] };
       const body = goldenBody(settleRequest(shapeSettleTail(newestFirst), context));
       expect(body).toBe(golden.find((g) => g.case === fx.name)!.body);
     }
@@ -297,11 +340,12 @@ describe("classifySettle gate", () => {
     return await t.mutation(internal.idleSummary.classifySettle, { conversation_id });
   };
 
-  test("a done claim gets the call; a dormant or waiting one does not", async () => {
+  test("parked and done turns are checked for unanswered questions", async () => {
     expect(await run("done")).toEqual({ scheduled: true });
     expect(await run("idle")).toEqual({ scheduled: true });
-    expect(await run("dormant")).toEqual({ scheduled: false, reason: "declared" });
-    expect(await run("waiting")).toEqual({ scheduled: false, reason: "declared" });
+    expect(await run("dormant")).toEqual({ scheduled: true });
+    expect(await run("waiting", { thread_state_status: "blocked" })).toEqual({ scheduled: true });
+    expect(await run("waiting")).toEqual({ scheduled: true });
     expect(await run("working")).toEqual({ scheduled: false, reason: "status_working" });
   });
 
@@ -310,3 +354,34 @@ describe("classifySettle gate", () => {
     expect(await run("idle", { is_subagent: true, inbox_adopted_at: S0 })).toEqual({ scheduled: true });
   });
 });
+
+for (const status of ["waiting", "dormant"]) {
+  test(`a ${status} reminder surfaces a question and a late reply cannot bury a new pin`, async () => {
+    const t = convexTest(schema, allModules);
+    const at = Date.now() - 60_000;
+    const conversation_id = await t.run(async ctx => {
+      const user_id = await ctx.db.insert("users", { name: "Fixture" } as any);
+      const id = await ctx.db.insert("conversations", {
+        user_id, agent_type: "claude_code", session_id: "park", started_at: at, updated_at: at,
+        message_count: 2, is_private: true, status: "active", armed_trigger_kind: "once",
+        thread_state_status: "dormant", thread_state: "Reminder set", thread_state_at: at,
+      } as any);
+      await ctx.db.insert("managed_sessions", { session_id: "park", user_id, pid: 1, started_at: at, last_heartbeat: Date.now(), conversation_id: id, agent_status: status, agent_status_updated_at: at } as any);
+      await ctx.db.insert("messages", { conversation_id: id, role: "assistant", content: "Which date should I book?", timestamp: at } as any);
+      await scheduleNeedsInputCheck(ctx, id, status, at);
+      return id;
+    });
+    const jobs = await t.run(ctx => ctx.db.system.query("_scheduled_functions").collect());
+    expect(jobs.some(j => j.name.includes("classifySettle"))).toBe(true);
+    expect(await t.mutation(internal.idleSummary.classifySettle, { conversation_id, status_ts: at })).toEqual({ scheduled: true });
+    const snapshot = await t.query(internal.idleSummary.getMessagesForSummary, { conversation_id });
+    expect(snapshot!.context.people).toEqual(["Fixture"]);
+    const { verdict, need, summary } = parseSettleReply("VERDICT: needs_input\nNEED: decision\nSUMMARY: Choose a date to book");
+    const args = { conversation_id, revision: snapshot!.revision, silent: true };
+    await t.mutation(internal.idleSummary.setIdleSummary, { ...args, settle_verdict: verdict!, settle_need: need!, idle_summary: summary });
+    expect(await t.run(async ctx => placedNeedsInput(ctx, (await ctx.db.get(conversation_id))!))).toBe(true);
+    await t.run(ctx => ctx.db.patch(conversation_id, { thread_state_status: "blocked", thread_state_at: at + 1, thread_state: "I need access" }));
+    await t.mutation(internal.idleSummary.setIdleSummary, { ...args, settle_verdict: "machine_wait" });
+    expect((await t.run(ctx => ctx.db.get(conversation_id)))!.settle_verdict).toBe("needs_input");
+  });
+}

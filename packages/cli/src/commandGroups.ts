@@ -167,9 +167,11 @@ A repo declares one in .codecast/workspace.toml: [host] data = ["~/.local/share/
   cast devices show <device>            one machine: version, sharing, settings, keys, repos
   cast devices share <device> [team]    let a team start sessions on it (they run as you); unshare closes it
   cast devices reserve <device> <job>   keep it for one job: only work sent by name lands there; unreserve opens it
+  cast devices allow <device> [session] on one kept for its records: who may still go on over a usage limit
   cast devices update <device>|--all    update codecast there now
   cast devices rm <device>|--stale      clear offline machines from the list
   cast devices set <device> hooks off   a snippet or machine setting; stable solo|team|off
+  cast devices set <device> app_push on|off       a listed machine pushes through the codecast GitHub App; for its person to decide
   cast devices key <device> set <provider>        a provider key, sealed to that machine
   cast devices login <device> <provider> [--start] a cloud agent sign-in there
   cast devices setup <device> browser|computer    agent tool setup there
@@ -635,6 +637,8 @@ Subcommands:
   cast vault save-signin vercel.com           save the agent browser's sign-in; cast browser open loads it
   cast vault show|rm <name>                   details and recent use; delete
   cast vault restore <name> [number]          list, or put back, a value rotate replaced in the last 7 days
+  cast vault restrict <name> --use @ana       close one open to the team (team admins)
+  cast vault admins-only                      close every open secret to the admins (team admins)
   cast vault ask-first <name> on              each session's first read waits on a person's approval
 
 Exit 3 from get, run, env or otp: an Ask first secret waits on a person. Nothing was read; stderr names the decision.
@@ -768,7 +772,7 @@ Examples:
   { token: "repo", description: "A repository's lease across machines: cast repo lease --repo <owner/name> [--holder <text>] [--note <text>] -- <cmd...> runs cmd in its turn behind every merge that asked first; cast repo leases [owner/name] lists its recent grants (default: this checkout's) with their waits and holds", load: () => import("./land/repoLeaseCommand.js").then((m) => m.registerRepoCommand) },
   { token: "slot", description: "Named slots on this machine: at most a few holders of one name at once, none while memory is short (cast config <name>.per_machine <n>)", load: () => import("./slotCommand.js").then((m) => m.registerSlotCommand) },
   { token: "force-update", args: ["[version]"], hasOptions: true, description: "Set the minimum CLI version machines update to: every machine (platform staff) or a team's (its admins and its Release Captain raise it, its admins lower or clear it)", load: () => import("./forceUpdate.js").then((m) => m.registerForceUpdateCommand) },
-  { token: "ci", description: "codecast's own CI: cast ci run <sha> [--repo <dir>] [--landing <branch>] [--unsandboxed] | request <sha> [--landing <branch>] [--again] [--os <lane>] | record --file <dir>/verdict.json | show <sha> [--json] | failures [--since 7d] [--json] | log <sha> <job>", load: () => import("./ciCommand.js").then((m) => m.registerCiCommand) },
+  { token: "ci", description: "codecast's own CI: cast ci run <sha> [--repo <dir>] [--landing <branch>] [--unsandboxed] | request <sha> [--landing <branch>] [--again] [--os <lane>] | record --file <dir>/verdict.json | show <sha> [--json] | failures [--since 7d] [--json] | log <sha> <job> | post <sha> [--json]", load: () => import("./ciCommand.js").then((m) => m.registerCiCommand) },
   { token: "opencode", description: "OpenCode logins that stay apart from this machine's own: cast opencode profile add <id> | list | remove <id> [--yes] [--force]", load: () => import("./opencodeProfileCli.js").then((m) => m.registerOpencodeCommand) },
   { token: "register", hasOptions: true, description: "Register this agent session for messaging only (run from a Claude Code SessionStart hook)", load: () => import("./relay/commands.js").then((m) => m.registerRegisterCommand) },
   { token: "unregister", hasOptions: true, description: "End this agent session's messaging-only registration (run from a Claude Code SessionEnd hook)", load: () => import("./relay/commands.js").then((m) => m.registerUnregisterCommand) },

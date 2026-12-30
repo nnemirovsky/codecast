@@ -1,8 +1,7 @@
 # The production Convex host
 
-**Nobody restarts or changes this server without telling the Infra lead
-(`cast send jx7fe2r`) and the Head of Infrastructure (`cast send jx7b8x6b`)
-first.** Everyone on codecast is on it.
+**Nobody restarts or changes this server without a person's yes (Ashot), and the
+Infra lead (`cast role wake @infra`) hears of it first.** Everyone on codecast is on it.
 
 What is actually running, as of 2026-11-12. The files beside this one are the
 source of truth for configuration; this file records the facts about the machine
@@ -150,6 +149,42 @@ source packages, 9 GB of deleted files and ~67 GB of dead processes' tmp dirs.
 - A `.tmp*` directory under `data/tmp` created before the running backend's
   `docker inspect -f '{{.State.StartedAt}}' convex-backend-1` belongs to a dead
   process. The live one grows ~6 GB a day until the next restart.
+
+## How full the disks are
+
+Nobody needs to sign in here to learn it. `disk-report/` is a systemd timer that
+sends the size and free space of `/srv` and of the root disk to PostHog every ten
+minutes, as the event `server_disk`:
+
+```bash
+cast metrics query "select timestamp, properties.srv_free_percent, properties.root_free_percent from events where event = 'server_disk' and properties.host = 'convex-prod' order by timestamp desc limit 5" --source codecast-posthog
+```
+
+It runs as a user that exists only during the run, reads two disk figures, tries
+once and ends within 30 seconds. The only key in it is the public one our apps
+ship with, which can write events and read nothing. If `/srv` is not mounted it
+sends nothing, because the figure would be the root disk's.
+
+Copy the directory to the host and run there, each safe to repeat:
+
+```bash
+sudo ./disk-report.sh install   # sends one value, then starts the timer; takes itself out again if that fails
+sudo ./disk-report.sh check     # prints the value without sending it, and the last and next run
+sudo ./disk-report.sh remove    # takes it out; only its lines in the system journal stay
+```
+
+`install` and `remove` run `systemctl daemon-reload`, which also picks up any
+other unit file changed on the host since the last one.
+
+`./alarms.sh add`, from any machine signed in to codecast, makes the four
+alarms: under 1,300 GiB free on `/srv` (the backup refuses to run under
+800), under 10 days until it is full at the growth of the last 3 days (once a
+day of reports exists), under 15 percent free on the root disk, and no report
+for an hour. The key is public, so anyone could send a false figure: let no
+deletion or restart depend on one alone. Run it after the first value has arrived. Remove them with `cast metrics
+rm` before taking the report out, or the last one rings.
+
+`disk_report_test.py` and `./alarms.sh try` test it with made-up figures.
 
 ## Old revisions in Postgres
 

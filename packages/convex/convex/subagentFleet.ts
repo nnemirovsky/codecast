@@ -26,6 +26,7 @@ import { enqueuePendingMessage, formatSessionMessage } from "./pendingMessages";
 import { NEEDS_INPUT_IDLE_CHECK_DELAY_MS } from "./inboxFilters";
 import { titleWaitingSession } from "./lib/provisionalTitle";
 import { runningSlotOf } from "./lib/fleetSlots";
+import { refusedStartPending } from "./lib/workerSettleTrigger";
 export { fleetSlotOf, runningSlotOf } from "./lib/fleetSlots";
 import {
   ACTIVE_AGENT_STATUSES,
@@ -60,6 +61,8 @@ export interface QueuedStart {
   definition?: AgentDefinitionSpec;
   // Needs no checkout: started without a folder, it runs in the machine's home, a remote one included (a priority session).
   homeOk?: boolean;
+  // Nobody named targetDeviceId (StartQueueOpts.targetUnnamed).
+  targetUnnamed?: boolean;
   callerUserId?: string;
   prompt?: string;
   // Who the brief is from, when that is not the caller: the person whose send
@@ -90,6 +93,7 @@ export async function startSpawnedSession(ctx: any, runnerUserId: Id<"users">, c
     homeOk: start.homeOk,
     createdAt: start.createdAt,
     targetDeviceId: start.targetDeviceId ?? null,
+    targetUnnamed: start.targetUnnamed,
     definition: start.definition,
     callerUserId: (start.callerUserId as Id<"users"> | undefined) ?? null,
   });
@@ -249,6 +253,9 @@ async function atRest(ctx: any, slot: RunningSlot, now: number): Promise<boolean
   // window has not begun either.
   const conv = await ctx.db.get(slot.conversationId);
   if (conv?.start_queue_key !== undefined) return false;
+  // Refused by its machine, which may run the start again by itself and asks no
+  // one for a slot then: given away, this one would leave two workers running.
+  if (conv && refusedStartPending(conv)) return false;
   // No session row once the start window has passed: the daemon reaped it
   // after its heartbeats stopped, so no agent is running there.
   return now - slot.row.at >= WORKER_START_WINDOW_MS;

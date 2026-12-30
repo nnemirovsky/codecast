@@ -55,7 +55,7 @@ export const WINDOW_SLOTS: Record<string, SlotClass> = {
   // A Vault Approve's answer message, held until that window's own answerDecision dispatch lands.
   "store/inboxStore.ts:heldAnswerDeliveries": "window",
   // Sends another window carries out: the window that owns one must still redrive it, so the set is per window.
-  "store/inboxStore.ts:sendsOwnedElsewhere": "window",
+  "store/sendsOwnedElsewhere.ts:sendsOwnedElsewhere": "window",
   // The placement caches: each browser window keeps its own, and every key
   // checks that window's state refs, so they travel with the window and its
   // next turn may reuse them.
@@ -260,6 +260,7 @@ export const WINDOW_SLOTS: Record<string, SlotClass> = {
   "hooks/useSyncChangeFeed.ts:applyTally": "window",
   "hooks/useSyncChangeFeed.ts:flushTimer": "window",
   "hooks/useSyncChangeFeed.ts:shadowApplied": "window",
+  "hooks/cleanThreadSync.ts:running": { shared: "clean-thread reads in flight, started only by a mounted role thread or by warming; the sim does neither, so it stays empty" },
   "hooks/syncWake.ts:listeners": NO_REACT,
   "hooks/useCoarseNow.ts:_clocks": { shared: "shared coarse-tick subscribers; sim windows tick their digest comparer by hand and subscribe none" },
   "hooks/inboxWarm.ts:lastPass": NO_WARM,
@@ -270,6 +271,8 @@ export const WINDOW_SLOTS: Record<string, SlotClass> = {
   "hooks/inboxWarm.ts:pendingShortRefs": NO_WARM,
   "hooks/inboxWarm.ts:loopRefs": NO_WARM,
   "hooks/inboxWarm.ts:stopLoop": NO_WARM,
+  "hooks/inboxWarm.ts:cleanWarms": NO_WARM,
+  "hooks/inboxWarm.ts:cleanTried": NO_WARM,
   "hooks/inboxWarm.ts:primedWindows": { shared: "jump windows a navigator hover or a bookmark fetched over HTTP; the sim draws neither, so it primes none" },
   "hooks/useStorageImageUrl.ts:urlCache": IMAGE_URLS,
   "hooks/useStorageImageUrl.ts:loadedSrcs": IMAGE_URLS,
@@ -361,6 +364,8 @@ export const WINDOW_SLOTS: Record<string, SlotClass> = {
   "lib/dispatchBinding.ts:CALLER_REPORTED_ACTIONS": CONSTANT,
   "lib/dispatchBinding.ts:QUIET_ACTIONS": CONSTANT,
   "lib/imageByteCache.ts:opaqueOrigins": IMAGE_URLS,
+  "lib/uploadedImages.ts:uploaded": { shared: "pictures a person uploaded, by storage id; the sim uploads none, so it stays empty" },
+  "lib/uploadedImages.ts:storedAs": { shared: "filled only for a picture held in uploaded, which the sim leaves empty" },
   "lib/inboxViewHistory.ts:applying": { shared: "true only inside a synchronous popstate re-apply, which the sim never drives" },
   "lib/migrationPlan.ts:CLAUDE_TYPES": CONSTANT,
   "lib/migrationPlan.ts:MID_TURN_STATUSES": CONSTANT,
@@ -411,7 +416,7 @@ type InboxSlots = ReturnType<InboxBindings["get"]>;
 // The inboxStore window bindings declared as const collections: set() refills
 // them in place, and the store's own setter reassigns the rest. A binding
 // missing here is never restored, which realm.selftest's round trip catches.
-const INBOX_CONST_COLLECTIONS = ["recentlyRequestedPendingMessages", "resolvedSessionPreparations", "_userMsgsProbed", "_idbHydrating", "deferredDeletedSessions", "heldAnswerDeliveries", "sendsOwnedElsewhere", "_placedMemo", "_visibleMemo"] as const;
+const INBOX_CONST_COLLECTIONS = ["recentlyRequestedPendingMessages", "resolvedSessionPreparations", "_userMsgsProbed", "_idbHydrating", "deferredDeletedSessions", "heldAnswerDeliveries", "_placedMemo", "_visibleMemo"] as const;
 
 // inboxStore exports its live window bindings; the copying lives here. A
 // snapshot copies the const collections and both levels of _heldOverlayFacts
@@ -441,7 +446,6 @@ function inboxStoreSeam(b: InboxBindings): SlotSeam {
       _lastParityCheckAt: 0,
       deferredDeletedSessions: new Set(),
       heldAnswerDeliveries: new Map(),
-      sendsOwnedElsewhere: new Set(),
       _membershipKey: null,
       _membershipVal: null,
       _visibleMemo: new Map(),
@@ -469,6 +473,7 @@ function inboxStoreSeam(b: InboxBindings): SlotSeam {
 
 const SEAMS: Record<string, () => SlotSeam> = {
   "store/inboxStore.ts": () => inboxStoreSeam(load<typeof import("../../inboxStore")>("../../inboxStore").__inboxStoreWindowBindings),
+  "store/sendsOwnedElsewhere.ts": () => load<typeof import("../../sendsOwnedElsewhere")>("../../sendsOwnedElsewhere").__sendsOwnedElsewhereSimSlots() as SlotSeam,
   "store/gestureBridge.ts": () => load<typeof import("../../gestureBridge")>("../../gestureBridge").__gestureBridgeSimSlots() as SlotSeam,
   "store/viewNav.ts": () => load<typeof import("../../viewNav")>("../../viewNav").__viewNavSimSlots() as SlotSeam,
   "store/syncProtocol.ts": () => load<typeof import("../../syncProtocol")>("../../syncProtocol").__syncProtocolSimSlots() as SlotSeam,

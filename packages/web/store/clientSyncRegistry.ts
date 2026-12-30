@@ -1,5 +1,6 @@
 import { DISPATCHABLE_CONVERSATION_FIELDS } from "@codecast/shared/contracts";
 import { CHAT_REPLICATION, CHAT_SYNC_COLLECTIONS } from "./clientSyncRegistry.chat";
+import { CLEAN_THREAD_SYNC_COLLECTIONS } from "./clientSyncRegistry.cleanThreads";
 import { FLOW_SYNC_COLLECTIONS } from "./clientSyncRegistry.flows";
 import { OPS_SYNC_COLLECTIONS } from "./clientSyncRegistry.ops";
 import { LIVE_SYNC_COLLECTIONS } from "./clientSyncRegistry.live";
@@ -8,6 +9,7 @@ import { DATA_SYNC_COLLECTIONS } from "./clientSyncRegistry.data";
 import { REPO_ICON_REPLICATION, REPO_ICON_SYNC_COLLECTIONS } from "./clientSyncRegistry.repoIcons";
 import { ORG_SYNC_COLLECTIONS } from "./clientSyncRegistry.org";
 import { POOL_SYNC_COLLECTIONS } from "./clientSyncRegistry.pool";
+import { ANSWER_SYNC_COLLECTIONS } from "./clientSyncRegistry.answers";
 import { RECAP_SYNC_COLLECTIONS } from "./clientSyncRegistry.recap";
 import { MESSAGE_GIST_SYNC_COLLECTIONS } from "./clientSyncRegistry.messageGists";
 import { NARRATIVE_SYNC_COLLECTIONS } from "./clientSyncRegistry.narrative";
@@ -196,6 +198,10 @@ export const CLIENT_SYNC_REGISTRY = {
       // (contracts/conversationFields), so the two allowlists cannot disagree.
       fields: [...DISPATCHABLE_CONVERSATION_FIELDS],
     },
+    // A retry clears both hold reasons here, and the server may answer with the same
+    // reason again (another held message, or the screen still up). A lock
+    // would drop that answer and show the stuck session as working.
+    unprotectedFields: ["send_held", "pending_hold_reason"],
   },
   conversations: {
     writtenBy: ["conversations", "peerTransfers"],
@@ -356,6 +362,7 @@ export const CLIENT_SYNC_REGISTRY = {
   ...ORG_SYNC_COLLECTIONS,
   ...POOL_SYNC_COLLECTIONS,
   ...RECAP_SYNC_COLLECTIONS,
+  ...ANSWER_SYNC_COLLECTIONS,
   ...MESSAGE_GIST_SYNC_COLLECTIONS,
   ...NARRATIVE_SYNC_COLLECTIONS,
   ...SETTINGS_SYNC_SINGLETONS,
@@ -366,11 +373,12 @@ export const CLIENT_SYNC_REGISTRY = {
   // The one home of every decision row: the viewer's queue (listForUser) and
   // the team's open line decisions the Line page reads (listOpenForLines),
   // and every decision of the workspace the Decisions page's Team view reads
-  // (listForTeam), each feed pruning only its own rows (hooks/useSyncSessionDecisions);
+  // (listForTeam: its last week of answers; older ones a page at a time and by search, hooks/useAnsweredHistory),
+  // each feed pruning only its own rows (hooks/useSyncSessionDecisions);
   // `in_queue` marks the viewer's own, which the queue surfaces read.
   sessionDecisions: {
     writtenBy: ["sessionDecisions"],
-    feeds: ["sessionDecisions.listForUser", "sessionDecisions.listOpenForLines", "decisionTeamList.listForTeam"],
+    feeds: ["sessionDecisions.listForUser", "sessionDecisions.listOpenForLines", "decisionTeamList.listForTeam", "decisionTeamList.listAnsweredPage", "decisionTeamList.searchAnswered"],
     // The Team feed's stamp survives the queue feed's push of the same row, so the row stays in the Team view.
     // `reask_at` is this window's mark that it asked the decision's run again (store reaskDecision): the server never
     // sends it, so a push keeps it and it holds no lock waiting for an echo; a refused re-ask clears it.
@@ -383,7 +391,7 @@ export const CLIENT_SYNC_REGISTRY = {
     dispatchTable: {
       table: "session_decisions",
       kind: "collection",
-      fields: ["status", "answer_index", "answer_text", "answer_json", "resolved_at"],
+      fields: ["status", "answer_index", "answer_text", "answer_json", "resolved_at", "answered_by"],
     },
   },
   // A session's goal (convex sessionGoals.ts, shared/contracts/sessionGoal):
@@ -1211,6 +1219,7 @@ export const CLIENT_SYNC_REGISTRY = {
     sync: { isDelta: true, deepFields: ["runs"] },
     feeds: ["ciVerdicts.show"],
   },
+  ...CLEAN_THREAD_SYNC_COLLECTIONS,
   // The names a push put on its target and took off it (deploys.get `adds`,
   // `drops`, up to 500 each), keyed by the deploy's id: what an opened deploy
   // draws. A teamDeploys row carries only their counts. A row exists only for
@@ -1673,7 +1682,7 @@ export const CLIENT_SYNC_REGISTRY = {
     feeds: ["machineResources.getMine"],
   },
   // The work queue (convex/workQueue.ts): each queued session's place, by
-  // conversation id. The one home of a place: the inbox card's "Queued · Nth",
+  // conversation id. The one home of a place: the inbox card's "Waiting to start · Nth",
   // the composer's stuck-send heal and the order of /resources all read it.
   // Fed on the sync host while the work_queue feature is on; not persisted,
   // since a stale place would say a started session is still waiting. A drag
@@ -2582,8 +2591,10 @@ export const REPLICATION_CLASSIFICATION: Record<ClientSyncStoreKey, "shared" | "
   repoIcons: "shared",
   checkouts: "shared",
   teamDeploys: "shared",
+  queryAnswers: "local",
   deployReach: "local",
   commitCi: "local",
+  cleanThreads: "local",
   deployDetails: "local",
   deployLines: "local",
   shippingRuns: "shared",

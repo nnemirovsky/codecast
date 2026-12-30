@@ -46,7 +46,7 @@ import {
   assertNoLaptopPaths,
   collectAgentAuthBundle,
   describeBundle,
-  keptLoginNote,
+  keptLoginNote, skippedLoginAdvice,
   laptopHome,
   type AgentAuthBundle,
 } from "../remote/agentAuth.js";
@@ -64,7 +64,7 @@ import {
   type CredentialPushOutcome,
   type RemoteHost,
 } from "../remote/session-move.js";
-import { copiesTo, withReservation } from "../remote/recordsHost.js";
+import { bundleToSend, copiesTo, withReservation } from "../remote/recordsHost.js";
 import { ensureHostGitReady, repoOrigin, grantAccountKey, noPushReason, parseOrigin, type HostGitState } from "./hostGit.js";
 import { isGitHubHost, originHost } from "./gitOrigin.js";
 
@@ -190,6 +190,21 @@ export async function learnHostDeviceId(cloud: CloudHost, host: RemoteHost): Pro
   if (deviceId) patchHost(cloud.id, { deviceId });
   return deviceId;
 }
+
+/**
+ * The device id a reached host gives for itself, for a caller that must know which machine it is before it writes there.
+ * The registry can keep an id the host has since left, so only its own answer counts, and it is remembered. Undefined
+ * when it cannot say: such a host may be any machine, a held one included.
+ */
+export async function confirmHostDeviceId(cloud: CloudHost, host: RemoteHost): Promise<string | undefined> {
+  const said = readHostDeviceId(host);
+  if (said && said !== cloud.deviceId) patchHost(cloud.id, { deviceId: said });
+  return said;
+}
+
+/** What a caller of confirmHostDeviceId says when the host did not answer. */
+export const unconfirmedHost = (hostId: string): string =>
+  `${hostId} did not say which codecast machine it is, so nothing was written there. Check that \`cast remote hosts\` works on it, then try again.`;
 
 export interface MirrorForPrepareOptions {
   /** Push even when the local stamp says the host is in step (provisioning). */
@@ -321,6 +336,8 @@ export interface AgentLoginsReport {
 }
 
 export interface PushAgentLoginsOptions {
+  /** Injection for tests: the server's device rows (default: hostReservations asks it). */
+  reservations?: Parameters<typeof withReservation>[1];
   localGitRoot?: string;
   onProgress?: Progress;
   config?: Config | null;
@@ -333,12 +350,11 @@ export interface PushAgentLoginsOptions {
 }
 
 /**
- * Push the Claude credential and the agent auth bundle to a host, now and
- * synchronously (the prepare path, the wake commands, provisioning,
+ * Push the Claude credential and the agent auth bundle to a host now (the prepare path, the wake commands, provisioning,
  * `cast hosts sync-auth`). Never throws: a host with the Claude login alone
  * is still useful. Every skip, kept file and refusal is logged.
  */
-export function pushAgentLoginsNow(host: RemoteHost, opts: PushAgentLoginsOptions = {}): AgentLoginsReport {
+export async function pushAgentLoginsNow(host: RemoteHost, opts: PushAgentLoginsOptions = {}): Promise<AgentLoginsReport> {
   const log = opts.onProgress ?? (() => {});
   const config = opts.config === undefined ? readLocalConfig() : opts.config;
   const pushClaude = opts.deps?.pushClaude ?? copyCredentialToRemote;
@@ -357,7 +373,7 @@ export function pushAgentLoginsNow(host: RemoteHost, opts: PushAgentLoginsOption
   }
   const src = opts.deps?.sources?.() ?? { home: laptopHome(), now: Date.now(), deviceId: localDeviceId() };
   const { bundle, skipped, envSkipped } = agentLoginsBundleFor(host, opts.localGitRoot, { ...src, userId: config.user_id });
-  for (const s of skipped) log(`${s.id} login not pushed: ${s.reason}${s.reason === "access token expired" || s.reason === "logged-out stub" ? ` — run ${s.id} login on this machine` : ""}`);
+  for (const s of skipped) log([`${s.id} login not pushed: ${s.reason}`, skippedLoginAdvice(s)].filter(Boolean).join(" — "));
   if (envSkipped.length) log(`settings.json env keys left behind: ${envSkipped.map((e) => `${e.key} (${e.reason})`).join(", ")}`);
   try {
     assertNoLaptopPaths(bundle, src.home);
@@ -366,10 +382,12 @@ export function pushAgentLoginsNow(host: RemoteHost, opts: PushAgentLoginsOption
     log(`agent logins not pushed: ${reason}`);
     return { ...base, skipped, envSkipped, pushed: false, reason, shipped: describeBundle(bundle) };
   }
-  const shipped = describeBundle(bundle);
+  let shipped = describeBundle(bundle);
   let receiver: AgentAuthPushOutcome;
   try {
-    receiver = (opts.deps?.push ?? copyAgentAuthToRemote)(host, bundle);
+    const sent = await bundleToSend(host, bundle, opts.reservations);
+    shipped = describeBundle(sent);
+    receiver = (opts.deps?.push ?? copyAgentAuthToRemote)(host, sent);
   } catch (err) {
     receiver = { pushed: false, kept: [], reason: err instanceof Error ? err.message : String(err) };
   }
@@ -588,9 +606,9 @@ export async function readyHostHome(host: RemoteHost, opts: ReadyHostHomeOptions
     throw new Error(`the host's disk is full (${(free / 1024 ** 2).toFixed(0)} MiB free): remove old worktrees there with cast ws ls and cast ws destroy`);
   }
   let logins: AgentLoginsReport | undefined;
-  const pushLogins = () => {
+  const pushLogins = async () => {
     try {
-      logins = pushAgentLoginsNow(host, { localGitRoot: opts.localGitRoot, onProgress: log, deps: opts.loginsDeps });
+      logins = await pushAgentLoginsNow(host, { localGitRoot: opts.localGitRoot, onProgress: log, deps: opts.loginsDeps, reservations: opts.reservations });
     } catch (err) {
       log(`agent logins step failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -598,7 +616,7 @@ export async function readyHostHome(host: RemoteHost, opts: ReadyHostHomeOptions
   const { home, why } = copiesTo(host);
   if (!home) {
     log(`no codecast update, setup, tools, git or config files: ${why}`);
-    if (!opts.skipLogins && opts.pushLogins !== false) pushLogins();
+    if (!opts.skipLogins && opts.pushLogins !== false) await pushLogins();
     return { mirror: "not mirrored", signInsOnly: why, ...(logins ? { logins } : {}) };
   }
   let tools: HostToolsReport | undefined;
@@ -625,7 +643,7 @@ export async function readyHostHome(host: RemoteHost, opts: ReadyHostHomeOptions
     }
   }
   if (!opts.skipLogins && opts.pushLogins !== false) {
-    pushLogins();
+    await pushLogins();
     tools = toolsForPrepare(host, log, { localGitRoot: opts.localGitRoot, extraTools: opts.extraTools, install: opts.toolsInstall, deps: opts.toolsDeps });
   }
   const git = opts.skipGit ? undefined : gitForPrepare(host, cloudId, log, { localGitRoot: opts.localGitRoot, repoPath: opts.repoPath, gitIdentity: opts.gitIdentity });
@@ -644,6 +662,8 @@ export interface PrepareCloudHostOptions {
   onProgress?: Progress;
   /** Each placement step as it begins (contracts/cloudPlacementProgress). */
   onStep?: (step: CloudPlacementStep) => void;
+  /** Called with the host's own device id once it is reached and before anything is written there; a throw leaves it as it was. */
+  onReached?: (deviceId: string) => Promise<void>;
   /** Injection for tests: the host cast step (readyHostHome's castStep). */
   castStep?: ReadyHostHomeOptions["castStep"];
   session?: ReadyHostHomeOptions["session"];
@@ -667,10 +687,12 @@ export async function wakeCloudHost(opts: PrepareCloudHostOptions): Promise<Prep
   opts.onStep?.("wake");
   const up = await ensureUp(cloud, log);
   const host = toRemoteHost(up);
-  const deviceId = await learnHostDeviceId(up, host);
+  const deviceId = await (opts.onReached ? confirmHostDeviceId : learnHostDeviceId)(up, host);
+  if (!deviceId && up.deviceId) throw new Error(unconfirmedHost(up.id));
   if (!deviceId) {
     throw new Error(`${up.id} runs no codecast daemon — provision it first: cast hosts provision ${up.id}`);
   }
+  await opts.onReached?.(deviceId);
   const repoPath = remoteRepoPath(host, opts.repoRoot);
   // Host-home steps BEFORE the checkout: the known_hosts pin and the device
   // key are what let the host's own clone/fetch succeed.
@@ -712,6 +734,8 @@ export function refreshCloudCheckout(
 export async function prepareCloudHost(opts: PrepareCloudHostOptions): Promise<PreparedHost> {
   const log = opts.onProgress ?? (() => {});
   const prepared = await wakeCloudHost(opts);
+  // Bringing its home up to date can take minutes, so ask again before the checkout is touched.
+  await opts.onReached?.(prepared.deviceId);
   opts.onStep?.("checkout");
   refreshCloudCheckout(prepared, { moveHead: false }, log);
   await mirrorProjectContext(prepared.host, opts.repoRoot, prepared.repoPath, log, { cloudId: prepared.cloud.id, previousAddress: prepared.previousAddress, mirroredAlready: true });

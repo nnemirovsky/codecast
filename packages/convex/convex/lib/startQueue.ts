@@ -5,9 +5,10 @@
 import type { QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { workspaceHasFeature } from "./teamFeatureGuard";
+import { limitLeft, repin } from "./modelRoom";
 import { startRank } from "./startQueueRank";
 import { DEVICE_ONLINE_MS, pickOwnerDevice, type RoutableDevice, pathUnderRoot } from "../deviceRouting";
-import { type AgentClientId, type AgentDefinitionSpec, type QueueDevice, type QueueSample, type QueueStart, checkoutInUseMessage, deviceWakesOnUse, findModelOption, isClosedSession, localAgentTypeOf, modelAgentKey, placeStart, queueKey, splitJoinedModelEffort, QUEUED_RESUME_REFUSAL, startNowDevice } from "@codecast/shared/contracts";
+import { type AgentClientId, type AgentDefinitionSpec, type QueueDevice, type QueueSample, type QueueStart, checkoutInUseMessage, deviceWakesOnUse, findModelOption, isClosedSession, localAgentTypeOf, machineHoldRow, modelAgentKey, placeStart, queueKey, splitJoinedModelEffort, QUEUED_RESUME_REFUSAL, startNowDevice } from "@codecast/shared/contracts";
 import { assertNotRegisterOnly } from "./registerOnly";
 import { cloudPlacementNeeded, parkOnCloudHost, findSharedCheckoutOccupant } from "../cloudPlacement";
 import { claudeProfileStart } from "../sessionLaunch";
@@ -17,6 +18,7 @@ import { activeTokenProfile } from "../ccAccountsShared";
 import { accountOffStore } from "./spawnAccount";
 import { restartSlotClock } from "./fleetSlots";
 import { ownDevice } from "./ownDevice";
+import { holdRowOf, leaveRefusal, takeRefusal } from "./machineChange";
 
 export async function listResourceSnapshots(ctx: QueryCtx, userId: Id<"users">) {
   const rows = await ctx.db.query("machine_resources").withIndex("by_user", q => q.eq("user_id", userId)).take(100);
@@ -41,6 +43,11 @@ export type StartQueueOpts = {
   // default is its route only when no online machine that can run it has
   // reported recently (placeStart's normal route).
   targetIsDefault?: boolean;
+  // Nobody named targetDeviceId: it is a default that filled in, so a cloud
+  // placement on it may go to another host (cloudPlacement parkOnCloudHost).
+  // Absent = named, which is binding. Implied by targetIsDefault, which a
+  // default in a worktree folder does not get.
+  targetUnnamed?: boolean;
   // The work queue's own start of a queued row (its drain, Start now).
   // Every other start for a row still in the queue updates what it will
   // start with instead (updateQueuedStart).
@@ -71,7 +78,7 @@ export async function machinesOf(ctx: Ctx, userId: Id<"users">, now: number): Pr
       device_id: d.device_id,
       online: now - d.last_seen < DEVICE_ONLINE_MS,
       is_remote: d.is_remote,
-      reserved_for: d.reserved_for,
+      reserved_for: machineHoldRow(d, devices).reserved_for,
       local_project_roots: d.local_project_roots,
       queue_started_at: d.queue_started_at,
     },
@@ -104,6 +111,8 @@ export async function leaveStartQueue(ctx: Ctx, conv: { _id: Id<"conversations">
  */
 export async function startQueued(ctx: Ctx, conv: Doc<"conversations">, device: string | null, machines: Machine[], now: number): Promise<Id<"daemon_commands"> | null> {
   const start = conv.start_queue!.start as StartOpts;
+  // A row pinned to no machine is placed by the queue, not by a person.
+  const targetUnnamed = !!start.targetUnnamed || conv.start_queue!.device === null;
   await leaveStartQueue(ctx, conv);
   // A fleet worker's start window begins now, not when it took its slot and
   // queued here (subagentFleet atRest).
@@ -115,6 +124,7 @@ export async function startQueued(ctx: Ctx, conv: Doc<"conversations">, device: 
       conversationId: conv._id,
       createdAt: now,
       targetDeviceId: device ?? start.targetDeviceId ?? null,
+      targetUnnamed,
       fromStartQueue: true,
     });
   } catch (err) {
@@ -217,7 +227,7 @@ export async function updateQueuedStart(ctx: Ctx, conv: Doc<"conversations">, op
   const update = storedStart(opts);
   // Only a real machine re-pins: reconfigureSession sends null for "no pick", which must not unpin.
   if (!update.targetDeviceId) delete update.targetDeviceId;
-  const start = { ...conv.start_queue!.start, ...update };
+  const start = { ...conv.start_queue!.start, ...(update.targetDeviceId ? { targetUnnamed: false } : {}), ...update };
   await ctx.db.patch(conv._id, { start_queue: { ...conv.start_queue!, start, device: update.targetDeviceId ?? conv.start_queue!.device } });
   return null;
 }
@@ -240,9 +250,14 @@ export async function startQueuedOn(
     await leaveStartQueue(ctx, conv);
     return { commandId: null };
   }
-  const row = extra.start
-    ? { ...conv, start_queue: { ...conv.start_queue, start: { ...conv.start_queue.start, ...JSON.parse(JSON.stringify(extra.start)) } } }
-    : conv;
+  const row = {
+    ...conv,
+    start_queue: {
+      ...conv.start_queue,
+      start: { ...conv.start_queue.start, ...(deviceId ? { targetUnnamed: false } : {}), ...JSON.parse(JSON.stringify(extra.start ?? {})) },
+      ...(deviceId ? { device: deviceId } : {}),
+    },
+  };
   const now = Date.now();
   const machines = await machinesOf(ctx, conv.user_id, now);
   // No machine named: Start now's choice (its pin, else the freest machine that can run it, else its normal route).
@@ -423,6 +438,26 @@ export async function enqueueStartSession(
   // online) or re-home it to a laptop while cloud_placement stays pending.
   if (conv?.cloud_placement === "pending") return null;
 
+  // A held machine (kept for its records, or switched off on purpose) keeps its
+  // sessions, so their starts wait there and the row says why. A start named
+  // for another machine sends nothing; one that names none goes to its owner,
+  // which runs it as before when it is up. Messages stay queued for the owner.
+  const owner = conv?.owner_device_id ? await ownDevice(ctx, userId, conv.owner_device_id) : null;
+  const stays = leaveRefusal(await holdRowOf(ctx, owner));
+  if (stays && conv) {
+    const elsewhere = !!opts.targetDeviceId && opts.targetDeviceId !== owner.device_id;
+    if (elsewhere || Date.now() - owner.last_seen >= DEVICE_ONLINE_MS) {
+      await ctx.db.patch(opts.conversationId, { session_error: `This session waits to start: ${stays}`, updated_at: Date.now() });
+    }
+    if (elsewhere) return null;
+  }
+  // Nor does a start named for a held machine take a session another one has.
+  const barred = conv && opts.targetDeviceId ? await takeRefusal(ctx, conv, opts.targetDeviceId) : null;
+  if (barred) {
+    await ctx.db.patch(opts.conversationId, { session_error: `This session stays where it is: ${barred}`, updated_at: Date.now() });
+    return null;
+  }
+
   // The one place a dropdown-targeted launch from ANY client (mobile, `cast
   // spawn --device "Cloud Linux"`, the composer's reconfigure) is upgraded to
   // cloud placement: the runner's own wake-on-use host, a laptop folder, the
@@ -438,7 +473,7 @@ export async function enqueueStartSession(
       paths: [gitRoot, projectPath],
     });
     if (cloudTarget && conv) {
-      return await parkOnCloudHost(ctx, userId, conv, cloudTarget.device_id, { projectPath, gitRoot });
+      return await parkOnCloudHost(ctx, userId, conv, cloudTarget.device_id, { projectPath, gitRoot, machineDefault: !!(opts.targetUnnamed || opts.targetIsDefault) });
     }
   }
 
@@ -450,7 +485,7 @@ export async function enqueueStartSession(
     gitRoot,
     ownerDeviceId: conv?.owner_device_id ?? null,
     // A profile lives on one machine, so a restart stays on the owner rather than following a live checkout.
-    targetDeviceId: opts.targetDeviceId ?? ((opts.agentType === "claude" && conv?.claude_profile) || (opts.agentType === "codex" && conv?.codex_profile) || (opts.agentType === "opencode" && conv?.opencode_profile) ? conv.owner_device_id : null) ?? null,
+    targetDeviceId: (stays ? owner.device_id : opts.targetDeviceId) ?? ((opts.agentType === "claude" && conv?.claude_profile) || (opts.agentType === "codex" && conv?.codex_profile) || (opts.agentType === "opencode" && conv?.opencode_profile) ? conv.owner_device_id : null) ?? null,
   });
 
   // A start that lands in a folder of the cloud host's OWN roots (the
@@ -534,12 +569,12 @@ export async function enqueueStartSession(
   // machine is on now, and the row names no account the session is not on.
   if (ccAccount && accountOffStore(targetDevice?.cc_accounts, ccAccount, Date.now())) {
     ccAccount = undefined;
-    if (conv?.cc_account) await ctx.db.patch(opts.conversationId, { cc_account: undefined, cc_account_auto: undefined });
+    if (conv?.cc_account) await ctx.db.patch(opts.conversationId, { cc_account: undefined, cc_account_auto: undefined, ...limitLeft(conv) });
   }
   if (!ccAccount && targetDevice) {
     ccAccount = activeTokenProfile(targetDevice?.cc_accounts, Date.now());
     if (ccAccount && conv && (conv.cc_account !== ccAccount || conv.cc_account_auto !== true)) {
-      await ctx.db.patch(opts.conversationId, { cc_account: ccAccount, cc_account_auto: true });
+      await ctx.db.patch(opts.conversationId, repin(conv, ccAccount));
     }
   }
   if (ccAccount) args.cc_account = ccAccount;

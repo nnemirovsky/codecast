@@ -48,6 +48,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { runWipPush } from "./wipPush.js";
 import { remoteReaders } from "./remoteReaders.js";
+import { fetchWipRef } from "./snapshotRefs.js";
 import { blobHere, heldBetween, heldSpecs, treeWithHeldOf } from "./snapshotFiles.js";
 
 const execFileAsync = promisify(execFile);
@@ -104,7 +105,8 @@ async function gitOnce(cwd: string, args: string[], env?: NodeJS.ProcessEnv, std
       maxBuffer: 64 * 1024 * 1024,
       ...(env ? { env } : {}),
     });
-    return stdout.trim();
+    // NUL-delimited paths can start with whitespace.
+    return args.includes("-z") ? stdout : stdout.trim();
   }
   return new Promise((resolve, reject) => {
     const child = execFile("git", ["-C", cwd, ...args], { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, ...(env ? { env } : {}) }, (err, stdout) => {
@@ -514,7 +516,7 @@ async function restoreFromRemote(cwd: string, opts: RestoreOptions): Promise<Res
   if (readers === "anyone") return null;
   if (readers !== "signed_in") return { notRestored: `the remote holds a snapshot of it at ${ref}, but did not say whether it still takes new ones, so this one may be old` };
   // Fetch into the same ref name locally so the object is reachable and named.
-  if ((await askAgain(() => gitTry(cwd, ["fetch", "--force", opts.remote, `${ref}:${ref}`]), (a) => a === null, pauses)) === null) {
+  if ((await askAgain(() => fetchWipRef(cwd, opts.remote, opts.conversationId).then(() => true, () => false), (a) => !a, pauses)) === false) {
     return { notRestored: `the remote holds a snapshot of it at ${ref}, but it could not be fetched` };
   }
 
@@ -622,6 +624,40 @@ export type ApplyResult =
 export const isWipSnapshotMessage = (message: string) => message.startsWith(WIP_SNAPSHOT_SUBJECT) && parseSnapshotTrailer(message, BRANCH_TRAILER) !== null;
 
 /**
+ * Return protected paths already matching the snapshot, or a refusal if the
+ * move would overwrite one. Git ignores these paths or their names suggest
+ * credentials. Other untracked files go through `mergeDiffering`.
+ */
+async function keptHere(cwd: string, start: string, snap: string, skip: readonly string[], finalMatches?: ReadonlySet<string>): Promise<Set<string> | string> {
+  // Loaded only here, to keep them off the daemon's boot graph.
+  const [{ ADDED_ARGS, fileIdentity, inTheWay, onlyThereReason, parseAdded }, { isCredentialFilePath }] = await Promise.all([import("./remote/onlyHere.js"), import("./secretPatterns.js")]);
+  const reason = (rel: string) => onlyThereReason(rel, `this machine, in ${cwd}`);
+  const added = parseAdded(await git(cwd, [...ADDED_ARGS, start, snap]));
+  for (const rel of skip) added.files.delete(rel);
+  const there = [...added.files.keys(), ...added.folders].filter((rel) => {
+    try { return !!fs.lstatSync(path.join(cwd, rel)); } catch { return false; } // not there, or below something that is a file here
+  });
+  if (!there.length) return new Set<string>();
+  const list = async (...which: string[]) => {
+    const found: string[] = [];
+    for (let i = 0; i < there.length; i += 500) found.push(...(await git(cwd, ["--literal-pathspecs", "ls-files", "-z", "--others", ...which, "--", ...there.slice(i, i + 500)])).split("\0").filter(Boolean));
+    return found;
+  };
+  const ignored = new Set(await list("--ignored", "--exclude-standard"));
+  const { same, lost } = inTheWay(added, (await list()).filter((rel) => ignored.has(rel) || isCredentialFilePath(rel)));
+  if (lost.length) return reason(lost[0]!);
+  for (const rel of same) {
+    if (finalMatches && !finalMatches.has(rel)) return reason(rel);
+    const st = fs.lstatSync(path.join(cwd, rel), { throwIfNoEntry: false });
+    const link = st?.isSymbolicLink();
+    if (!link && !st?.isFile()) return reason(rel);
+    const blob = link ? blobHere(cwd, rel) : await gitTry(cwd, ["hash-object", "--no-filters", "--", rel]);
+    if (!blob || fileIdentity(link ? "120000" : "100644", blob) !== added.files.get(rel)) return reason(rel);
+  }
+  return new Set(same);
+}
+
+/**
  * Bring a session's work home from an already-fetched snapshot of the host
  * (`snapRef`: the host's tree, parented on the host's HEAD).
  *
@@ -664,10 +700,14 @@ export async function applySnapshotFastForward(
   }
   if (!start) return { ok: false, reason: "cannot tell where the host's work began; nothing was changed here" };
 
+  const matches = await keptHere(cwd, start, snap, opts.skip ?? []);
+  if (typeof matches === "string") return { ok: false, reason: matches };
+
   // Real host commits on a real local tip: keep them as commits when that is a clean fast-forward.
   let from = start;
   const startIsWip = isWipSnapshotMessage((await gitTry(cwd, ["show", "-s", "--format=%B", start])) ?? "");
-  if (!startIsWip && hostHead !== start && head === start
+  // Even an identical file would become tracked and then be deleted if only the commit held it.
+  if (!startIsWip && hostHead !== start && head === start && typeof (await keptHere(cwd, start, hostHead, [], matches)) !== "string"
     && (await gitTry(cwd, ["merge", "--ff-only", "-q", hostHead])) !== null) {
     from = hostHead;
   }
@@ -681,9 +721,9 @@ export async function applySnapshotFastForward(
   // different bytes are merged by hand into conflict markers.
   // `skip`: paths that are this folder's own on the host too (the config
   // mirror's copies of its instruction files); they never come back.
-  const settled: string[] = [...(opts.skip ?? [])];
+  const settled: string[] = [...(opts.skip ?? []), ...matches];
   const differing: string[] = [];
-  for (const rel of ((await gitTry(cwd, ["diff", "--name-only", "--diff-filter=A", from, snap])) ?? "").split("\n").filter(Boolean)) {
+  for (const rel of ((await gitTry(cwd, ["diff", "--name-only", "-z", "--diff-filter=A", from, snap])) ?? "").split("\0").filter(Boolean)) {
     if (settled.includes(rel)) continue;
     if (!fs.existsSync(path.join(cwd, rel))) continue;
     settled.push(rel);
@@ -706,13 +746,16 @@ export async function applySnapshotFastForward(
   // Run only once the rest has landed, so a refusal still changes nothing.
   const mergeDiffering = async (): Promise<string[]> => {
     for (const rel of differing) {
-      const theirs = path.join(os.tmpdir(), `codecast-back-${process.pid}-${Date.now()}-theirs`);
-      const empty = `${theirs}-base`;
-      fs.writeFileSync(theirs, (await execFileAsync("git", ["-C", cwd, "show", `${snap}:${rel}`], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 })).stdout as Buffer);
-      fs.writeFileSync(empty, "");
-      try { await execFileAsync("git", ["merge-file", "-L", "here", "-L", "empty", "-L", "host", path.join(cwd, rel), empty, theirs]); } catch { /* exit >0: conflicts written */ }
-      fs.rmSync(theirs, { force: true });
-      fs.rmSync(empty, { force: true });
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codecast-back-"));
+      const theirs = path.join(scratch, "theirs");
+      const empty = path.join(scratch, "base");
+      try {
+        fs.writeFileSync(theirs, (await execFileAsync("git", ["-C", cwd, "show", `${snap}:${rel}`], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024 })).stdout as Buffer, { mode: 0o600 });
+        fs.writeFileSync(empty, "", { mode: 0o600 });
+        try { await execFileAsync("git", ["merge-file", "-L", "here", "-L", "empty", "-L", "host", path.join(cwd, rel), empty, theirs]); } catch { /* exit >0: conflicts written */ }
+      } finally {
+        fs.rmSync(scratch, { recursive: true, force: true });
+      }
     }
     return differing;
   };
@@ -720,9 +763,10 @@ export async function applySnapshotFastForward(
     .then((r) => r.stdout as Buffer, () => null);
   if (!patch) return { ok: false, reason: "the host's changes could not be read; nothing was changed here" };
   if (!patch.length) return { ok: true, base, branch, appliedWork: differing.length > 0, conflicts: await mergeDiffering(), kept };
-  const file = path.join(os.tmpdir(), `codecast-back-${process.pid}-${Date.now()}.patch`);
-  fs.writeFileSync(file, patch);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codecast-back-"));
   try {
+    const file = path.join(scratch, "patch");
+    fs.writeFileSync(file, patch, { mode: 0o600 });
     if ((await gitTry(cwd, ["apply", "--whitespace=nowarn", file])) !== null) {
       return { ok: true, base, branch, appliedWork: true, conflicts: await mergeDiffering(), kept };
     }
@@ -742,6 +786,6 @@ export async function applySnapshotFastForward(
     }
     return { ok: true, base, branch, appliedWork: true, conflicts: [...(await mergeDiffering()), ...conflicts], kept };
   } finally {
-    fs.rmSync(file, { force: true });
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }

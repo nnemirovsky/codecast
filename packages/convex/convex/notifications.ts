@@ -1,13 +1,13 @@
 import { personNameFor } from "./lib/personNaming";
 import { closeReturnsOnDone, isClosedSession, isSettleVerdictCurrent, settleHideFields, waitReachedPeople } from "@codecast/shared/contracts";
-import { isTeamOwnedConversation, resurfaceViewerClosesOnSettle, resurfaceViewerTriageOnStall } from "./lib/viewerTriage";
+import { staysHiddenOnStall, isTeamOwnedConversation, resurfaceViewerClosesOnSettle, resurfaceViewerTriageOnStall } from "./lib/viewerTriage";
 import { mutation, query, internalAction, internalMutation, internalQuery } from "./functions";
 import { deliverSessionNotification, deliverSessionNotificationToParties, idleDigestOn } from "./lib/sessionNotify";
 import { notifyNeedsInputWatchers } from "./lib/sessionWatchers";
 import { sessionNotifyLevel } from "./lib/sessionWatch";
 import { focusHolds } from "./lib/priorityFocus";
 export { deliverSessionNotification, deliverSessionNotificationToParties, idleDigestOn };
-import { routeUpHears, routeUpWaitingSession } from "./lib/roleRouteUp";
+import { ROLE_ANSWER_MS, routeUpHears, routeUpWaitingSession } from "./lib/roleRouteUp";
 import { agentOwnerFor, agentOwnerHears, routeWaitToAgentOwner } from "./lib/agentOwnerWaits";
 import { escalateWait } from "./lib/inboxOwners";
 import { ownersModelOnMemo, rerouteEscalatedWait } from "./lib/inboxOwners";
@@ -24,6 +24,7 @@ import { internal } from "./_generated/api";
 import { enqueuePush, readMissedSince } from "./pushRouter";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import type { Id } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
 import { verifyApiToken } from "./apiTokens";
 import { recordAuthorityEvent } from "./lib/authorityEvents";
 import { doorOf, sharedOwnersReads, withOwnersAudit } from "./lib/ownersAudit";
@@ -447,6 +448,67 @@ export const markAsRead = mutation({
   },
 });
 
+// Each patch of a notification reads its row and runs the write triggers
+// (change log, view revisions, parked-wake), so one execution can mark
+// only so many before Convex's 4096-read limit refuses the whole mutation and
+// nothing is marked (ct-119845). A click marks one batch at once and hands the
+// rest to follow-up executions of the same size.
+const MARK_READ_BATCH = 200;
+
+// `before` is the newest notification that was unread at the click, so one
+// that arrives while the follow-ups run stays unread.
+async function markUnreadPage(ctx: MutationCtx, userId: Id<"users">, before?: number) {
+  const page = await ctx.db
+    .query("notifications")
+    .withIndex("by_recipient_read", (q) => {
+      const unread = q.eq("recipient_user_id", userId).eq("read", false);
+      return before === undefined ? unread : unread.lte("_creationTime", before);
+    })
+    .order("desc")
+    .take(MARK_READ_BATCH);
+  for (const notification of page) await ctx.db.patch(notification._id, { read: true });
+  if (page.length === MARK_READ_BATCH) {
+    await ctx.scheduler.runAfter(0, internal.notifications.markAllAsReadContinue, {
+      user_id: userId,
+      before: before ?? page[0]._creationTime,
+    });
+  }
+}
+
+// The lines a person saw, in one write: the bell sends what it listed. An id
+// that is gone, read already or someone else's is passed over, so one deleted
+// row never keeps the rest unread.
+async function markIdsRead(ctx: MutationCtx, userId: Id<"users">, ids: Id<"notifications">[]) {
+  for (const id of ids.slice(0, MARK_READ_BATCH)) {
+    const notification = await ctx.db.get(id);
+    if (notification?.recipient_user_id === userId && !notification.read) await ctx.db.patch(id, { read: true });
+  }
+  if (ids.length > MARK_READ_BATCH) {
+    await ctx.scheduler.runAfter(0, internal.notifications.markManyAsReadContinue, {
+      user_id: userId,
+      notificationIds: ids.slice(MARK_READ_BATCH),
+    });
+  }
+}
+
+export const markManyAsRead = mutation({
+  args: { notificationIds: v.array(v.id("notifications")) },
+  handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) {
+      throw new Error("Not authenticated");
+    }
+    await markIdsRead(ctx, userId, args.notificationIds);
+  },
+});
+
+export const markManyAsReadContinue = internalMutation({
+  args: { user_id: v.id("users"), notificationIds: v.array(v.id("notifications")) },
+  handler: async (ctx, args) => {
+    await markIdsRead(ctx, args.user_id, args.notificationIds);
+  },
+});
+
 export const markAllAsRead = mutation({
   args: {},
   handler: async (ctx) => {
@@ -454,19 +516,14 @@ export const markAllAsRead = mutation({
     if (!userId) {
       throw new Error("Not authenticated");
     }
+    await markUnreadPage(ctx, userId);
+  },
+});
 
-    const unreadNotifications = await ctx.db
-      .query("notifications")
-      .withIndex("by_recipient_read", (q) =>
-        q.eq("recipient_user_id", userId).eq("read", false)
-      )
-      .collect();
-
-    await Promise.all(
-      unreadNotifications.map((notification) =>
-        ctx.db.patch(notification._id, { read: true })
-      )
-    );
+export const markAllAsReadContinue = internalMutation({
+  args: { user_id: v.id("users"), before: v.number() },
+  handler: async (ctx, args) => {
+    await markUnreadPage(ctx, args.user_id, args.before);
   },
 });
 
@@ -702,7 +759,7 @@ export async function performNeedsInputCheck(
   // dead parent's, until its release is written, or a released subagent its
   // runner did not start) has no agent: its wait escalates, as an unreachable
   // parent's would, so its person lists it.
-  if (model?.orphaned && state === "needs_input" && !model.reachedPeople) await escalateWait(ctx, conv);
+  if (model?.orphaned && state === "needs_input" && !model.reachedPeople && !cutOffForDeadLead(conv)) await escalateWait(ctx, conv);
 
   // ── The stall rule ─────────────────────────────────────────────────────────
   // Only the HARD kinds count as a stall: the machine cannot proceed (open
@@ -723,15 +780,17 @@ export async function performNeedsInputCheck(
   const stalled =
     state === "needs_input" &&
     (awaitingInput || stallKind === "permission_blocked" || stallKind === "stopped" || stallKind === "unresponsive");
+  const asksPerson = awaitingInput || stallKind === "permission_blocked";
   const settle = { returnsOnDone: closeReturnsOnDone(conv), asked: false };
   // A team session's hides are each person's own (lib/viewerTriage), and the
   // same two rules reach them. Its row carries none, so it goes on below.
   if (state === "needs_input" && (await isTeamOwnedConversation(ctx, conv._id, conv))) {
-    if (stalled) await resurfaceViewerTriageOnStall(ctx, conv);
+    if (stalled) await resurfaceViewerTriageOnStall(ctx, conv, asksPerson);
     else await resurfaceViewerClosesOnSettle(ctx, conv, settle);
   }
   if (hidden) {
     if (stalled) {
+      if (staysHiddenOnStall(conv, asksPerson)) return { notified: false, reason: "hidden" };
       await restoreToInbox(ctx, conv);
       return { notified: false, reason: "unstashed_stall" };
     }
@@ -1044,6 +1103,17 @@ function standingWait(child: any): boolean {
   return told || waitReachedPeople(child);
 }
 
+// Its model provider cut the worker off (a usage limit, a dead sign-in) before
+// it asked a person anything. The lead that wanted its result is gone, so the
+// stop is nobody's to clear: a finished run left seven stopped reviewers in its
+// person's Needs You (ct-122138).
+function cutOffForDeadLead(child: any): boolean {
+  return child.parent_released_at == null && child.pending_api_error === true &&
+    (child.pending_api_error_kind === "limit" || child.pending_api_error_kind === "auth") &&
+    // A nested worker gets no settle verdict, so its own pin is where it asks; a person's message takes that pin down.
+    child.thread_state_status !== "blocked" && !child.settle_ask?.need;
+}
+
 // The child's agent process is alive: its daemon row's heartbeat is fresh.
 async function processAlive(ctx: { db: any }, child: any, now: number): Promise<boolean> {
   const managed = await ctx.db.query("managed_sessions").withIndex("by_conversation_id", (q: any) => q.eq("conversation_id", child._id)).first();
@@ -1064,6 +1134,7 @@ export async function performReleaseDeadParentChildren(
   const shared = sharedOwnersReads(ctx);
   for (const child of page.page) {
     if (child.inbox_killed_at || child.status !== "active" || !(await ownersModelOnMemo(ctx, child))) continue;
+    if (cutOffForDeadLead(child)) continue;
     const waiting = standingWait(child);
     if (!waiting && !(await processAlive(ctx, child, now))) continue;
     if (child.parent_released_at == null) {
@@ -1116,6 +1187,33 @@ export const releaseDeadParentChildren = internalMutation({
   // is another index's, so it ends here.
   args: { parent_id: v.string(), released_at: v.number(), spawned: v.optional(v.boolean()), cursor: v.optional(v.union(v.string(), v.null())) },
   handler: (ctx, { spawned, ...args }) => (spawned ? Promise.resolve({ released: 0, rechecked: 0 }) : performReleaseDeadParentChildren(ctx, args)),
+});
+
+// The ask a session's role was told about (routeUpWaitingSession), still
+// unanswered after ROLE_ANSWER_MS, goes to its people as if the role had
+// passed it up. Only a real ask: a declared block, or a turn the settle check
+// read as needing the person. A block the session keeps pinned over later
+// turns is the same ask and is not told again, so it is looked at again.
+export async function performRaiseHeldAsk(ctx: any, args: { conversation_id: Id<"conversations">; episode: string }): Promise<"raised" | "later" | "over"> {
+  const conv = await ctx.db.get(args.conversation_id);
+  if (!conv || conv.inbox_killed_at || isClosedSession(conv) || conv.hand_wake_notified_key !== args.episode) return "over";
+  const blocked = conv.thread_state_status === "blocked";
+  const model = await agentOwnerFor(ctx, conv);
+  if (model?.agent?.kind !== "role") return "over";
+  const asks = declaredBlocked(conv) || (conv.settle_verdict === "needs_input" && !!conv.settle_ask?.need && isSettleVerdictCurrent(conv));
+  const session = await ctx.db.query("managed_sessions").withIndex("by_conversation_id", (q: any) => q.eq("conversation_id", conv._id)).first();
+  const raise = asks && !model.reachedPeople && (await deriveConversationVerdict(ctx, conv, session, Date.now())).state === "needs_input";
+  if (raise) {
+    await escalateWait(ctx, conv);
+    await ctx.scheduler.runAfter(0, internal.notifications.checkNeedsInput, { conversation_id: conv._id });
+  }
+  if (blocked) await ctx.scheduler.runAfter(ROLE_ANSWER_MS, internal.notifications.raiseHeldAsk, args);
+  return raise ? "raised" : blocked ? "later" : "over";
+}
+
+export const raiseHeldAsk = internalMutation({
+  args: { conversation_id: v.id("conversations"), episode: v.string() },
+  handler: (ctx, args) => performRaiseHeldAsk(ctx, args),
 });
 
 // A session's agent owner (its role, or the session it works for) passes

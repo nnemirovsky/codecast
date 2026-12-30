@@ -1,4 +1,8 @@
+import { deviceDisplayName, isRecordsReservation } from "@codecast/shared/contracts";
+import { ConvexError } from "convex/values";
+import type { Id } from "../_generated/dataModel";
 import { findConversationByAnyRef } from "../conversationSessionLookup";
+import { ownDevice } from "./ownDevice";
 
 type Ctx = { db: any };
 
@@ -15,6 +19,26 @@ export async function runMachine(ctx: Ctx, run: any): Promise<string | undefined
   if (!withSession) return undefined;
   const conv = await findConversationByAnyRef(ctx, withSession.session_id, run.user_id);
   return (conv as any)?.owner_device_id ?? undefined;
+}
+
+/**
+ * Why a stopped run is not started again on `machine`, or null when it may be: the machine is kept for its records
+ * (isRecordsReservation). A failed run holds nothing going on there, so taking it up again is new work.
+ */
+export async function keptForRecords(ctx: Ctx, userId: Id<"users">, machine: string): Promise<string | null> {
+  const device = await ownDevice(ctx, userId, machine);
+  // The sweep asks this of every queued run, so a machine that never reported a name is named by its id.
+  return isRecordsReservation(device) ? `${device.label ? deviceDisplayName(device) : machine} is kept for its records (${device.reserved_for.trim()}) and starts no stopped run again` : null;
+}
+
+/** Resolve a resume's machine before any write, including a check-only reask. Stopped runs
+ * start no new work on records machines; a live run may continue. Only reask requires a machine. */
+export async function resumeRunMachine(ctx: Ctx, run: any, stopped: boolean, required = false): Promise<string | undefined> {
+  const machine = await runMachine(ctx, run);
+  if (!machine && required) throw new ConvexError("The run names no machine to pick it up");
+  const kept = machine && stopped ? await keptForRecords(ctx, run.user_id, machine) : null;
+  if (kept) throw new ConvexError(kept);
+  return machine;
 }
 
 /**

@@ -5,7 +5,8 @@
 import { namerFor, personNamer } from "./lib/personNaming";
 import { v } from "convex/values";
 import { getAuthUserId } from "@convex-dev/auth/server";
-import { action, internalMutation, internalQuery, mutation, query } from "./_generated/server";
+import { action, internalMutation, internalQuery, mutation as rawMutation, query } from "./_generated/server";
+import { liveSignInMutation } from "./lib/auth";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -13,13 +14,7 @@ import {
   expireRoomGrants, isSeat, liveMembers, readRoomState, upsertRoomState, liveSeat, openRoomDoor,
 } from "./callRooms";
 import {
-  CALL_INVITE_TTL_MS,
-  CALL_KNOCK_TTL_MS,
-  CALL_MEMBER_STALE_MS,
-  MAX_OCCUPANCY_ROOMS,
-  MAX_ROOM_MEMBERS,
-  isRecRoomKey,
-  parseRoomKey,
+  CALL_INVITE_TTL_MS, CALL_KNOCK_TTL_MS, CALL_MEMBER_STALE_MS, MAX_OCCUPANCY_ROOMS, MAX_ROOM_MEMBERS, isRecRoomKey, parseRoomKey,
 } from "@codecast/shared/contracts";
 import { callTeamsOf, isOwnerOnlyRoom } from "./callRoomOwnership";
 import { isTeamMember } from "./privacy";
@@ -47,6 +42,8 @@ import {
   channelHuddleMemberIds,
   seatAnswersRing,
 } from "@codecast/shared/contracts";
+
+const mutation = liveSignInMutation(rawMutation);
 
 export {
   CALL_HEARTBEAT_MS,

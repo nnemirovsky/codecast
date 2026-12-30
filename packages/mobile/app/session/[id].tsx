@@ -1,8 +1,10 @@
+import { useStoredQuery } from '@codecast/web/hooks/useStoredQuery';
 import { captureError } from '@/lib/analytics';
 import { wasDispatchFailureReported } from '@codecast/web/lib/dispatchBinding';
 import { ChangesProvider } from '@codecast/web/components/changes/ChangesContext';
 import { sessionRepository } from '@codecast/web/lib/repoNavigation';
 import { MOVE_VERBS, moveAgentOptions, sessionMoveVerbs } from '@codecast/web/lib/sessionControl';
+import type { AgentMachine } from '@codecast/web/lib/installedAgents';
 import { forkSessionAsAgent, sessionRowFor, switchSessionAgent } from '@codecast/web/lib/sessionAgentActions';
 import { usePinnedAgentIds } from '@codecast/web/hooks/usePinnedAgents';
 import { AccountRecoveryBanner } from '@/components/AccountRecoveryBanner';
@@ -15,7 +17,7 @@ import { TextInput, Text as RNText } from '@/components/Themed';
 import { useLocalSearchParams, Stack, useRouter, useFocusEffect, router } from 'expo-router';
 import { useRoute } from '@react-navigation/native';
 import { noteSessionScreen } from '@/lib/sessionScreens';
-import { useQuery, useMutation, useConvex } from 'convex/react';
+import { useMutation, useConvex } from 'convex/react';
 import { api } from '@codecast/convex/convex/_generated/api';
 import { Id } from '@codecast/convex/convex/_generated/dataModel';
 import { memo, useState, useCallback, useContext, useEffect, useRef, useMemo, type ReactNode } from 'react';
@@ -97,6 +99,7 @@ import { AssignmentChip, AssignedToYouBanner } from '@/components/AssignmentChip
 import { SessionPagesChip } from '@/components/session/SessionPagesChip';
 import { SessionPriorityChip } from '@/components/session/SessionPriorityChip';
 import { RoleFailoverBanner } from '@/components/org/RoleFailoverBanner';
+import { DeviceMoveBanner } from '@/components/session/DeviceMoveBanner';
 import { useSessionHuddle } from '@/components/calls/SessionHuddleButton';
 import { RenameSessionSheet } from '@/components/session/RenameSessionSheet';
 import { AskSessionSheet } from '@/components/session/AskSessionSheet';
@@ -112,7 +115,7 @@ import { unitCommentItem, withComments } from '@/components/comments/messageComm
 import { hasStagedComments, type CommentUnit } from '@/lib/messageComments';
 import { openSelectText } from '@/components/SelectTextSheet';
 import { readableText } from '@/lib/markdown';
-import { reviewedKill } from '@/lib/sessionVerbs';
+import { offersDone, reviewedKill } from '@/lib/sessionVerbs';
 import type { TaskRow } from '@codecast/web/components/triggerTasks';
 import { ComposeButton } from '@/components/session/ComposeButton';
 import { ScreenRecordingCard } from '@/components/ScreenRecordingCard';
@@ -173,6 +176,9 @@ import { getToolPatchInputs } from '@codecast/convex/convex/fileChanges/embedded
 import { HOSTED_INPUT_MAX_CHARS } from '@codecast/shared/contracts/assistant';
 import { BashModeBlock, FoldedPromptRow, SessionHandoffCard } from '@/components/session/UserRows';
 import { classifyUserRows, pairCommandExpansions } from '@codecast/web/lib/userRowKinds';
+import { buildCleanThread, canSetCleanChat, readAloudSourceOf, sessionCleanChat } from '@codecast/web/lib/cleanThread';
+import { cleanChatMessage } from '@/lib/cleanChatRows';
+import { LOOKING_BACK_PX, useFillCleanChat } from '@/lib/useFillCleanChat';
 import { ScrollProgressTrack, useScrollProgressBar } from '@/components/session/ScrollProgressTrack';
 import { goToTab } from '@/lib/tabNavigation';
 import { parseJointMessage } from '@codecast/shared/contracts/jointMessage';
@@ -312,11 +318,13 @@ type ForkChild = {
 };
 
 type ConversationData = {
+  owner_device_id?: string | null;
   _id: string;
   title: string;
   status: string;
   updated_at?: number;
   is_favorite?: boolean;
+  clean_chat?: boolean;
   share_token?: string | null;
   is_private?: boolean;
   team_visibility?: string | null;
@@ -986,7 +994,7 @@ function QuietRow({ icon, accent, head, gist, timestamp, testID, children }: { /
           {hasTimestamp && <RNText style={styles.sessionMessageTime}>{formatRelativeTime(timestamp)}</RNText>}
           <Feather name={open ? 'chevron-down' : 'chevron-right'} size={14} color={Theme.textDim} style={hasTimestamp ? undefined : { marginLeft: 'auto' }} />
         </RNView>
-        {!!gist && <RNText style={styles.quietRowGist}>{splitAtEntityRefs(gist).map((part, i) => (typeof part === 'string' ? part : <EntityPill key={i} shortId={part.id} />))}</RNText>}
+        {!!gist && !open && <RNText style={styles.quietRowGist}>{splitAtEntityRefs(gist).map((part, i) => (typeof part === 'string' ? part : <EntityPill key={i} shortId={part.id} />))}</RNText>}
       </Pressable>
       {open && <RNView style={[styles.quietRowBody, { borderLeftColor: accent + '66' }]}>{children}</RNView>}
     </RNView>
@@ -1623,7 +1631,7 @@ function DeliveryFailedRail({ notice, conversationId, timestamp }: { notice: Ret
   const cause = neverReached ? 'never reached the agent' : 'may have run';
   const what = frame ? frame.title : notice.message.trim().split('\n')[0];
   const action = frame?.task_id
-    ? { label: 'Run again', doneLabel: 'Run queued', run: () => useInboxStore.getState().triggerAction(frame.task_id!, 'runNow') }
+    ? { label: 'Run again', doneLabel: 'Runs within a minute', run: () => useInboxStore.getState().triggerAction(frame.task_id!, 'runNow') }
     : notice.complete && conversationId
       ? { label: 'Send again', doneLabel: 'Sent', run: () => useInboxStore.getState().sendMessage(conversationId, notice.message) }
       : null;
@@ -1911,8 +1919,10 @@ const MemoMessageBubble = memo(MessageBubble, (a, b) => {
 // Spoken and fullscreen text reads at 15/24 before the phone's text size.
 const READ_TEXT = { fontSize: 15, lineHeight: 24 };
 
-function MessageBubble({ message, agentType, model, showHeader = true, forkChildren, conversationId, onFork, taskSubjectMap, globalToolResultMap, globalImageMap, openGallery, userName, sender, showToast, collapsed: globalCollapsed, childConversationMap, bookmarkedSet, toolRun, openFullscreen }: {
+function MessageBubble({ message, storedContent, agentType, model, showHeader = true, forkChildren, conversationId, onFork, taskSubjectMap, globalToolResultMap, globalImageMap, openGallery, userName, sender, showToast, collapsed: globalCollapsed, childConversationMap, bookmarkedSet, toolRun, openFullscreen }: {
   message: Message;
+  /** What Read aloud may read (web's readAloudSourceOf): false where the row shows other words than the message holds. */
+  storedContent: string | undefined | false;
   /** Opens the screen's one full-message viewer, which outlives this row. */
   openFullscreen?: (message: Message, userName?: string) => void;
   /** Someone other than the session's owner who sent this turn, named above the bubble. */
@@ -2005,7 +2015,7 @@ function MessageBubble({ message, agentType, model, showHeader = true, forkChild
       },
     );
     if (messageText) items.push({ label: 'Share message', icon: 'share', onPress: () => shareText(messageText) });
-    const reading = message.role === 'assistant' ? readAloudSheetItem({ conversationId, messageId: message._id, content: message.content }) : null;
+    const reading = message.role === 'assistant' ? readAloudSheetItem({ conversationId, messageId: message._id, content: storedContent }) : null;
     if (reading) items.push(reading);
     if (canBookmark) {
       items.push({
@@ -2881,6 +2891,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
     hasMoreAbove: hookHasMoreAbove,
     isLoadingOlder: hookIsLoadingOlder,
     loadOlder: hookLoadOlder,
+    olderFailed,
     hasMoreBelow,
     targetMode,
     isLoadingNewer,
@@ -2987,10 +2998,10 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   // on every edit), so the side-table query subscribes on intent: from the
   // moment the actions menu opens, which is ahead of the "View Diff" tap.
   const [diffWanted, setDiffWanted] = useState(false);
-  const gitDiffData = useQuery(
+  const gitDiffData = useStoredQuery(
     api.conversations.getConversationGitDiff,
     (diffWanted || diffExpanded) && isReal ? { conversation_id: id as Id<"conversations"> } : "skip"
-  );
+  ).data;
 
   const pendingPermissions = usePendingPermissions(isReal ? (id as string) : null);
 
@@ -3072,8 +3083,11 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   const userRowKinds = useMemo(() => {
     const timeline = allMessages.map((m) => ({ type: 'message' as const, data: m as any, timestamp: m.timestamp }));
     const kinds = classifyUserRows(timeline, allMessages as any, { agentType: conversation?.agent_type, parentConversationId: conversation?.parent_conversation_id, hasMoreAbove });
-    return { kinds, expansions: pairCommandExpansions(timeline, kinds) };
+    return { timeline, kinds, expansions: pairCommandExpansions(timeline, kinds) };
   }, [allMessages, conversation?.agent_type, conversation?.parent_conversation_id, hasMoreAbove]);
+  // Clean chat (web's lib/cleanThread, so both apps keep the same rows): the
+  // person's messages, what the agent said to them, and the cards that wait on them.
+  const cleanChatOn = sessionCleanChat(conversation, !!conversation?.is_own);
   // Where this person stopped reading on any device, held for the visit.
   const onShow = useScreenOnShow();
   const stoppedHere = useStoppedHere(conversation?._id && isConvexId(String(conversation._id)) ? String(conversation._id) : undefined, sessionViewClientId(), useVisitKey(onShow));
@@ -3083,7 +3097,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   );
   // Each run of tool calls folds to one row the person opens by tapping; a
   // hosted conversation already tells its steps in its own words.
-  const toolRuns = useMemo(() => hosted ? new Map<string, ToolRun>() : foldToolRuns(allMessages, isToolResultCarrier), [allMessages, hosted]);
+  const toolRuns = useMemo(() => hosted || cleanChatOn ? new Map<string, ToolRun>() : foldToolRuns(allMessages, isToolResultCarrier), [allMessages, hosted, cleanChatOn]);
   const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(() => new Set());
   // When a run was last opened, so the calls it shows fade in then and not on a later remount.
   const runOpenedAt = useRef(new Map<string, number>());
@@ -3208,6 +3222,10 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
     }
     return map;
   }, [allMessages]));
+  const cleanRows = useMemo(
+    () => (cleanChatOn ? buildCleanThread({ timeline: userRowKinds.timeline, userKindOf: (mid) => userRowKinds.kinds.get(mid)?.kind, resultOf: (toolId) => globalToolResultMap[toolId] }).rows : null),
+    [cleanChatOn, userRowKinds, globalToolResultMap],
+  );
 
   const globalImageMap = useShallowStable(useMemo(() => {
     const map: Record<string, ImageData> = {};
@@ -3230,10 +3248,10 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   // The server list covers the whole thread (materialized at ingest), so the
   // gallery no longer stops at the loaded message window; the window scan
   // merges in for inline base64 images and un-swept history.
-  const serverSessionImages = useQuery(
+  const serverSessionImages = useStoredQuery(
     api.messages.getConversationImages,
     isReal ? { conversation_id: id as Id<"conversations"> } : "skip"
-  );
+  ).data;
   const allSessionImages = useMemo(() => {
     const entries = mergeSessionImages(
       serverSessionImages ?? [],
@@ -3835,15 +3853,17 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
     router.back();
   }, [id, stashSession, router]);
 
-  // Force stop: the inbox's Kill (reviewedKill, the web's review when it
+  // Done: the inbox's own (reviewedKill, the web's review when it
   // would cut something off, else straight behind the undo bar), from inside
-  // the conversation, for an agent the composer's Stop does not reach.
-  const canForceStop = !!conversation?.is_own && !hosted && !!conversation?.session_id && conversation?.status === 'active' && !!id && isConvexId(id);
-  const handleForceStop = useCallback(() => {
+  // the conversation, which also ends an agent the composer's Stop does not reach.
+  const canFinish = !!conversation?.is_own && !hosted && !!conversation?.session_id && conversation?.status === 'active' && !!id && isConvexId(id) && offersDone(conversation as any);
+  const handleDone = useCallback(() => {
     if (!id) return;
     const st = useInboxStore.getState();
     const row = st.sessions[id] ?? { ...conversation, _id: id };
     reviewedKill(row as any, Object.values(st.agentTasks ?? {}) as TaskRow[], {
+      sessions: st.sessions,
+      facts: { pending: st.pendingMessages },
       hold: (killId) => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy); holdKill(killId); router.back(); },
       ask: (review, confirm) => appAlert(review.title, review.message, [
         { text: review.keep, style: 'cancel' },
@@ -3927,7 +3947,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   const pickAgentFor = (verb: 'switch' | 'fork') => {
     if (!conversation) return;
     const agentType = conversation.agent_type;
-    const options = moveAgentOptions(agentType, conversation.message_count, pinnedAgents)[verb].filter((o) => !o.disabledReason || o.current);
+    const options = moveAgentOptions(agentType, conversation.message_count, pinnedAgents, useInboxStore.getState().machineRoster.find((d: any) => d.device_id === conversation.owner_device_id) as AgentMachine)[verb].filter((o) => !o.disabledReason || o.current);
     showActionSheet(MOVE_VERBS[verb].label, options.map((o) => ({
       label: o.label,
       selected: o.current,
@@ -3967,6 +3987,11 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
   const isRealConversation = !!conversation && isConvexId(conversation._id);
   const openGalleryAtNewest = () => { setGalleryIndex(Math.max(0, allSessionImages.length - 1)); setGalleryVisible(true); };
   const recapRow = useRecapSessionRow(isRealConversation ? String(conversation!._id) : undefined);
+  const toggleCleanChat = () => {
+    if (!conversation) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    useInboxStore.getState().setSessionCleanChat(String(conversation._id), !cleanChatOn);
+  };
   const actionTiles: SessionTile[] = [
     { key: 'search', label: 'Search', icon: 'search', onPress: () => setSearchVisible(v => !v) },
     ...(isRealConversation ? [{ key: 'ask', label: 'Ask', icon: 'help-circle' as const, onPress: () => setAskVisible(true) }] : []),
@@ -3981,6 +4006,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
       { key: 'rename', label: 'Rename', icon: 'edit-3', onPress: () => setRenameVisible(true) },
       ...(conversation && repoKeyOfSession(conversation as { git_remote_url?: unknown }) ? [{ key: 'repoicon', label: 'Repo icon', icon: 'image' as const, onPress: () => setRepoIconVisible(true) }] : []),
       { key: 'favorite', label: 'Favorite', icon: 'star', on: !!conversation?.is_favorite, onPress: handleToggleFavorite },
+      ...(canSetCleanChat(conversation, !!conversation?.is_own) ? [{ key: 'clean-chat', label: 'Clean chat', icon: 'message-circle' as const, on: cleanChatOn, onPress: toggleCleanChat }] : []),
       ...(isRealConversation ? [{ key: 'tabpin', label: 'Pin to bottom bar', icon: 'map-pin' as const, on: tabPin === conversation!._id, onPress: () => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); updateClientUI({ mobile_tab_session: togglePinnedTab(tabPin, conversation!._id) }); } }] : []),
       ...(notify.me ? [{ key: 'notify', label: 'Notifications', icon: (notifyValue === 'Muted' ? 'bell-off' : 'bell') as 'bell', value: notifyValue, onPress: handleNotifyMenu }] : []),
       ...(moveVerbs.includes('switch') ? [{ key: 'switch', label: 'Switch agent', icon: 'repeat' as const, value: conversation ? `${agentDisplayName(conversation.agent_type)}${sessionProfile ? `, via ${sessionProfile.name}` : ''}` : undefined, onPress: () => pickAgentFor('switch') }] : []),
@@ -3993,19 +4019,15 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
       ...(hasForkFamily ? [{ key: 'tree', label: 'Fork tree', icon: 'git-merge' as const, onPress: () => setTreeModalVisible(true) }] : []),
       // Folding every message to a line is a way to skim a long agent run; a
       // hosted conversation is short prose with nothing to fold.
-      ...(internals ? [{ key: 'collapse', label: 'Collapse messages', icon: 'minimize-2' as const, on: collapsed, onPress: () => setCollapsed(c => !c) }] : []),
+      ...(internals && !cleanChatOn ? [{ key: 'collapse', label: 'Collapse messages', icon: 'minimize-2' as const, on: collapsed, onPress: () => setCollapsed(c => !c) }] : []),
     ],
     [
       ...(isRealConversation && internals ? [{ key: 'restart', label: isRestarting ? 'Restarting…' : 'Restart session', icon: 'rotate-cw' as const, onPress: () => { if (!isRestarting) restartSession(); } }] : []),
-      ...(canForceStop ? [{ key: 'force-stop', label: 'Force stop', icon: 'x-octagon' as const, destructive: true, onPress: handleForceStop }] : []),
+      ...(canFinish ? [{ key: 'done', label: 'Done', icon: 'x' as const, destructive: true, onPress: handleDone }] : []),
       ...(terminalReachable && terminalMine ? [{ key: 'terminal', label: 'Terminal', icon: 'terminal' as const, onPress: openTerminal }] : []),
       ...(conversation?.session_id && internals ? [{ key: 'resume', label: 'Copy resume command', icon: 'clipboard' as const, onPress: handleCopyResume }] : []),
     ],
-    // A hosted conversation is set aside under the inbox row's own name,
-    // Stash, which is undone from the list, so it is not drawn as a delete.
-    [hosted
-      ? { key: 'dismiss', label: 'Stash', icon: 'archive', onPress: handleDismiss }
-      : { key: 'dismiss', label: 'Dismiss', icon: 'x-circle', destructive: true, onPress: handleDismiss }],
+    [{ key: 'dismiss', label: 'Hide', icon: 'archive', onPress: handleDismiss }],
   ];
 
   const handleConfirmShareSelection = useCallback(async () => {
@@ -4135,6 +4157,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
     loadCooldownRef.current = true;
     setTimeout(() => { loadCooldownRef.current = false; }, 500);
   }, [loadingOlder, loadOlderMessages]);
+  const { onViewportHeight, onContentHeight } = useFillCleanChat({ on: cleanChatOn && initialScrollDone, hasMoreAbove: !!hasMoreAbove, loadingOlder: !!loadingOlder, loadingNewer: !!isLoadingNewer, olderFailed, oldestId: allMessages[0]?._id, load: handleLoadOlder });
 
   const handleJumpToEnd = useCallback(() => {
     if (!id || jumpingToEnd) return;
@@ -4211,7 +4234,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
     const progress = scrollHeight > clientHeight ? 1 - (offset / (scrollHeight - clientHeight)) : 0;
     reportScrollProgress(progress);
 
-    if (offset > 400 && !userScrolled) {
+    if (offset > LOOKING_BACK_PX && !userScrolled) {
       setUserScrolled(true);
     } else if (isNearBottom && userScrolled) {
       setUserScrolled(false);
@@ -4304,13 +4327,20 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
       prevNonToolResult = prev;
       break;
     }
-    const showHeader = !prevNonToolResult || prevNonToolResult.role !== item.role;
+    const cleanRow = cleanRows?.get(item._id);
+    const showHeader = cleanRows ? cleanRow?.header ?? true : !prevNonToolResult || prevNonToolResult.role !== item.role;
 
     // Hide standalone tool result messages (they're shown inline with tool calls)
     if (isToolResultCarrier(item)) {
       return null;
     }
     if (retryFold?.hidden.has(item._id)) return null;
+    const storedContent = readAloudSourceOf(item, cleanRow);
+    if (cleanRows) {
+      const drawn = cleanChatMessage(item, cleanRows, userRowKinds.kinds.get(item._id)?.kind);
+      if (!drawn) return null;
+      item = drawn;
+    }
 
     // A hosted turn's stop notice: one calm block with its move, and
     // only the last row's notice offers one (components/hosted/Notice).
@@ -4493,6 +4523,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
         )}
         <MemoMessageBubble
           message={bubbleBody != null ? directMessage(item, bubbleBody) : item}
+          storedContent={storedContent}
           agentType={conversation.agent_type}
           model={conversation.model}
           showHeader={showHeader}
@@ -4507,7 +4538,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
           userName={resolveMessageSender({ fromUserId: item.from_user_id ? String(item.from_user_id) : undefined, wireFrom: sender, pending: isPending }, senderContext).name}
           sender={sender}
           showToast={showToast}
-          collapsed={collapsed}
+          collapsed={collapsed && !cleanChatOn}
           childConversationMap={childConversationMap}
           bookmarkedSet={bookmarkedSet}
           toolRun={run ? { run, expanded: openRuns.has(run.head) || (!!highlightedMessageId && run.members.includes(highlightedMessageId)), justOpened: Date.now() - (runOpenedAt.current.get(run.head) ?? 0) < RUN_FADE_WINDOW_MS, onToggle: () => toggleRun(run.head) } : undefined}
@@ -4603,6 +4634,20 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
               accessibilityLabel={`${allSessionImages.length} images, open the gallery`}
             >
               <Feather name="image" size={17} color={Theme.magenta} />
+            </TouchableOpacity>
+          )}
+          {/* Rows are hidden while clean chat is on, so the way back is on the page. */}
+          {cleanChatOn && (
+            <TouchableOpacity
+              onPress={toggleCleanChat}
+              style={styles.headerIconBtn}
+              hitSlop={{ top: 12, bottom: 12, left: 4, right: 4 }}
+              activeOpacity={0.6}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: true }}
+              accessibilityLabel="Clean chat"
+            >
+              <Feather name="message-circle" size={17} color={Theme.cyan} />
             </TouchableOpacity>
           )}
           {navigatorRows.length > 0 && (
@@ -4817,6 +4862,7 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
           style={{ position: 'absolute', top: insets.top + HEADER_BAR_HEIGHT + floatingHeaderHeight, left: 0, right: 0, zIndex: 55, transform: [{ translateY: stickyOffsetY }] }}
         >
           <AssignedToYouBanner conversationId={isConvexId(conversation._id) ? conversation._id : null} />
+          <DeviceMoveBanner conversationId={conversation._id} />
           <RoleFailoverBanner roleShortId={seatIdentity?.kind === 'role' ? seatIdentity.role.short_id : null} />
         </Animated.View>
         {/* The wrap carries the far jump dim (listOpacity): the overlays and
@@ -4838,9 +4884,11 @@ export function SessionScreen({ id, message: highlightMessageParam, focus: focus
           updateCellsBatchingPeriod={50}
           onLayout={(e) => {
             flatListLayoutHeightRef.current = e.nativeEvent.layout.height;
+            onViewportHeight(e.nativeEvent.layout.height);
           }}
           onContentSizeChange={(_w, h) => {
             lastContentHeightRef.current = h;
+            onContentHeight(h);
           }}
           // The list is inverted, so its header is the foot of the transcript:
           // what a hosted conversation waits on the person for.
@@ -6345,16 +6393,11 @@ const styles = themedStyles((Theme, look) => StyleSheet.create({
     marginLeft: 'auto',
   },
   quietRow: {
-    marginVertical: 3,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: Theme.border,
-    borderRadius: 8,
-    backgroundColor: Theme.bgAlt + '66',
+    marginVertical: 2,
   },
   quietRowPress: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 3,
+    paddingVertical: 6,
+    gap: 2,
   },
   quietRowHead: {
     flexDirection: 'row',
@@ -6362,17 +6405,16 @@ const styles = themedStyles((Theme, look) => StyleSheet.create({
     gap: 6,
   },
   quietRowName: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '500',
-    color: Theme.textMuted,
-  },
-  quietRowGist: {
-    fontSize: 14,
-    lineHeight: 19,
     color: Theme.text,
   },
+  quietRowGist: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: Theme.textMuted,
+  },
   quietRowBody: {
-    marginHorizontal: 10,
     marginBottom: 8,
     paddingLeft: 10,
     borderLeftWidth: 2,

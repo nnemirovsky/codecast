@@ -31,6 +31,7 @@ import { deployWorkspaceFor, findDeployTeam } from "./changesDeploy";
 import { resolveTeamForRepository } from "./githubWebhooks";
 import { LIVE_READER_SOURCE, recordDeployMarker } from "./deploys";
 import { lineDeployTargets } from "./deployCarries";
+import { forcePublishedRelease } from "./teamCliFloor";
 import {
   DEPLOY_TARGET_NAME_RE,
   canRedeploySha,
@@ -38,7 +39,6 @@ import {
   commitTouchesTarget,
   isLiveVersionBump,
   MAX_DEPLOY_DEADLINE_MS,
-  readJsonLive,
   type DeployLiveReader,
 } from "@codecast/shared/contracts/deployTargets";
 import { liveDeployOf } from "@codecast/shared/contracts/deploys";
@@ -50,8 +50,7 @@ export { requestTargetDeployCore };
 import { noteAutoHeld } from "./deployBehind";
 import { activePauseOf, mayLift, pauseHolderOf, pauseViewOf } from "./deployPause";
 import type { DeployPauseView } from "@codecast/shared/contracts/deployPause";
-import { liveReaderUrlRefusal } from "./lib/liveReaderUrl";
-import { guardedFetch, RefusedHostError } from "./lib/guardedFetch";
+import { liveReaderUrlRefusal, readLiveUrl } from "./lib/liveReaderUrl";
 import { getInstallationToken } from "./lib/githubAppToken";
 
 
@@ -82,7 +81,7 @@ const targetValidator = v.object({
 });
 
 // Where a published target runs, and which machines take a send it cannot.
-import { placeStandby, placeTarget } from "./deploySenders";
+import { placeStandby, placeTarget, sendersOf } from "./deploySenders";
 import { teamFor } from "./lib/repoTeam";
 export { teamFor };
 
@@ -115,6 +114,10 @@ export const publish = mutation({
     if (newest && (args.head_at === undefined || args.head_at < newest.head_at!) && args.head_sha !== newest.head_sha) {
       return { team_id: teamId, repository, targets: [], refused: `the published targets are from a newer commit (${String(newest.head_sha ?? "").slice(0, 10)})` };
     }
+    // deploy.toml has no shared tables. Keep Codecast's release machines in one place, even for
+    // publishers on older CLIs. Only targets published together with the same pin share the list.
+    const mobile = repository === "codecast-sh/codecast" ? args.targets.find(t => t.name === "mobile") : undefined;
+    const primary = mobile && (mobile.machine ?? args.targets.find(t => t.name === "cli-finalize")?.machine);
     const declared = new Set<string>();
     const out: Array<{ name: string; changed: boolean }> = [];
     for (const t of args.targets) {
@@ -129,7 +132,11 @@ export const publish = mutation({
       if (t.deadline !== undefined && !(t.deadline > 0 && t.deadline <= MAX_DEPLOY_DEADLINE_MS)) throw new Error(`target ${name}: deadline ${t.deadline} ms is not between 0 and 24h`);
       const row = existing.find((r) => r.name === name);
       const from = { device_id: args.device_id, root: args.root };
-      const placed: ReturnType<typeof placeTarget> = t.runs === "here" ? placeTarget(t.machine, row, from) : from;
+      // Until a standby joins, mobile and desktop follow the publishing checkout as before.
+      const linux = primary && ["mobile", "desktop", "cli-finalize"].includes(name) && (!t.machine || t.machine === primary);
+      const machine = t.machine ?? (linux && mobile?.standby?.length ? primary : undefined);
+      const placed: ReturnType<typeof placeTarget> = t.runs === "here" ? placeTarget(machine, row, from) : from;
+      const standby = t.standby ?? (linux ? mobile?.standby : undefined);
       const fields = {
         command: t.command,
         runs: t.runs,
@@ -145,7 +152,7 @@ export const publish = mutation({
         machine: placed.machine,
         device_id: placed.device_id,
         root: placed.root,
-        standby: t.runs === "here" ? placeStandby(t.standby, row?.standby, from, placed) : undefined,
+        standby: t.runs === "here" ? placeStandby(standby, row?.standby, from, placed) : undefined,
         // A publish without the key (an older cast reads past it) keeps it; `fallback_workflow = ""` clears it.
         fallback_workflow: t.runs !== "here" ? undefined : t.fallback_workflow === undefined ? row?.fallback_workflow : t.fallback_workflow || undefined,
         deadline: t.deadline,
@@ -340,7 +347,7 @@ export const forDeploy = query({
 export async function autoDeployTargetsCore(ctx: any, repository?: string): Promise<Array<{ target: string; deploy?: string; why?: string }>> {
   const out: Array<{ target: string; deploy?: string; why?: string }> = [];
   const all: Doc<"deploy_targets">[] = await (repository ? ctx.db.query("deploy_targets").withIndex("by_repository_name", (q: any) => q.eq("repository", repository)) : ctx.db.query("deploy_targets")).take(500);
-  const rows = all.filter((r: Doc<"deploy_targets">) => r.policy === "auto" && r.runs === "here" && !r.retired_at && r.command && r.device_id && r.root);
+  const rows = all.filter((r: Doc<"deploy_targets">) => r.policy === "auto" && r.runs === "here" && !r.retired_at && r.command && sendersOf(r).length > 0);
   const began: number[] = [];
   for (const t of rows) {
     began.push(out.length);
@@ -358,10 +365,11 @@ export async function autoDeployTargetsCore(ctx: any, repository?: string): Prom
     // among the waiting ones (a tree-sending target records origin's head, a runner target can send a commit that
     // touches none of its paths) is placed by its own place on main; no commit at all (a send that failed before it
     // reported) is placed by when the deploy was asked for: after the pick landed, it carried the pick or something newer.
-    const failedAt = last?.status !== "failed" ? undefined
+    // A deploy its own path cancelled holds its commit the same way: somebody stopped it.
+    const failedAt = last?.status !== "failed" && !last?.path_cancelled ? undefined
       : last.sha === pick.sha ? pick.at
       : waiting.find((c) => c.sha === last.sha)?.at ?? (last.sha ? (await commitBySha(ctx, t.repository, last.sha))?.main_at : undefined) ?? (last.created_at >= pick.at ? pick.at : undefined);
-    if (failedAt !== undefined && failedAt >= pick.at) { out.push({ target: t.name, why: `${last!.short_id} failed${last!.sha ? ` on ${last!.sha.slice(0, 7)}` : ""}` }); continue; }
+    if (failedAt !== undefined && failedAt >= pick.at) { out.push({ target: t.name, why: `${last!.short_id} ${last!.path_cancelled ? "was cancelled" : "failed"}${last!.sha ? ` on ${last!.sha.slice(0, 7)}` : ""}` }); continue; }
     if (cooling) { out.push({ target: t.name, why: cooling }); continue; }
     const sending = await targetSending(ctx, t);
     if (sending) { out.push({ target: t.name, why: `${sending.short_id} is still sending on ${t.name}'s machine` }); continue; }
@@ -492,7 +500,7 @@ export const jsonReaderTargets = internalQuery({
   },
 });
 
-/** What a json reader read: a changed sha records the deploy that put it there. */
+/** What a json reader read: a changed sha records the deploy that put it there, and a new release of codecast's CLI moves its team's floor. */
 export const recordLiveRead = internalMutation({
   args: { target_id: v.id("deploy_targets"), sha: v.optional(v.string()), version: v.optional(v.string()), error: v.optional(v.string()) },
   handler: async (ctx, args) => {
@@ -506,6 +514,7 @@ export const recordLiveRead = internalMutation({
     const changed = t.last_read?.sha !== args.sha || (args.version && t.last_read?.version !== args.version);
     await ctx.db.patch(t._id, { last_read: { sha: args.sha, ...(args.version ? { version: args.version } : {}), at: now, sha_at: now } });
     if (!changed) return null;
+    await forcePublishedRelease(ctx, t, args.version);
     return await recordDeployMarker(ctx, {
       workspace: t.workspace,
       ...(t.team_id ? { team_id: t.team_id } : {}),
@@ -528,19 +537,7 @@ export const pollLiveReaders = internalAction({
     let recorded = 0;
     for (const t of targets) {
       try {
-        const refusal = liveReaderUrlRefusal(t.live.url);
-        if (refusal) throw new Error(refusal);
-        // Every redirect hop, and every address a name resolves to, is checked before it is requested.
-        let res: Response;
-        try {
-          res = await guardedFetch(t.live.url, { headers: { Accept: "application/json", "Cache-Control": "no-cache" }, signal: AbortSignal.timeout(10_000) }, { maxRedirects: 5 });
-        } catch (err) {
-          // A refusal names only the host; any other failure says nothing about what answered inside the network.
-          throw err instanceof RefusedHostError ? err : new Error(`${t.live.url} could not be read`);
-        }
-        if (res.status >= 300 && res.status < 400) throw new Error(`${t.live.url} redirected more than 5 times`);
-        if (!res.ok) throw new Error(`${t.live.url} answered ${res.status}`);
-        const { sha, version } = readJsonLive(t.live, await res.json());
+        const { sha, version } = await readLiveUrl(t.live);
         const r = await ctx.runMutation(internal.deployTargets.recordLiveRead, { target_id: t._id, ...(sha ? { sha } : {}), ...(version ? { version } : {}) });
         if (r) recorded++;
       } catch (err) {

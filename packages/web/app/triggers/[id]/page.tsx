@@ -25,7 +25,7 @@ import { AuthGuard } from "../../../components/AuthGuard";
 import { PaneLoader } from "../../../components/PaneLoader";
 import { DashboardLayout } from "../../../components/DashboardLayout";
 import { ShortcutTooltip } from "../../../components/KeyboardShortcutsHelp";
-import { useQueryNoThrow } from "../../../hooks/useQueryNoThrow";
+import { useStoredQuery } from "../../../hooks/useStoredQuery";
 import { useCoarseNow } from "../../../hooks/useCoarseNow";
 import { useInboxStore } from "../../../store/inboxStore";
 import { useTriggers, useSyncTriggerHistory } from "../../../hooks/useSyncTriggers";
@@ -158,7 +158,7 @@ export default function TriggerDetailPage() {
   // Server row: enrichment + the only source for foreign (bot-owned) triggers.
   // No-throw so a backend that predates webGet's access change degrades to the
   // store row instead of an error boundary.
-  const { data: served, error } = useQueryNoThrow(
+  const { data: served, error } = useStoredQuery(
     api.agentTasks.webGet,
     id ? entityQueryArgs("trigger", id) : "skip"
   );
@@ -380,7 +380,7 @@ export default function TriggerDetailPage() {
               <div className="mt-4 flex items-center gap-1.5 flex-wrap">
                 {isArmed && (
                   <>
-                    <ShortcutTooltip label="Queue a run immediately — doesn't shift the regular cadence">
+                    <ShortcutTooltip label="Runs within a minute, without shifting the regular cadence">
                       <button
                         onClick={() => setReviewing("runNow")}
                         aria-haspopup="dialog"

@@ -1,4 +1,5 @@
 import { endedEscalationPatch, isCompactionSummaryMessage, isHostedAgentType, nextToolBlocker, type ToolBlocker } from "@codecast/shared/contracts";
+import { earlySummaryPatch } from "./lib/conversationRead";
 import { PLAN_MENTION, TASK_MENTION, isExpiredTemporary, makePermanent, reviveForWrite } from "./lib/accessKeys";
 import { isTeamOwnedConversation } from "./lib/viewerTriage";
 import { recordTeamAnswer } from "./lib/teamSessionAnswer";
@@ -31,6 +32,7 @@ import { computeWorkspaceKey } from "./lib/access";
 import { redactSecrets } from "./redact";
 import { storeHostedReplay } from "./hostedReplay";
 import { canSendProductMessage, failBypassedInjectedMessages } from "./pendingMessages";
+import { suggestedSends } from "./teamSuggestions";
 import { isOwnRow, legacyEchoRows, pendingRowsForEcho, settleEchoedPending, settleEchoesOn, stampedEchoRows } from "./lib/echoSettle";
 import { answersAsk, askIdsOf, openAskIds } from "./lib/askAnswer";
 import { personTurnAnswersPinPatch, personTurnStampPatch, isPersonCommand, pinTurnKind, scheduleUserSend, sendQueuedBy, turnOpener, turnOpenerPatch, type TurnOpener } from "./lib/userSend";
@@ -48,9 +50,10 @@ import {
 } from "./smallViewContracts";
 import { onFreshApiErrorPark } from "./lib/apiErrorPark";
 import { isCurrentBlock } from "./ccAccountsShared";
+import { withoutKeptNote } from "./lib/blockedWorkers";
 import { safetyBlockPatch } from "./conversationSafety";
 import { stripContextTags, navPromptField, navPromptPatch } from "./userMessagesFilter";
-import { dropMirroredMessage } from "./searchMirror";
+import { dropMirroredMessage, updateMirroredMessage } from "./searchMirror";
 import { forgetNarrative, retractFromNarrative, rewritesWords } from "./lib/sessionNarrativeTrigger";
 import { countMatches, drawnText, parseSearchTerms } from "@codecast/shared/search";
 import { listConversationPages, materializeConversationPages } from "./lib/conversationPages";
@@ -261,18 +264,23 @@ export const getMessageCoverageV2 = query({
         .first();
       return message ? { commandId, status: message.status, merged: !!message.merged_into } : null;
     }));
+    // Waiting for the session's owner instead (teamSuggestions.ts): no turn of
+    // this id will come, and the suggestion shows the words, so the bubble goes.
+    const missing = String(conversation.user_id) === String(userId) ? [] : commandIds.filter((id, index) => !matches[index] && !deliveries.some(d => d?.commandId === id));
+    const suggested = missing.length ? await suggestedSends(ctx, userId, args.conversation_id, missing) : null;
+    const parked = missing.filter((id) => suggested!.has(id));
     const settled = deliveries.filter(message => message?.status === "delivered" || message?.status === "cancelled")
-      .map(message => message!.commandId);
+      .map(message => message!.commandId).concat(parked);
     // Cancelled outright (not folded into another row's turn): no echo will
     // ever come, so the sender's bubble goes rather than waiting for one.
     const cancelled = deliveries.filter(message => message?.status === "cancelled" && !message.merged)
-      .map(message => message!.commandId);
+      .map(message => message!.commandId).concat(parked);
     const failed = deliveries.filter(message => message?.status === "failed" || message?.status === "undeliverable")
       .map(message => message!.commandId);
     // Neither a transcript row nor a queue row: the server never received
     // this send. The client decides whether it is still on its way (its
     // outbox holds it) or was lost.
-    const unknown = commandIds.filter((id, index) => !matches[index] && !deliveries.some(d => d?.commandId === id));
+    const unknown = commandIds.filter((id, index) => !matches[index] && !parked.includes(id) && !deliveries.some(d => d?.commandId === id));
     // Command-id coverage, not a revision-covered row set — outside grantedView.
     return {
       ...identity,
@@ -1065,6 +1073,7 @@ export const addMessage = mutation({
         });
         if (patch) {
           await ctx.db.patch(existing._id, patch);
+          await updateMirroredMessage(ctx, existing, patch);
           // Same backfill watermark rule as addMessages: an edit far behind
           // the head is invisible to the live tail — bump the revision.
           const behindHead = existing.timestamp < conversation.updated_at - OLD_ROW_EDIT_MARGIN_MS;
@@ -1204,6 +1213,7 @@ export const addMessage = mutation({
       // An escalated wait ends with the next message (owners model).
       ...endedEscalationPatch(conversation, newMessageCount - supersededBanners),
     };
+    Object.assign(convPatch, earlySummaryPatch(conversation.early_summary, { _id: messageId, timestamp: msgTimestamp, covers_until: args.covers_until }));
     stampFirstPrompt(conversation, [{ role: args.role, content: safeContent, tool_results: args.tool_results }], convPatch);
     await answerTeamSessionFromTranscript(ctx, conversation, opener);
     await rollUpUsage(ctx, conversation, [{ usage: args.usage, api_message_id: args.api_message_id, inserted: true, model: args.model, timestamp: msgTimestamp }], convPatch, now);
@@ -1233,6 +1243,7 @@ export const addMessage = mutation({
     if ((conversation.pending_api_error_at ?? undefined) !== nextBannerAt) {
       convPatch.pending_api_error_at = nextBannerAt;
     }
+    if (!nextPending) Object.assign(convPatch, withoutKeptNote(conversation));
     Object.assign(convPatch, limitResetsPatch(
       conversation,
       [{ role: args.role, content: contentToStore, timestamp: msgTimestamp }],
@@ -1699,6 +1710,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
 
   const ids: Id<"messages">[] = [];
   let insertedCount = 0;
+  let earlySummary: ReturnType<typeof earlySummaryPatch> = {};
   // The newest turn opener in this batch (conversations.last_turn_origin/by).
   let lastTurnOpener: TurnOpener | null = null;
   let lastTurnAt: number | null = null;
@@ -1790,6 +1802,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
         const written = finalUsage ? { ...(patch ?? {}), usage: finalUsage } : patch;
         if (written) {
           await ctx.db.patch(existing._id, written);
+          await updateMirroredMessage(ctx, existing, written);
           // An edit far behind the conversation head is a backfill (resync
           // after resume/fork), invisible to the client's live tail
           // subscription — count it so the watermark bumps below. The margin
@@ -1853,6 +1866,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
           }
           if (Object.keys(patch).length > 0) {
             await ctx.db.patch(dup._id, { ...patch, ...navPromptPatch(dup, patch) });
+            await updateMirroredMessage(ctx, dup, patch);
           }
           consumeEchoed();
           if (echoed.length) await settleEchoesOn(ctx, dup, echoed, matchingPending);
@@ -1902,6 +1916,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
       ...navPromptField({ role: msg.role, content: contentToStore, tool_results: safeToolResults, images, subtype: msg.subtype }),
     });
     for (const row of echoed) await settleEchoedPending(ctx, row, messageId);
+    earlySummary = { ...earlySummary, ...earlySummaryPatch(earlySummary.early_summary ?? conversation.early_summary, { _id: messageId, timestamp: msgTimestamp, covers_until: msg.covers_until }) };
     if (hosted) await storeHostedReplay(ctx, args.conversation_id, messageId, msg, { thinking: safeThinking, tool_calls: safeToolCalls });
     ids.push(messageId);
     insertedCount++;
@@ -2015,6 +2030,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
     if ((conversation.pending_api_error_at ?? undefined) !== nextBannerAt) {
       convPatch.pending_api_error_at = nextBannerAt;
     }
+    if (!nextPending) Object.assign(convPatch, withoutKeptNote(conversation));
     Object.assign(convPatch, limitResetsPatch(conversation, args.messages, {
       pending: nextPending,
       liftedAt: maxRealTurnTs,
@@ -2035,6 +2051,7 @@ export async function writeMessageBatch(ctx: MutationCtx, conversation: Doc<"con
     Object.assign(convPatch, turnOpenerPatch(conversation, lastTurnOpener, lastTurnAt));
     Object.assign(convPatch, personTurnAnswersPinPatch(conversation, lastPersonTurnAt));
     Object.assign(convPatch, personTurnStampPatch(conversation, Math.max(lastPersonTurnAt ?? 0, lastAskAnswerAt) || null));
+    Object.assign(convPatch, earlySummary);
     const userMsgs = args.messages.filter((m) => m.role === "user");
     if (userMsgs.length > 0) {
       // A compaction's summary is no one's message: the card keeps the last

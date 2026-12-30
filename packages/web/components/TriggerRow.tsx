@@ -187,7 +187,7 @@ export const TriggerRowItem = memo(function TriggerRowItem({
   onDuplicate?: () => void;
   onDelete?: () => void;
   // Replaces the store's triggerAction for every verb. The server toasts
-  // ("Run queued", "Trigger canceled") belong to the store path and stay off.
+  // ("Runs within a minute", "Trigger canceled") belong to the store path and stay off.
   actions?: TriggerVerbAction;
   // Replaces the store's run history and what opening a run does (the
   // marketing hero shows fixture runs and opens none of them).
@@ -217,7 +217,7 @@ export const TriggerRowItem = memo(function TriggerRowItem({
   // the right-click menu.
   const openPageLabel = "Open trigger page";
   const taskId = task._id as Id<"agent_tasks">;
-  const runNow = () => { triggerAction(taskId, "runNow"); confirm(() => toast.success("Run queued")); };
+  const runNow = () => { triggerAction(taskId, "runNow"); confirm(() => toast.success("Runs within a minute")); };
   const runAgain = () => { triggerAction(taskId, "reactivate"); confirm(() => toast.success("Re-armed: runs within ~30s")); };
   const pause = () => triggerAction(taskId, "pause");
   const resume = () => triggerAction(taskId, "resume");
@@ -576,7 +576,7 @@ export function TriggerHomeHeader({ group, home, now, isActive, showProject, onO
     ? sessionCardTitle(home)
     : group.rows[0].task.originating_conversation_title || "Session";
   const stateLine = home ? threadStateView(home, home.message_count, now)?.cardLine : undefined;
-  const stateWord = home ? `${meta.label}${hidden ? " · stashed" : ""}` : "not loaded";
+  const stateWord = home ? `${meta.label}${hidden ? " · hidden" : ""}` : "not loaded";
   return (
     <ShortcutTooltip label={stateLine ?? title} hint={stateLine ? `${meta.label} · open session` : "open session"} side="top">
       <button onClick={onOpen} className={shell} data-trigger-home={group.homeId}>

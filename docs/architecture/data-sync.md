@@ -33,12 +33,12 @@ A row counts as new only while its `new_seq` equals its `seq`. A backend without
 
 The held list also keeps the server's own version when a commit replaces one from before the switch. For a changed file it keeps each machine's first version and then one an hour. The list has no upper limit and does not count toward the 2 GiB; `heldTotals` gives its size and `heldChanges` its entries. Nothing downloads a held version yet. `convex/lib/dataSyncHold.ts` holds the rules, and the comment at `setHold` the order for switching it off.
 
-A backend without this code would end the hold, so `deploy.sh` and the dev watcher refuse a push that would drop `data_sync_held` from production (`packages/convex/scripts/held-list.ts`). That includes the change flow's Land when it sends main out again after a failed landing: production keeps the hold, and the change that carries it is landed again.
+A backend without this code would end the hold, so `deploy.sh` and the dev watcher refuse a tree without the table `data_sync_held`, whatever production has (`packages/convex/scripts/held-list.ts`). That includes the change flow's Land when it sends main out again after a failed landing: production keeps the hold, and the change that carries it is landed again.
 
 These can still take the hold off:
 
-- a dev watcher started before that check (bf4a3af0e, Dec 28, 2026), or one in an older checkout that cannot fetch main; an older checkout's `deploy.sh` refuses, because the checkout is behind main
-- a raw convex command
+- a dev watcher that runs code from before that check (bf4a3af0e, Dec 28, 2026): one started earlier, or one from an older checkout that cannot fetch main. A current watcher pushes nothing while `git fetch` fails, and an older checkout's `deploy.sh` refuses, because the checkout is behind main
+- a raw convex command, or `run.sh --push` from an older checkout; a current `run.sh` refuses `--push`
 
 The push record then lists `fn:dataSync:heldTotals`, `fn:dataSync:heldChanges`, `fn:dataSync:setHold` and `table:data_sync_held` as dropped. To repair it, run `packages/convex/deploy.sh` from current main. What reached other machines in between stays there.
 

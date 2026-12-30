@@ -9,18 +9,20 @@
 // (AUTH_GOOGLE_ID / AUTH_GOOGLE_SECRET, which @auth/core reads); without them
 // the provider is never registered and signInProviders says so, so the web
 // button stays hidden.
-import { convexAuth } from "@convex-dev/auth/server";
+import { convexAuth, type ConvexAuthConfig } from "@convex-dev/auth/server";
 // The raw builder on purpose: this query reads only the environment, and
 // ./functions would put this module, which http.ts and lib/access.ts import,
 // on the wrapped builder's import graph.
 import { query } from "./_generated/server";
-import { createAuthConfig } from "@platform/auth/convex";
+import { createAuthConfig, OTP_MAX_AGE_SECONDS } from "@platform/auth/convex";
+import { passwordResetPath } from "@codecast/shared/contracts/passwordResetLink";
 import { GITHUB_SIGN_IN_SCOPES, parseGithubScopes } from "@codecast/shared/contracts/githubScopes";
 import { internal } from "./_generated/api";
 import { advanceCurrentUserViewRevision } from "./principalViewRevisions";
 import { settleName } from "./lib/personNaming";
 import { deliver } from "./emails/send";
 import { passwordReset, verifyEmail } from "./emails/templates";
+import { siteUrl } from "./lib/siteUrl";
 
 /** Whether this deployment can run Google sign-in. */
 export function googleSignInConfigured(): boolean {
@@ -30,7 +32,7 @@ export function googleSignInConfigured(): boolean {
 /** Codecast's auth config. A function so the env gate is testable: it reads
  *  the environment each time it runs (once, at module load, in production). */
 export function codecastAuthConfig() {
-  return createAuthConfig({
+  return withResetNotice(createAuthConfig({
     redirect: {
       deepLinkSchemes: ["codecast://", "exp+codecast://"],
     },
@@ -68,7 +70,11 @@ export function codecastAuthConfig() {
         await deliver(
           email,
           kind === "password-reset"
-            ? passwordReset({ code, email })
+            ? passwordReset({
+                email,
+                resetUrl: siteUrl().replace(/\/+$/, "") + passwordResetPath({ email, code }),
+                expiryMinutes: OTP_MAX_AGE_SECONDS / 60,
+              })
             : verifyEmail({ code, email }),
           kind,
         );
@@ -95,7 +101,28 @@ export function codecastAuthConfig() {
       await settleName(ctx, userId);
       await advanceCurrentUserViewRevision(ctx.db as any, userId as any);
     },
-  });
+  }));
+}
+
+/**
+ * The password provider with a security notice after every completed reset.
+ * Convex Auth has no hook for one, so this wraps the provider's `authorize`,
+ * which returns the person only once the new password is stored. The library
+ * reads a provider's settings from its `options`.
+ */
+function withResetNotice(config: ConvexAuthConfig): ConvexAuthConfig {
+  const password = (config.providers as any[]).find((p) => p.options?.id === "password").options;
+  const authorize = password.authorize;
+  password.authorize = async (params: Record<string, unknown>, ctx: any) => {
+    const signedIn = await authorize(params, ctx);
+    if (params.flow === "reset-verification" && signedIn) {
+      // The password has already changed, so a failed notice must not read as a failed reset.
+      await ctx.runMutation(internal.emails.send.passwordWasReset, { user_id: signedIn.userId })
+        .catch((err: unknown) => console.error("password reset notice was not scheduled", err));
+    }
+    return signedIn;
+  };
+  return config;
 }
 
 export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth(codecastAuthConfig());

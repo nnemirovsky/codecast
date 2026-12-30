@@ -28,14 +28,15 @@ import { internal, api } from "./_generated/api";
 import { intentVerifyRoute, originatorRoute } from "./lib/intentHttp";
 import { ipRateLimited } from "./lib/httpRateLimit";
 import { cliAuthRequest } from "./cliAuthHttp";
-import { registerCliPreflight, registerCliRoute, type CliRouteOptions } from "./lib/cliRoute";
-import { redactionReply } from "./lib/redactionPages";
+import { CLI_CORS_HEADERS, registerCliPreflight, registerCliRoute, type CliRouteOptions } from "./lib/cliRoute";
+import { registerVaultRoutes } from "./lib/vaultRoutes";
 import { registerPriorityRoutes } from "./lib/priorityRoutes";
 import { registerDeployPauseRoutes } from "./lib/deployPauseRoutes";
 import { registerAgentTaskRoutes } from "./lib/agentTaskRoutes";
 import { registerCiRoutes } from "./lib/ciRoutes";
 import { registerDecisionReaderRoutes } from "./lib/decisionReaderRoutes";
 import { registerSessionOwnerRoutes } from "./lib/sessionOwnerRoutes";
+import { registerWorkflowRunRoutes } from "./lib/workflowRunRoutes";
 import { publishedKeys } from "./lib/codecastSigning";
 import { CODECAST_KEYS_PATH } from "@codecast/shared/contracts/codecastSignature";
 import { ENROLL_PATH, enrollHttp } from "./lib/enrollHttp";
@@ -48,6 +49,7 @@ import { RECALL_REALTIME_PATH, RECALL_STATUS_PATH } from "./lib/recall";
 import { claimFrontier } from "./lib/claimFrontier";
 import { withChatMessageIds } from "./chatMessageIds";
 import { heartbeatTailnetArg } from "./lib/heartbeatTailnet";
+import { heartbeatStringList, heartbeatUpdateStatus } from "./lib/heartbeatFields";
 import { recordProfileReports, withRestartQueue } from "./lib/heartbeatProfiles";
 import { recordHeartbeat } from "./lib/recordHeartbeat";
 import {
@@ -740,20 +742,14 @@ http.route({
   path: "/cli/feed",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
-    const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
-    };
-
     try {
       const body = await request.json();
-      const { api_token, limit, offset, start_time, end_time, query, project_path, member_name, mine_only, live_only, state, label, all_teams, inbox_cards } = body;
+      const { api_token, limit, offset, start_time, end_time, query, project_path, member_name, mine_only, live_only, state, label, all_teams, inbox_cards, show_all } = body;
 
       if (!api_token) {
         return new Response(JSON.stringify({ error: "Missing api_token" }), {
           status: 400,
-          headers: { "Content-Type": "application/json", ...corsHeaders },
+          headers: { "Content-Type": "application/json", ...CLI_CORS_HEADERS },
         });
       }
 
@@ -781,24 +777,25 @@ http.route({
         label,
         all_teams: all_teams === true ? true : undefined,
         inbox_cards: inbox_cards === true ? true : undefined,
+        show_all: show_all === true ? true : undefined,
       });
 
       if (result.error) {
         return new Response(JSON.stringify({ error: result.error }), {
           status: result.error === "Unauthorized" ? 401 : 400,
-          headers: { "Content-Type": "application/json", ...corsHeaders },
+          headers: { "Content-Type": "application/json", ...CLI_CORS_HEADERS },
         });
       }
 
       return new Response(JSON.stringify(result), {
         status: 200,
-        headers: { "Content-Type": "application/json", ...corsHeaders },
+        headers: { "Content-Type": "application/json", ...CLI_CORS_HEADERS },
       });
     } catch (error) {
       console.error("Feed error:", error);
       return new Response(JSON.stringify({ error: "Internal error", details: error instanceof Error ? error.message : String(error) }), {
         status: 500,
-        headers: { "Content-Type": "application/json", ...corsHeaders },
+        headers: { "Content-Type": "application/json", ...CLI_CORS_HEADERS },
       });
     }
   }),
@@ -1440,7 +1437,7 @@ cliRoute("/cli/decide/comment", (ctx, body) =>
   ctx.runMutation(api.decisionThread.commentForCli, { api_token: body.api_token, decision_id: body.decision_id, text: body.text, client_id: body.client_id, parent_id: body.parent_id, session_id: body.session_id }),
 );
 cliRoute("/cli/decide/show", (ctx, body) =>
-  ctx.runQuery(api.sessionDecisions.showForCli, { api_token: body.api_token, decision_id: body.decision_id }),
+  ctx.runQuery(api.sessionDecisions.showForCli, { api_token: body.api_token, decision_id: body.decision_id, at: Date.now() }),
 );
 // `cast decide stale`: one window of a person's stale cards (staleCards.ts).
 cliRoute("/cli/decide/stale", (ctx, body) =>
@@ -2422,28 +2419,21 @@ http.route({
         provider_key_pubkey,
         managed_provider_ids,
         cloud_agent_blocks: Array.isArray(cloud_agent_blocks) ? cloud_agent_blocks : undefined,
+        agent_clis: heartbeatStringList(body.agent_clis, 32),
         settings,
         model_inventory,
         update_available: typeof update_available === "string" ? update_available : undefined,
         update_checked_for: typeof update_checked_for === "number" ? update_checked_for : undefined,
         can_self_update: typeof can_self_update === "boolean" ? can_self_update : undefined,
         distribution: ["installer", "brew", "npm", "source"].includes(distribution) ? distribution : undefined,
-        update_status: update_status && (update_status.state === "installing" || update_status.state === "failed")
-          ? {
-              state: update_status.state,
-              error: typeof update_status.error === "string" ? update_status.error.slice(-500) : undefined,
-              at: typeof update_status.at === "number" ? update_status.at : undefined,
-            }
-          : undefined,
+        update_status: heartbeatUpdateStatus(update_status),
         team_host: team_host && typeof team_host.key === "string" && typeof team_host.linux_user === "string"
           ? { key: team_host.key, linux_user: team_host.linux_user }
           : undefined,
         tailnet: heartbeatTailnetArg(tailnet),
         browser_bridge_ready: typeof browser_bridge_ready === "boolean" ? browser_bridge_ready : undefined,
         peer_browser_off: typeof peer_browser_off === "boolean" ? peer_browser_off : undefined,
-        peer_browser_allowed_devices: Array.isArray(peer_browser_allowed_devices)
-          ? peer_browser_allowed_devices.filter((x: unknown): x is string => typeof x === "string" && x.length > 0).slice(0, 64)
-          : undefined,
+        peer_browser_allowed_devices: heartbeatStringList(peer_browser_allowed_devices, 64),
       });
 
       if (result.error) {
@@ -3693,8 +3683,7 @@ cliRoute("/cli/sessions/unpin", async (ctx, body) => {
 cliRoute("/cli/sessions/originator", originatorRoute);
 cliRoute("/cli/intent/verify", intentVerifyRoute);
 
-cliRoute("/cli/docs/share", async (ctx, body) => await ctx.runMutation(api.docs.generateShareLink, body));
-cliRoute("/cli/docs/unshare", async (ctx, body) => await ctx.runMutation(api.docs.unshare, body));
+for (const [route, fn] of [["share", api.docs.generateShareLink], ["unshare", api.docs.unshare], ["limit", api.docLimits.limit]] as const) cliRoute(`/cli/docs/${route}`, async (ctx, body) => await ctx.runMutation(fn as any, body));
 cliRoute("/cli/docs/delete", async (ctx, body) => await ctx.runMutation(api.docs.remove, body));
 // `cast doc lab`: a Lab tool (alternatives, trim, flag, typos) run on the
 // stored doc, its result written in as drafting markup (docLab.runOnDoc).
@@ -3746,24 +3735,7 @@ cliRoute("/cli/mods/local-report", async (ctx, body) => ctx.runMutation((api as 
 cliRoute("/cli/mods/local-device", async (ctx, body) => ctx.runMutation((api as any).modLocal.cliSetLocalDevice, body));
 cliRoute("/cli/mods/secret-set", async (ctx, body) => ctx.runAction((api as any).modSecrets.cliSet, body));
 cliRoute("/cli/mods/secrets", async (ctx, body) => ctx.runQuery((api as any).modSecrets.cliList, body));
-// Vault (docs/architecture/vault.md, convex/secrets.ts): `cast vault`. Only
-// read and redaction-values answer with values; the rest with metadata.
-cliRoute("/cli/vault/list", async (ctx, body) => ctx.runQuery((api as any).secrets.list, body));
-cliRoute("/cli/vault/show", async (ctx, body) => ctx.runQuery((api as any).secrets.show, body));
-cliRoute("/cli/vault/events", async (ctx, body) => ctx.runQuery((api as any).secrets.events, body));
-cliRoute("/cli/vault/create", async (ctx, body) => ctx.runAction((api as any).secrets.create, body));
-cliRoute("/cli/vault/rotate", async (ctx, body) => ctx.runAction((api as any).secrets.rotate, body));
-cliRoute("/cli/vault/refresh", async (ctx, body) => ctx.runAction((api as any).secrets.refresh, body));
-cliRoute("/cli/vault/update", async (ctx, body) => ctx.runMutation((api as any).secrets.updateMeta, body));
-cliRoute("/cli/vault/read", async (ctx, body) => ctx.runAction((api as any).secrets.cliRead, body));
-cliRoute("/cli/vault/request", async (ctx, body) => ctx.runMutation((api as any).secrets.request, body));
-cliRoute("/cli/vault/fulfill", async (ctx, body) => ctx.runAction((api as any).secrets.fulfill, body));
-cliRoute("/cli/vault/rm", async (ctx, body) => ctx.runMutation((api as any).secrets.remove, body));
-for (const [path, fn] of [["ask-first", "setAskFirst"], ["touch-id", "setTouchId"]]) cliRoute(`/cli/vault/${path}`, async (ctx, body) => ctx.runMutation((api as any).secrets[fn], body));
-cliRoute("/cli/vault/versions", async (ctx, body) => ctx.runQuery((api as any).secrets.versions, body));
-cliRoute("/cli/vault/restore", async (ctx, body) => ctx.runAction((api as any).secrets.restore, body));
-cliRoute("/cli/vault/redaction-values", (ctx, body, request) => redactionReply(ctx, body, request));
-cliRoute("/cli/vault/redaction-version", async (ctx, body) => ctx.runQuery((api as any).secrets.redactionVersion, body));
+registerVaultRoutes(http);
 cliRoute("/cli/mods/publish-state", async (ctx, body) => ctx.runMutation((api as any).modLocal.cliPublish, body));
 cliRoute("/cli/mods/claim-calls", async (ctx, body) => ctx.runMutation((api as any).modLocal.cliClaimCalls, body));
 cliRoute("/cli/mods/finish-call", async (ctx, body) => ctx.runMutation((api as any).modLocal.cliFinishCall, body));
@@ -3771,26 +3743,7 @@ cliRoute("/cli/mods/log", async (ctx, body) => ctx.runMutation((api as any).modL
 cliRoute("/cli/mods/call", async (ctx, body) => ctx.runMutation((api as any).modCalls.cliCall, body));
 cliRoute("/cli/mods/get-call", async (ctx, body) => ctx.runQuery((api as any).modCalls.cliGetCall, body));
 
-// Workflow Runs
-cliRoute("/cli/workflow-runs/create", async (ctx, body) => ctx.runMutation(api.workflow_runs.createFromCli, body));
-cliRoute("/cli/workflow-runs/placement", async (ctx, body) => ctx.runQuery(api.runPlacement.check, body));
-cliRoute("/cli/workflow-runs/get", async (ctx, body) => ctx.runMutation(api.workflow_runs.getForDaemon, body));
-cliRoute("/cli/workflow-runs/progress", async (ctx, body) => ctx.runMutation(api.workflow_runs.updateProgress, body));
-cliRoute("/cli/workflow-runs/admit", async (ctx, body) => ctx.runMutation(api.workflow_runs.admitToStation, body));
-cliRoute("/cli/workflow-runs/gate", async (ctx, body) => ctx.runMutation(api.workflow_runs.pauseAtGate, body));
-cliRoute("/cli/workflow-runs/poll-gate", async (ctx, body) => ctx.runMutation(api.workflow_runs.pollGateResponse, body));
-cliRoute("/cli/workflow-runs/live-on-device", async (ctx, body) => ctx.runMutation(api.workflow_runs.liveRunsForDevice, body));
-cliRoute("/cli/workflow-runs/set-primary", async (ctx, body) => ctx.runMutation(api.workflow_runs.setPrimarySession, body));
-cliRoute("/cli/workflow-runs/respond-gate", async (ctx, body) => ctx.runMutation(api.workflow_runs.respondToGateFromCli, body));
-// `cast workflow reask`: a run's decision asked again by the stations as they are now.
-cliRoute("/cli/workflow-runs/reask", async (ctx, body) => ctx.runMutation(api.workflow_runs.reaskFromCli, body));
-cliRoute("/cli/workflow-runs/resume", async (ctx, body) => ctx.runMutation(api.failedRunResume.resumeFromCli, body));
-cliRoute("/cli/workflow-runs/ingest", async (ctx, body) => ctx.runMutation(api.workflow_runs.ingestSnapshot, body));
-cliRoute("/cli/workflow-runs/graph", async (ctx, body) => ctx.runMutation(api.flowLibrary.attachRunGraph, body));
-cliRoute("/cli/workflow-runs/by-external", async (ctx, body) => ctx.runQuery(api.workflow_runs.getByExternalRun, body));
-// the-line.md L8: `cast workflow runs [--task|--plan]`, one list across workflows.
-cliRoute("/cli/workflow-runs/list", async (ctx, body) => ctx.runQuery(api.workflow_runs.listRunsFromCli, body));
-cliRoute("/cli/workflow-runs/cancel", async (ctx, body) => ctx.runMutation(api.workflow_runs.cancelFromCli, body));
+registerWorkflowRunRoutes(http);
 
 // Session-to-session messaging
 cliRoute("/cli/messages/send", async (ctx, body) => ctx.runMutation(api.pendingMessages.sendSessionMessage, body));
@@ -4182,10 +4135,10 @@ for (const [path, kind, fn] of [["call", "runAction", "call"], ["describe", "run
 
 cliRoute("/cli/artifacts/list", async (ctx, body) => ctx.runQuery(api.artifacts.listFromCLI, body));
 cliRoute("/cli/artifacts/audience", async (ctx, body) => ctx.runAction(api.artifactsHttp.setAudience, body));
+cliRoute("/cli/artifacts/shown", async (ctx, body) => ctx.runAction(api.pagesShown.look, body));
 cliRoute("/cli/artifacts/delete", async (ctx, body) => ctx.runMutation(api.artifacts.deleteFromCLI, body));
-// Evidence (docs/architecture/the-line.md L6): `cast task handoff --page`
-// attaches an existing page to a task; `cast task show` and the task page
-// read one evidence object.
+// Evidence (docs/architecture/the-line.md L6): `cast task handoff --page` attaches an
+// existing page to a task; `cast task show` and the task page read one evidence object.
 cliRoute("/cli/artifacts/attach", async (ctx, body) => ctx.runMutation(api.artifacts.attachFromCLI, body));
 cliRoute("/cli/work/evidence", async (ctx, body) => ctx.runQuery(api.taskEvidence.get, body));
 

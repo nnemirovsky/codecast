@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { blockedHeadlineCause } from "@codecast/convex/convex/ccAccountsShared";
+import { keptStoppedText } from "@codecast/shared/contracts";
 import { tActive } from "@codecast/shared/i18n";
 import { apiErrorBadge } from "./apiErrorBadge";
 import { nothingToContinue } from "./limitContinue";
@@ -85,14 +86,25 @@ export async function reviveBlockedSessions({
       continue_client_ids: clientIds,
       ...(!dismissWorkers ? { conversation_ids: ids } : {}),
     });
+    // A machine kept for its records starts nothing: its sessions got no
+    // command either, and each says so itself (session_error).
+    const { kept_ids: keptIds = [], kept_on: keptOn = [] } = res as { kept_ids?: string[]; kept_on?: string[] };
+    const keptText = keptStoppedText(keptIds.length, keptOn);
     if (nothingToContinue(res)) {
+      if (keptText) toast.info(keptText);
       for (const id of ids) store.removeOptimisticMessage(id, clientIds[id]);
       store.clearBlockedReviveRequested(ids);
       return;
     }
+    for (const id of keptIds) store.removeOptimisticMessage(id, clientIds[id]);
+    if (keptIds.length > 0) store.clearBlockedReviveRequested(keptIds);
     // Sessions on a machine that lacks the account got no command: their
     // painted "continue" and revive stamp must not stand.
     const unswitchable = (res as { unswitchable?: number; unswitchable_devices?: string[] }).unswitchable ?? 0;
+    // Its machine was set aside for its records since the banner was drawn: the server left it stopped.
+    const kept = (res as { kept_ids?: string[] }).kept_ids ?? [];
+    for (const id of kept) store.removeOptimisticMessage(id, clientIds[id]);
+    if (kept.length) store.clearBlockedReviveRequested(kept);
     const unswitchableDevices = (res as { unswitchable_devices?: string[] }).unswitchable_devices ?? [];
     if (unswitchable > 0) {
       const stranded = sessions
@@ -106,13 +118,14 @@ export async function reviveBlockedSessions({
     toast.success(
       (targetLabel
         ? `Switching to ${targetLabel} — ${res.conversations} blocked session${res.conversations === 1 ? "" : "s"} will continue on it`
-        : `Queued "continue" to ${res.conversations} blocked session${res.conversations === 1 ? "" : "s"} on the current account` +
+        : `Sent "continue" to ${res.conversations} blocked session${res.conversations === 1 ? "" : "s"} on the current account` +
           (restarted > 0 ? ` (${restarted} restarted first)` : "")) +
         (res.unreachable > 0 ? ` (${res.unreachable} unreachable: daemon offline)` : "") +
         (dismissed > 0 ? ` · ${dismissed} skipped worker${dismissed === 1 ? "" : "s"} dismissed` : "") +
         (unswitchable > 0
           ? ` (${unswitchable} skipped: ${unswitchableDevices.join(", ")} ${unswitchableDevices.length === 1 ? "does" : "do"} not have that account saved)`
-          : ""),
+          : "") +
+        (keptText ? ` · ${keptText}` : ""),
     );
   } catch (err) {
     // Parked: the outbox still delivers it, so the paint stands. Refused:

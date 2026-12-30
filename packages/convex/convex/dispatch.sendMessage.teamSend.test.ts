@@ -17,6 +17,7 @@ function createDb(seed: Record<string, Rec[]>) {
   for (const [table, rows] of Object.entries(seed)) tables[table] = rows.map((r) => ({ ...r }));
   const allRows = () => Object.values(tables).flat();
   const db = {
+    normalizeId: () => null,
     async get(id: string) { return allRows().find((r) => r._id === id) ?? null; },
     async insert(table: string, doc: Rec) {
       counters[table] = (counters[table] ?? 0) + 1;
@@ -40,6 +41,7 @@ function createDb(seed: Record<string, Rec[]>) {
       const chain = {
         withIndex(_name: string, builder: (q: any) => unknown) { builder(q); return chain; },
         filter(_fn: any) { return chain; },
+        order(_dir: string) { return chain; },
         async collect() { return run(); },
         async first() { return run()[0] ?? null; },
         async take(n: number) { return run().slice(0, n); },
@@ -123,5 +125,37 @@ describe("dispatch composer sends carry no frame of their own", () => {
       expect(row.content).not.toContain("<session-message");
       expect(row.content).toContain('&lt;session-message from="jxlead01"');
     }
+  });
+
+  test("queueMessage from an older tab is delivered at once, never held", async () => {
+    const { ctx, tables } = world();
+    await as(ctx, "uAlice", "queueMessage", ["convBob", "after this, run the tests", "c-queue", undefined]);
+    expect(tables.pending_messages).toHaveLength(1);
+    expect(tables.pending_messages[0].status).toBe("pending");
+    expect(tables.pending_messages[0].queued).toBeUndefined();
+  });
+});
+
+describe("a teammate's composer words reach the agent under their name", () => {
+  const as = (ctx: any, userId: string, action: string, args: unknown[]) => (dispatch as any)._handler(
+    { ...ctx, auth: { getUserIdentity: async () => ({ subject: `${userId}|session` }) } },
+    { action, args },
+  );
+
+  test("send and queue wrap a teammate's text, a leading slash included", async () => {
+    const { ctx, tables } = world();
+    Object.assign(tables.users[0], { name: "Alice Doe" });
+    await as(ctx, "uAlice", "sendMessage", ["convBob", "/clear", undefined, "c-1"]);
+    await as(ctx, "uAlice", "queueMessage", ["convBob", "then run the tests", "c-2", undefined]);
+    expect(tables.pending_messages.map((r) => r.content)).toEqual([
+      '<user-message from="Alice Doe">\n/clear\n</user-message>',
+      '<user-message from="Alice Doe">\nthen run the tests\n</user-message>',
+    ]);
+  });
+
+  test("the runner's own words go as typed", async () => {
+    const { ctx, tables } = world();
+    await as(ctx, "uBob", "sendMessage", ["convBob", "/clear", undefined, "c-3"]);
+    expect(tables.pending_messages[0].content).toBe("/clear");
   });
 });

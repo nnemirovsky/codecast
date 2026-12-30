@@ -128,7 +128,7 @@ export const GALLERY_DEPLOYS = {
   commit: "4a6e413b2c7d9e0f1a2b3c4d5e6f708192a3b4c5",
 } as const;
 
-function deployRecords(now: number, workspace: string) {
+function deployRecords(now: number, workspace: string, conversationId: string) {
   const D = GALLERY_DEPLOYS;
   const min = 60_000;
   const hour = 60 * min;
@@ -185,7 +185,7 @@ function deployRecords(now: number, workspace: string) {
       { ...pr(D.prs.conflicts, "Split the sync log by scope", "open", 15 * min), mergeable_state: "dirty" },
     ],
     // On main before backend's dp-90003 went live (128m ago) and before web's dp-90002 was asked for (82m ago).
-    commits: [{ _id: "gallerycommit0000000001", repository: D.repository, sha: D.commit, message: "fix(convex): page the Pages gallery read\n\nLarge accounts timed out listing every page.", author_name: "Ashot", branch: "main", timestamp: now - 150 * min, insertions: 18, deletions: 4, files_changed: 2 }],
+    commits: [{ _id: "gallerycommit0000000001", repository: D.repository, sha: D.commit, message: "fix(convex): page the Pages gallery read\n\nLarge accounts timed out listing every page.", author_name: "Ashot", branch: "main", timestamp: now - 150 * min, insertions: 18, deletions: 4, files_changed: 2 }, galleryLinkedCommit(now, conversationId)],
     deployReach: [
       reach(prRef(D.prs.live), "live", [["web", "live", D.liveWeb, null], ["backend", "live", D.live, null]]),
       reach(prRef(D.prs.going_out), "going_out", [["web", "going_out", D.goingOut, D.liveWeb]]),
@@ -195,6 +195,34 @@ function deployRecords(now: number, workspace: string) {
       reach(prRef(D.prs.queued), "queued", [["backend", "queued", D.queued, D.live]]),
       reach(`${D.repository}@${D.commit}`, "going_out", [["backend", "live", D.live, null], ["web", "going_out", D.goingOut, D.liveWeb]]),
     ],
+  };
+}
+
+const GALLERY_GIT_GAP = 10_000;
+
+/** One change on its way to main: committed, pushed, then committed again as it lands. */
+function galleryGitEvents(now: number, conversationId: string) {
+  // The section row is where the gap starts; its time is read off the rows so the two never drift.
+  const at = renderGalleryMessages(now).find((r) => r.content.includes("Gallery · Git activity"))!.timestamp;
+  const title = "fix(web): a retry never hides a hold the server still reports";
+  const event = (n: number, kind: string, sha: string, branch: string, over: Record<string, unknown> = {}) => ({
+    _id: `gallerygitevent0000000000${n}`, conversation_id: conversationId, source: "git", kind, repository: "codecast-sh/codecast",
+    actor_login: "dana", title, sha, branch, meta: { files_changed: 5 }, created_at: at + n * 1000, ...over,
+  });
+  return [
+    event(1, "commit", "5a7aa55c55", "codecast/retry-hold"),
+    event(2, "push", "5a7aa55c55", "codecast/retry-hold", { title: "Pushed 1 commit to codecast/retry-hold", summary: title, meta: { commits_count: 1 } }),
+    event(3, "commit", "11252e93fe", "land/retry-hold"),
+  ];
+}
+
+/** The same change as GitHub linked it, with no event of its own: it joins the row and opens as its card. */
+function galleryLinkedCommit(now: number, conversationId: string) {
+  const [first, last] = [galleryGitEvents(now, conversationId)[0], galleryGitEvents(now, conversationId).at(-1)!];
+  return {
+    _id: "gallerycommit0000000002", conversation_id: conversationId, repository: first.repository, sha: "9c41f07d3a", branch: "main",
+    message: `${first.title}\n\nThe hold stays until the server lets go of it.`, author_name: "Dana", author_login: first.actor_login,
+    timestamp: last.created_at + 1000, insertions: 41, deletions: 9, files_changed: 5,
   };
 }
 
@@ -210,6 +238,7 @@ export function renderGalleryRecords(now: number, viewerId: string, workspace: s
   // A station that ran as a session opens it from the run card (the live run's Investigate opens this conversation).
   const status = (node_id: string, s: "completed" | "running", label?: string) => ({ node_id, status: s, ...(label ? { label } : {}), started_at: now - 60_000, ...(s === "completed" ? { completed_at: now - 30_000 } : {}) });
   return {
+    externalEvents: galleryGitEvents(now, conversationId),
     workflows: [{ _id: GALLERY_FLOW.graphId, user_id: viewerId, workspace: `user:${viewerId}`, slug: GALLERY_FLOW.slug, name: GALLERY_FLOW.slug, label: "Spine, flaky test", source: FLOW_SOURCE, nodes: FLOW_NODES, edges: FLOW_EDGES, created_at: now, updated_at: now }, ...shipGraphs(now, viewerId, workspace)],
     workflowRuns: [
       { _id: GALLERY_FLOW.liveRun, user_id: viewerId, workflow_id: GALLERY_FLOW.graphId, workflow_slug: GALLERY_FLOW.slug, workflow_name: GALLERY_FLOW.slug, workflow_label: "Spine, flaky test", graph_hash: GALLERY_FLOW.hash, workspace, status: "running", current_node_id: "implement__patch", task_short_id: "ct-4102", node_statuses: [{ ...status("investigate", "completed"), session: { _id: conversationId, title: "Investigate the flaky test" } }, status("implement", "completed"), status("implement__reproduce", "completed"), status("implement__patch", "running")], created_at: now - 120_000, updated_at: now },
@@ -235,7 +264,7 @@ export function renderGalleryRecords(now: number, viewerId: string, workspace: s
       question: "Keep the old parser for a release as a fallback?", kind: "single", status: "pending", blocking: false, default_option: 0, created_at: now - 60_000, updated_at: now - 60_000,
       options: [{ label: "Keep it", description: "One release, then delete" }, { label: "Delete now", description: "No fallback" }],
     }],
-    ...deployRecords(now, workspace),
+    ...deployRecords(now, workspace, conversationId),
     messageGists: galleryGists(now, conversationId),
     priorityDetails: [priorityRecord(now, viewerId, workspace)],
     pipelines: [{ ...PIPELINE, _id: GALLERY_FLOW.pipeline, workspace, published_at: now - 3_600_000 }],
@@ -284,6 +313,15 @@ const CANVAS = `<div data-canvas-title="Render gallery canvas" style="padding:12
   </div>
 </div>`;
 
+const LIVE_CANVAS = `<div data-canvas-title="Render gallery live canvas">
+  <label>Spread <input id="k" type="range" min="4" max="40" value="14"></label> <a href="https://codecast.sh">a link</a>
+  <svg id="v" viewBox="0 0 100 40" width="100%"><path fill="none" stroke="var(--sol-violet)" stroke-width=".6"/></svg>
+  <script>
+    const draw = () => v.firstElementChild.setAttribute("d", "M" + Array.from({ length: 101 }, (_, x) => x + " " + (38 - 34 * Math.exp(-((x - 50) ** 2) / (2 * k.value ** 2)))).join("L"));
+    k.oninput = draw; draw();
+  </script>
+</div>`;
+
 const CAST_DIFF = `diff --git a/lib/x.ts b/lib/x.ts
 --- a/lib/x.ts
 +++ b/lib/x.ts
@@ -316,6 +354,12 @@ A visual canvas:
 
 \`\`\`cast-canvas
 ${CANVAS}
+\`\`\`
+
+A visual canvas that runs a script:
+
+\`\`\`cast-canvas
+${LIVE_CANVAS}
 \`\`\`
 
 A diff:
@@ -431,6 +475,9 @@ export function renderGalleryMessages(now: number): Row[] {
   asst(FENCES);
   asst(`<div style="padding:8px"><h3>A whole-HTML reply</h3><p>An agent wrote raw HTML without a fence.</p></div>`);
 
+  // The records' commits and pushes (galleryGitEvents) draw in this gap, as one row that opens.
+  section("Git activity");
+  t += GALLERY_GIT_GAP;
   section("Deploys");
   {
     const D = GALLERY_DEPLOYS;
@@ -508,7 +555,7 @@ export function renderGalleryMessages(now: number): Row[] {
   user('<scheduled-task title="Nightly audit">Run the audit and post what changed.</scheduled-task>');
   user('<scheduled-task title="Nightly audit" trigger="tr-42">Run the audit and post what changed.</scheduled-task>');
   user(formatScheduledTask({ title: "Session jx7gal1 waits on you", trigger: "tr-44", event: "session_needs_input", waiting: { short_id: "jx7gal1", title: "Router replay", why: "stopped", since: now - 16 * 60_000, state: "Ask for the lead: the replay filed three asks that went against what people told us." }, body: "A session you own has stopped. Read it and decide what happens next." }));
-  user(formatScheduledTask({ title: "Workers settled", workers: [{ short_id: "jx7gal1", title: "Router replay", why: "done", since: now - 5 * 60_000, state: "Replay finished: 12 of 12 routes green." }, { short_id: "jx7gal2", title: "Cache audit", why: "blocked", since: now - 3 * 60_000, state: "Needs read access to the cache bucket." }], body: "Read each worker's result and report the combined outcome." }));
+  user(formatScheduledTask({ title: "Workers settled", workers: [{ short_id: "jx7gal1", title: "Router replay", why: "done", since: now - 5 * 60_000, state: "Replay finished: 12 of 12 routes green." }, { short_id: "jx7gal2", title: "Cache audit", why: "blocked", since: now - 3 * 60_000, state: "Needs read access to the cache bucket." }, { short_id: "jx7gal3", title: "Index sweep", why: "not_started", since: now - 2 * 60_000, state: "could not make worktree index-sweep: no space left on device" }], body: "Read each worker's result and report the combined outcome." }));
   user(formatGoalMessage({ kind: "start", round: 0, of: 50, objective: "Make the failing billing tests pass (bun test packages/billing)" }));
   user(formatGoalMessage({ kind: "continue", round: 3, of: 50, objective: "Make the failing billing tests pass (bun test packages/billing)", reason: "The last run still shows 1 fail: rounds half cents up", next_step: "Round up in total() and rerun the tests" }));
   user(formatGoalMessage({ kind: "resume", round: 0, of: 50, objective: "Make the failing billing tests pass (bun test packages/billing)" }));
@@ -637,7 +684,9 @@ export function renderGalleryMessages(now: number): Row[] {
   sh("cast vault run stripe-test prod-db -- npm test", "\x1b[32m✓\x1b[0m 12 pass");
   sh('cast vault request stripe-test --env STRIPE_SECRET_KEY --why "run the billing tests"', "requested sec-990 stripe-test in Acme\nEnd your turn dormant naming it: cast state --status dormant \"Waiting on sec-990 (stripe-test) from the Vault\"");
   user(formatVaultReady({ short_id: "sec-990", name: "stripe-test", kind: "key", vars: ["STRIPE_SECRET_KEY"] }));
-  sh("cast flow run change --dry-run", "Change: Check → Review → Decide → Ship\non session jx7bm3n's own edits, bound to a new task\nNothing started (--dry-run).");
+  sh("cast flow run change --dry-run", "Change: Check → Review → Decide → Ship\non session jx7bm3n's own edits, bound to a new task\nruns on this machine\nNothing started (--dry-run).");
+  // Several checks in one call: the card is the first one's, and the rest stay in the row's output.
+  sh("echo '== 1'; cast flow run change --branch fix-sum --dry-run; echo '== 2'; cast flow run change --branch fix-sum --device worker-2 --dry-run; echo '== 3'; cast flow show --nope", "== 1\nChange: Drive → Deploy → Live\non branch fix-sum, bound to a new task\nruns on this machine\nNothing started (--dry-run).\n== 2\nChange: Drive → Deploy → Live\non branch fix-sum, bound to a new task\nruns on Worker 2 (fca1cbc8, --device), in its checkout of this repository: the change's branch is pushed to origin and fetched there\nNothing started (--dry-run).\n== 3\nerror: unknown option '--nope'");
 
   section("Failures and progress");
   asst(`${LIMIT_BANNER_PREFIX} · resets 11:30pm (America/New_York)`);

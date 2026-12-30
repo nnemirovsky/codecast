@@ -9,6 +9,7 @@ import { verifyApiToken } from "./apiTokens";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { Doc, Id } from "./_generated/dataModel";
 import { extractTitleJson } from "./lib/titleText";
+import { triggerSummaryRequest } from "./lib/triggerSummary";
 import { callModel } from "./lib/anthropic";
 import { isRefusalProse } from "./lib/summaryProse";
 import { findConversationByAnyRef } from "./conversationSessionLookup";
@@ -18,12 +19,13 @@ import { isTeamMember } from "./privacy";
 import { nextShortId } from "./counters";
 import { eventFilterValidator, type EventFilter, type PendingEvent } from "./lib/eventFilterValidator";
 import { PENDING_EVENTS_CAP, sourceFilterAdmits } from "@codecast/shared/contracts/ingest";
-import { canAccessConversation, canAccessProject, workspaceGrantsAccess } from "./lib/access";
+import { canAccessConversation, canAccessProject, linkReaderFor, workspaceGrantsAccess } from "./lib/access";
 import { canAccessChannel } from "./chatAccess";
 import { mailFilterAdmits } from "./lib/whiskEvents";
 import { triggerRunPrivateTo } from "./lib/personalTriggerRun";
 import { restoreToInbox } from "./inboxFilters";
-import { resurfaceViewerTriageOnPin } from "./lib/viewerTriage";
+import { wakeRearmsSince } from "./lib/seatKill";
+import { staysHiddenOnStall, resurfaceViewerTriageOnPin } from "./lib/viewerTriage";
 import { configuredCloudWakeHosts, getCloudWakeHostForConversation, wakeOfflineDevice } from "./cloudWake";
 import { enqueuePendingMessage } from "./pendingMessages";
 import { isHostedAgentType, triggerFiringSource, triggerFiringContinues, watchPrecheckDue, triggerFiringGated, describeTriggerPrecheckFailure, TRIGGER_PRECHECK_MESSAGE_CHARS, normalizeThreadState, runOwnerWakeOf, runParentOf, runResultThreadOf, formatScheduledTask, isChatTriggerEvent, isPageTriggerEvent, imessageFilterAdmits, type RunOutcome } from "@codecast/shared/contracts";
@@ -37,21 +39,16 @@ import { triggerMatchArgs } from "./lib/triggerMatchArgs";
 import { hostedHomeStamp, hostedOwnerRefusal, hostedRoutineRefusal, hostedWallCadence, type HostedRoutine } from "./assistant/routines";
 import { workspaceOrgEnabledBefore } from "./lib/teamFeatureGuard";
 import { HOSTED_TITLE_MAX_CHARS } from "@codecast/shared/contracts/assistant";
-import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire } from "./lib/agentTaskRows";
+import { type TaskCtx, recordPrecheckSkip, rewriterOf, roleTriggerRunnerOf, handRoleTriggersToRunner, refreshArmedTriggerKind, patchTask, nextRecurringRun, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, tasksOriginatedBy, cancelTasksOriginatingFrom, rearmStoppedTriggers, currentTriggerPause, reactivateTasksCanceledOnKill, projectRunsInline, scheduleProjectFire } from "./lib/agentTaskRows";
 import { appendRevision, eraseHistoryPage, revisionPage } from "./lib/triggerRevisions";
-import { claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
-import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, requireProjectMayWatch } from "./lib/triggerInsert";
+import { firingClaimReply, LEASE_DURATION_MS, isUnansweredClaimRetry, claimedTriggerFrameFor, completeAcceptedInject, nextFiringClaim, daemonCompletionAllowed, claimRunSourceFields, triggerFrameFor, completedTaskRunFields, nextArmingAfterRun } from "./lib/roleRouteUp";
+import { DEFAULT_MAX_RETRIES, assertRoutineAllowed, HostedThreads, NewTaskArgs, insertTask, ensureRoleEventTrigger, assertWatchFits, assertPrecheckModeFits, triggerWorkspaceKey, storedEventFilter, unheardDeploysNote, requireProjectMayWatch } from "./lib/triggerInsert";
+import { firingRunConversation, lostFiringFields, offCadence } from "./lib/agentTaskRows";
 export { refreshArmedTriggerKind, patchTask, applyReactivate, stampRunConversation, cancelTasksBoundToConversation, cancelTasksOriginatingFrom, reactivateTasksCanceledOnKill }; // 10 min
-const LEASE_DURATION_MS = 5 * 60 * 1000; // 5 min
+export { isUnansweredClaimRetry } from "./lib/roleRouteUp";
 
 // --- Shared core: CLI (api_token) and web (session auth) entry points resolve
 // to a userId, then go through these so the two surfaces can't drift. ---
-
-function offCadence(task: Doc<"agent_tasks">, runAt: number): { run_at: number; cadence_slot_at?: number } {
-  return task.schedule_type === "recurring"
-    ? { run_at: runAt, cadence_slot_at: task.cadence_slot_at ?? task.run_at }
-    : { run_at: runAt };
-}
 
 async function getOwnedTask(
   ctx: TaskCtx,
@@ -108,6 +105,11 @@ export async function applyPause(ctx: TaskCtx, task: Doc<"agent_tasks">) {
 
 export async function applyResume(ctx: TaskCtx, task: Doc<"agent_tasks">) {
   if (task.status !== "paused") return false;
+  const pause = await currentTriggerPause(ctx, task);
+  if (pause) {
+    await patchTask(ctx, task, pause);
+    return false;
+  }
   await assertRoutineAllowed(ctx, { ...task, status: "scheduled" });
   // An event trigger stays disarmed until its event: a run_at here would
   // fire it once on resume with nothing behind it.
@@ -117,6 +119,7 @@ export async function applyResume(ctx: TaskCtx, task: Doc<"agent_tasks">) {
       ? offCadence(task, Date.now())
       : { run_at: task.schedule_type === "event" ? task.run_at : task.run_at || Date.now() }),
     paused_by_project_id: undefined,
+    paused_by_role_id: undefined,
   });
   return true;
 }
@@ -151,9 +154,20 @@ export async function applyRunNow(ctx: TaskCtx, task: Doc<"agent_tasks">, focus?
 }
 
 export async function applyCancel(ctx: TaskCtx, task: Doc<"agent_tasks">) {
-  await patchTask(ctx, task, { status: "completed" });
+  // One a stop had already taken loses that mark, so bringing the session back leaves it cancelled.
+  await patchTask(ctx, task, { status: "completed", canceled_on_kill_at: undefined, canceled_on_kill_from: undefined });
   return true;
 }
+
+/** A message is about to clear this session's stop (pendingMessageWrites.rearmTriggersOnWake). `person` wrote it. */
+export const rearmOnWake = internalMutation({
+  args: { conversation_id: v.id("conversations"), person: v.optional(v.id("users")) },
+  handler: async (ctx, args) => {
+    const conv = await ctx.db.get(args.conversation_id);
+    if (!conv) return 0;
+    return await rearmStoppedTriggers(ctx, conv, args.person ? { by: args.person } : { since: wakeRearmsSince(conv) });
+  },
+});
 
 // One pass of the run rule over runs stamped before it: every spawned run
 // nests under the session that armed it, and a repeating run with no parent
@@ -194,29 +208,6 @@ export const nestLooseTriggerRuns = internalMutation({
   },
 });
 
-// The newest conversation stamped as a run of this task (linkRunConversation
-// stamps agent_task_id within seconds of the spawn), for callers that hold
-// no run uuid: the reclaim sweep judging a lapsed lease.
-async function latestRunConversation(ctx: TaskCtx, task: Doc<"agent_tasks">): Promise<Doc<"conversations"> | null> {
-  if (task.originating_conversation_id) return null;
-  const runs: Doc<"conversations">[] = await ctx.db
-    .query("conversations")
-    .withIndex("by_agent_task", (q: any) => q.eq("agent_task_id", task._id))
-    .collect();
-  const latest = runs.sort((a, b) => b._creationTime - a._creationTime)[0];
-  // Through the stamp, so the run nests under its owner like every other path.
-  return latest ? stampRunConversation(ctx, task.user_id, task, latest.session_id) : null;
-}
-
-export function isUnansweredClaimRetry(
-  task: Pick<Doc<"agent_tasks">, "status" | "lease_holder" | "firing_claimed_at">,
-  daemonId: string,
-  now: number,
-): boolean {
-  return task.status === "running" && task.lease_holder === daemonId && task.firing_claimed_at !== undefined
-    && now - task.firing_claimed_at < LEASE_DURATION_MS;
-}
-
 /** How long a bound device may go without a heartbeat before the sweep stops waiting for it. */
 export const AWAY_DEVICE_WAIT_MS = 24 * 3_600_000;
 
@@ -235,21 +226,6 @@ async function boundDeviceAway(ctx: TaskCtx, task: Doc<"agent_tasks">, now: numb
     .withIndex("by_user_device", (q: any) => q.eq("user_id", task.user_id).eq("device_id", task.created_device_id))
     .first();
   return isAwayDevice(device?.last_seen, now);
-}
-
-/** The run the firing holding the lease started, or null. A run conversation from before this firing's claim belongs
- *  to an earlier firing: judging a lapsed lease by it retired healthy triggers on a two-day-old run (ct-92447). A row
- *  claimed before firing_claimed_at existed falls back to when the previous firing ended. */
-export function runOfCurrentFiring<T extends { _creationTime: number }>(
-  task: Pick<Doc<"agent_tasks">, "firing_claimed_at" | "last_run_at" | "last_precheck_skip_at">,
-  latest: T | null,
-): T | null {
-  const firingBegan = task.firing_claimed_at ?? Math.max(task.last_run_at ?? 0, task.last_precheck_skip_at ?? 0);
-  return latest && latest._creationTime >= firingBegan ? latest : null;
-}
-
-async function firingRunConversation(ctx: TaskCtx, task: Doc<"agent_tasks">): Promise<Doc<"conversations"> | null> {
-  return runOfCurrentFiring(task, await latestRunConversation(ctx, task));
 }
 
 // The run's agent process is gone: the daemon stamps the managed session
@@ -719,8 +695,8 @@ export const listTasks = query({
         const t = id ? await ctx.db.get(id) : await ctx.db.query("agent_tasks").withIndex("by_short_id", (q) => q.eq("short_id", ref)).first();
         if (t) found.set(String(t._id), t);
       }
-      const visible: Doc<"agent_tasks">[] = [];
-      for (const t of found.values()) if ((!args.status || t.status === args.status) && (String(t.user_id) === String(auth.userId) || await canViewTask(ctx, auth.userId, t))) visible.push(t);
+      const visible: Array<Doc<"agent_tasks"> & { unheard_deploys?: string }> = [];
+      for (const t of found.values()) if ((!args.status || t.status === args.status) && (String(t.user_id) === String(auth.userId) || await canViewTask(ctx, auth.userId, t))) visible.push({ ...t, ...(await unheardDeploys(ctx, auth.userId, t)) });
       return await withChannelNames(ctx, auth.userId, await withResolvedRunConversations(ctx, auth.userId, visible));
     }
 
@@ -750,6 +726,22 @@ export const listTasks = query({
     const tasks = perStatus.flat().sort((a, b) => a._creationTime - b._creationTime);
 
     return await withChannelNames(ctx, auth.userId, await withResolvedRunConversations(ctx, auth.userId, tasks));
+  },
+});
+
+/** The deploys a trigger that names a repository will not hear, joined at read like the channel name. */
+async function unheardDeploys(ctx: { db: any }, viewerId: Id<"users">, task: Doc<"agent_tasks">): Promise<{ unheard_deploys?: string }> {
+  const note = await unheardDeploysNote(ctx, viewerId, task);
+  return note ? { unheard_deploys: note } : {};
+}
+
+/** The same, for the route that just armed, edited or resumed the trigger. */
+export const unheardDeploysOf = internalQuery({
+  args: { api_token: v.string(), task_id: v.id("agent_tasks") },
+  handler: async (ctx, args): Promise<{ unheard_deploys?: string }> => {
+    const auth = await verifyApiToken(ctx, args.api_token, false);
+    const task = auth ? await ctx.db.get(args.task_id) : null;
+    return auth && task && (await canViewTask(ctx, auth.userId, task)) ? await unheardDeploys(ctx, auth.userId, task) : {};
   },
 });
 
@@ -931,7 +923,7 @@ export const injectFrame = query({
     const task = await ctx.db.get(args.task_id);
     if (!task || task.user_id !== auth.userId) return null;
     const conversation = task.originating_conversation_id ? await ctx.db.get(task.originating_conversation_id) : null;
-    return await triggerFrameFor(ctx, task, conversation);
+    return await claimedTriggerFrameFor(ctx, task, conversation);
   },
 });
 
@@ -991,6 +983,7 @@ export const claimTask = mutation({
     api_token: v.string(),
     task_id: v.id("agent_tasks"),
     daemon_id: v.string(),
+    delivery_protocol: v.optional(v.literal("claim-v1")),
   },
   handler: async (ctx, args) => {
     const auth = await verifyApiToken(ctx, args.api_token);
@@ -1001,7 +994,7 @@ export const claimTask = mutation({
     if (args.require_watch && !watchPrecheckDue(task)) return null;
     // The lease holder claiming again inside its first lease is retrying a claim whose answer it never got (a bad
     // link): the claim landed, so hand it the firing it holds, unchanged (ct-92447).
-    if (isUnansweredClaimRetry(task, args.daemon_id, Date.now())) return { ...task };
+    if (isUnansweredClaimRetry(task, args.daemon_id, Date.now())) return firingClaimReply(task);
     if (task.status !== "scheduled") return null;
     if (await cloudTriggerConversation(ctx, task)) return null;
     if (await roleTriggerHeld(ctx, task)) return null;
@@ -1015,32 +1008,64 @@ export const claimTask = mutation({
     }
 
     const now = Date.now();
-    const sourceFields = claimRunSourceFields(task);
-    const continues = triggerFiringContinues(task);
+    const claim = nextFiringClaim(task, args.daemon_id, now, LEASE_DURATION_MS, args.delivery_protocol);
+    const continues = triggerFiringContinues(firingClaimReply(task));
     // Through patchTask (scheduled → running are both armed statuses, so the
     // home's armed_trigger_kind is unchanged — but every lifecycle writer
     // routes through the one restamping chokepoint; see the exhaustive test).
     // The parked session uuid rides out on the claimed task (the daemon
     // resumes it) and clears on the row: a run is resumed once.
     await patchTask(ctx, task, {
-      status: "running",
-      lease_holder: args.daemon_id,
-      lease_expires_at: now + LEASE_DURATION_MS,
-      firing_claimed_at: now,
+      ...claim,
       parked_run_session_uuid: undefined,
       // A message belongs to the run its precheck woke; this firing's gate
       // writes its own (passTaskPrecheck), an ungated one carries none, and a
       // retry or resumed run keeps the one it was woken with.
-      ...(continues ? {} : { precheck_message: undefined }),
+      ...(continues ? {} : { precheck_message: undefined, precheck_delivery_pending: undefined }),
       // This run sees every pending event, including ones a previous run
       // missed, so none is still owed a run of its own.
       ...(task.pending_events?.some((e) => e.after_claim)
         ? { pending_events: task.pending_events!.map(({ after_claim: _late, ...e }) => e) }
         : {}),
-      ...sourceFields,
     });
 
-    return { ...task, status: "running" as const, ...(continues ? {} : { precheck_message: undefined }), ...sourceFields };
+    // The claim's own time names this firing when a stopping daemon hands it back.
+    return firingClaimReply({ ...task, ...claim, ...(continues ? {} : { precheck_message: undefined, precheck_delivery_pending: undefined }) });
+  },
+});
+
+// A daemon that is shutting down gives back the firings it claimed and never
+// started (their precheck was still going), so the next daemon claims them on
+// its first poll instead of after the lease. A restarted daemon keeps its
+// lease identity, so a request that arrives late must not take back a firing
+// the new one claimed since: `claimed_at` tells the two apart.
+export const handBackFirings = mutation({
+  args: {
+    api_token: v.string(),
+    daemon_id: v.string(),
+    firings: v.array(v.object({
+      task_id: v.id("agent_tasks"),
+      // Absent when the claim's answer never came.
+      claimed_at: v.optional(v.number()),
+    })),
+  },
+  handler: async (ctx, args) => {
+    const auth = await verifyApiToken(ctx, args.api_token);
+    if (!auth) throw new Error("Unauthorized");
+    const now = Date.now();
+    let returned = 0;
+    for (const { task_id, claimed_at } of args.firings) {
+      const task = await ctx.db.get(task_id);
+      if (!task || task.user_id !== auth.userId) continue;
+      if (task.status !== "running" || task.lease_holder !== args.daemon_id) continue;
+      if (claimed_at !== undefined && task.firing_claimed_at !== claimed_at) continue;
+      // One whose message is already in the session has run: it settles, and is not sent again.
+      if (await completeAcceptedInject(ctx, task, now)) continue;
+      if (await firingRunConversation(ctx, task)) continue;
+      await patchTask(ctx, task, lostFiringFields(task, now));
+      returned++;
+    }
+    return returned;
   },
 });
 
@@ -1181,6 +1206,7 @@ export const completeTaskRun = mutation({
     api_token: v.string(),
     task_id: v.id("agent_tasks"),
     daemon_id: v.optional(v.string()),
+    firing_generation: v.optional(v.number()),
     summary: v.optional(v.string()),
     conversation_id: v.optional(v.string()),
     // Claude session UUID of the spawned run (from `claude --session-id`). Stored
@@ -1202,7 +1228,7 @@ export const completeTaskRun = mutation({
 
     const task = await ctx.db.get(args.task_id);
     if (!task || task.user_id !== auth.userId) return false;
-    if (args.daemon_id && task.lease_holder !== args.daemon_id) return false;
+    if (!(await daemonCompletionAllowed(ctx, task, args))) return false;
 
     // Inject path: the daemon auto-completes the task on injection (without a
     // summary) so the lease doesn't expire and re-fire. The agent in the
@@ -1286,6 +1312,8 @@ export const failTaskRun = mutation({
     // Session UUID of the failed run, so a failure is still one click from the
     // transcript that shows what went wrong.
     run_session_uuid: v.optional(v.string()),
+    // The claim whose send failed; a report about an earlier one changes nothing.
+    firing_generation: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const auth = await verifyApiToken(ctx, args.api_token);
@@ -1294,6 +1322,9 @@ export const failTaskRun = mutation({
     const task = await ctx.db.get(args.task_id);
     if (!task || task.user_id !== auth.userId) return false;
     if (task.lease_holder !== args.daemon_id) return false;
+    if (args.firing_generation !== undefined && args.firing_generation !== task.firing_generation) return false;
+    // One whose message is already in the session has run, whatever its sender heard.
+    if (await completeAcceptedInject(ctx, task, Date.now())) return true;
 
     const maxRetries = task.max_retries ?? DEFAULT_MAX_RETRIES;
     const newRetryCount = task.retry_count + 1;
@@ -1344,7 +1375,7 @@ export const failTaskRun = mutation({
       // failures above stay quiet: the retry is still progress.
       if (spent.notice === "stopped" && task.originating_conversation_id) {
         const home = await ctx.db.get(task.originating_conversation_id);
-        if (home) await restoreToInbox(ctx, home);
+        if (home && !staysHiddenOnStall(home, false)) await restoreToInbox(ctx, home);
       }
       // A fresh run's death is its owner's to act on: the run is nested under
       // it and out of the inbox, so the owner is told, not the human.
@@ -1453,6 +1484,7 @@ export const passTaskPrecheck = mutation({
     await patchTask(ctx, task, {
       ...(args.precheck_state !== undefined && sameGate(task, args.command, args.precheck_mode) ? { precheck_state: args.precheck_state } : {}),
       precheck_message: args.message?.slice(0, TRIGGER_PRECHECK_MESSAGE_CHARS),
+      precheck_delivery_pending: !!task.originating_conversation_id && sameGate(task, args.command, args.precheck_mode),
     });
     return true;
   },
@@ -1588,10 +1620,12 @@ async function withResolvedRunConversations(
     if (!t.last_run_conversation_id) lookUp(pendingUuids, t.last_run_session_uuid);
     if (!t.created_by_conversation_id) lookUp(pendingUuids, t.created_by_session_uuid);
   }
+  // A trigger a teammate shares can name a session they keep private: its title is left out.
+  const links = linkReaderFor(ctx, userId);
   const titles = new Map<string, string>();
   await Promise.all(
     [...convIds].map(async (id) => {
-      const conv = await ctx.db.get(id);
+      const conv = await links.row("conversations", id);
       if (conv) titles.set(id, conv.title || "Untitled");
     })
   );
@@ -2197,14 +2231,15 @@ const RUNNING_SAFE_FIELDS: ReadonlySet<string> = new Set(["interval_ms", "preche
 // What a trigger runs and where are one account's (ct-96220): the precheck is
 // a shell command its daemon runs, the home and target are the sessions it
 // lands in, and the prompt, agent, checkout and permissions are what a run
-// starts with. Anyone who may manage a trigger still pauses, cancels, runs,
-// reschedules and retitles it; a person changing what it runs must be the
-// account rewriterOf names. The server's own rewrites of a role's routines
-// (a prompt brought up to date) are not a person's and pass.
+// starts with. The event it waits for is read as that account too: a channel,
+// mail or messages the editor may not see. Anyone who may manage a trigger
+// still pauses, cancels, runs, reschedules and retitles it; a person changing
+// what it runs must be the account rewriterOf names. The server's own rewrites
+// of a role's routines (a prompt brought up to date) are not a person's and pass.
 const RUN_FIELD_WORDS: Partial<Record<(typeof EDITABLE_FIELDS)[number], string>> = {
   watch: "watch priority", precheck: "precheck", precheck_mode: "precheck", originating_conversation_id: "the session it runs in", target_conversation_id: "the thread it posts to",
   prompt: "prompt", agent_type: "agent", model: "model", agent_definition: "agent definition", project_path: "checkout", mode: "permissions",
-  created_device_id: "machine",
+  created_device_id: "machine", event_filter: "event",
 };
 
 async function assertMayRewrite(ctx: TaskCtx, task: Doc<"agent_tasks">, changed: string[], userId: Id<"users">): Promise<void> {
@@ -2270,6 +2305,7 @@ export async function applyTaskUpdate(
   if (gate({ precheck: task.precheck, precheck_mode: task.precheck_mode, ...patch } as any) !== gate(task)) {
     patch.precheck_state = undefined;
     patch.precheck_message = undefined;
+    patch.precheck_delivery_pending = undefined;
   }
   if (args.role_focus !== undefined) patch.role_focus = args.role_focus.trim() || undefined;
   if (args.tune_why !== undefined) patch.tune_why = args.tune_why.trim() || undefined;
@@ -2323,6 +2359,11 @@ export async function applyTaskUpdate(
     } else if (args.schedule_type === "event") {
       if (!args.event_filter) throw new Error("event_filter required for event tasks");
       const project_path = args.project_path !== undefined ? args.project_path || undefined : task.project_path;
+      // The event is read as the trigger's account, so one its seat's new runner edits before its next claim is handed over first.
+      if (actor.person && task.originating_conversation_id && String(await roleTriggerRunnerOf(ctx, task)) === String(actor.userId)) {
+        await handRoleTriggersToRunner(ctx, task.originating_conversation_id);
+        task = { ...task, user_id: actor.userId };
+      }
       const event_filter = await storedEventFilter(ctx, task.user_id, project_path, args.event_filter);
       const project = task.project_id ? await ctx.db.get(task.project_id) : null;
       if (project) await requireProjectMayWatch(ctx, project, event_filter);
@@ -2362,7 +2403,8 @@ export async function applyTaskUpdate(
       JSON.stringify((patch as any)[k] ?? null) !== JSON.stringify((task as any)[k] ?? null)
   );
   if (changed.length === 0) return { ok: true, changed };
-  if (actor.person) await assertMayRewrite(ctx, task, changed, actor.userId);
+  // Leaving an event for a clock reads nothing, so it stays a reschedule.
+  if (actor.person) await assertMayRewrite(ctx, task, changed.filter((k) => k !== "event_filter" || edited.event_filter), actor.userId);
   // Any edit, the prompt included, is the hosted owner's (hostedOwnerRefusal),
   // on the anchors the routine has now and the ones this edit moves it to.
   const anchorRefusal = await hostedOwnerRefusal(ctx, actor.userId, [
@@ -2657,6 +2699,10 @@ export const reclaimStaleTasks = internalMutation({
     let reclaimed = 0;
     for (const task of runningTasks) {
       if (task.lease_expires_at && task.lease_expires_at < now) {
+        if (await completeAcceptedInject(ctx, task, now)) {
+          reclaimed++;
+          continue;
+        }
         // The device the trigger is bound to stopped beating (a laptop asleep, a machine offline): its daemon holds
         // the run and renews the lease when it wakes, and nothing else may serve the trigger. Wait for it; a re-fire
         // would duplicate the run on wake, and counting the lapse retired healthy triggers (ct-92447).
@@ -2676,14 +2722,7 @@ export const reclaimStaleTasks = internalMutation({
         // trigger (ct-92447: tr-4693 and tr-4820 retired while their prechecks ran fine).
         if (!runConv) {
           if (task.watch) dueWatches.push(task);
-          await patchTask(ctx, task, {
-            status: "scheduled",
-            // A lost watch claim still owes the original firing.
-            ...offCadence(task, task.watch ? task.run_at ?? now : now),
-            requested_run_source: task.last_run_source === "manual" ? "manual" : undefined,
-            lease_holder: undefined,
-            lease_expires_at: undefined,
-          });
+          await patchTask(ctx, task, lostFiringFields(task, now));
           reclaimed++;
           continue;
         }
@@ -2765,46 +2804,12 @@ export function isPromptDerivedTitle(title: string, prompt: string): boolean {
   return t.length === 0 || t === prompt.slice(0, 60).trim() || t === prompt.trim();
 }
 
-export function buildTaskSummaryPrompt(input: { prompt: string; scheduleLine: string }): string {
-  return `A user scheduled a recurring/automated agent task. Distill its instruction prompt so a dashboard row is readable at a glance.
-
-Title: 2-5 words naming what the task does. Short noun/verb phrase, like a git branch name but readable. No trailing period.
-Examples: "Growth blocker sweep", "CI health check", "PR comment triage"
-
-Subtitle: ONE plain-English sentence (max ~160 chars) saying what the agent does each run and what it escalates to a human, in ordinary words. Do NOT restate the timing/cadence (shown separately: ${input.scheduleLine}). Avoid jargon from the prompt that a reader outside the project can't parse — say the plain thing.
-
-Task instruction prompt:
-${input.prompt.slice(0, 4000)}
-
-Do not respond to the instruction itself. Output ONLY the JSON object, no markdown, no preamble:
-{"title": "...", "subtitle": "..."}`;
-}
-
-/** The summarizer's prompt for a hosted routine (hosted_home): what the
- *  person gets, said to them, in the words schedule_routine's summary uses
- *  (assistant/tools/codecast.ts), since Routines and the routine's page show
- *  it as the routine's description. The schedule is shown beside it, so it
- *  leaves the timing out. */
-export function buildRoutineSummaryPrompt(input: { prompt: string }): string {
-  return `A person asked their assistant to do something for them on a schedule. Below is the instruction the assistant follows each time it runs. Describe the routine to the person.
-
-Title: 2-4 everyday words naming the routine as the person would, like "Morning to-do review" or "Bin night reminder". No trailing period.
-
-Subtitle: ONE sentence (at most about 140 characters), said by the assistant to the person as a promise in their terms, like "I'll send you your open to-dos so you can plan the day." Speak to them as "you", never "the user". Leave out when it runs; that is shown separately. Never use the words task, escalate, prompt, agent, session or instruction.
-
-Instruction:
-${input.prompt.slice(0, 4000)}
-
-Do not respond to the instruction itself. Output ONLY the JSON object, no markdown, no preamble:
-{"title": "...", "subtitle": "..."}`;
-}
-
 export const setDisplaySummary = internalMutation({
   args: {
     task_id: v.id("agent_tasks"),
     display_title: v.optional(v.string()),
     display_summary: v.string(),
-    // The summary is written to the person (buildRoutineSummaryPrompt).
+    // The summary is written to the person (lib/triggerSummary).
     summary_for_person: v.optional(v.boolean()),
     // The prompt the summary was generated FROM — skip the patch if the task
     // was edited while the action was in flight (the edit reschedules its own
@@ -2868,8 +2873,7 @@ export const generateDisplaySummary = internalAction({
       // A hosted routine's summary is said to its person (Routines shows it
       // as the description); any other schedule's is a developer's gist.
       const reply = await callModel({
-        prompt: task.hosted_home ? buildRoutineSummaryPrompt({ prompt: task.prompt }) : buildTaskSummaryPrompt({ prompt: task.prompt, scheduleLine }),
-        max_tokens: 300,
+        ...triggerSummaryRequest({ prompt: task.prompt, scheduleLine, forPerson: task.hosted_home }),
         label: "Task summary Haiku",
         gate: { ctx, scope: { conversationId: task.conversation_id } },
       });
@@ -2906,7 +2910,7 @@ export const generateDisplaySummary = internalAction({
 // One-shot sweep for hosted routines whose description is not written to
 // their person: those armed before schedule_routine took a summary, whose
 // distilled gist reads as an internal note ("escalates if user wants...").
-// Each gets the person prompt (buildRoutineSummaryPrompt). Safe to re-run:
+// Each gets the person prompt (lib/triggerSummary). Safe to re-run:
 // a routine already summarized for its person is skipped.
 export const backfillHostedRoutineSummaries = internalMutation({
   args: {},

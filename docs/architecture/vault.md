@@ -115,7 +115,7 @@ One row per secret in `secrets`:
 | `touch_id` | revealing it, approving an Ask first read of it and turning either guard off take a passkey (see Passkeys); independent of `ask_first` |
 | `has_otp`, `version_count` | stored when the value is written, so metadata never decrypts: whether a login holds a 2FA seed, and how many previous values `secret_versions` keeps |
 | `value_updated_at` | when the value last changed (create, rotate, fill, refresh, restore): the version a sign-in's write-back names, always past the one it replaces, so two writes in one millisecond still differ. `updated_at` also moves on a metadata edit and is for display |
-| bookkeeping | `created_by`, `updated_by`, `updated_at`, `rotated_at`, `last_used_at`, `last_used_by_session`, `use_count`, `short_id` (`sec-N`); a request's first asker in `requested_by` and `requested_from_conversation`, every later asking session in `also_requested_from` |
+| bookkeeping | `created_by`, `updated_by`, `updated_at`, `rotated_at`, `short_id` (`sec-N`); a request's first asker in `requested_by` and `requested_from_conversation`, every later asking session in `also_requested_from` |
 
 `secret_events` is the audit trail (`SECRET_EVENT_KINDS` in
 `shared/contracts/secrets.ts`): created, updated, rotated, revealed (web),
@@ -128,7 +128,7 @@ feed, once per secret, user and value; a refetch of a value already sent
 records nothing, so the activity window keeps the approvals and reads). Events carry the secret's short id, so `events` still answers after a
 delete. The detail panel and `cast vault show` read it.
 
-Three more tables hang off a secret, and a delete removes all three:
+Four more tables hang off a secret, and a delete removes all four:
 
 - `secret_values`: every ciphertext the secret holds, current or kept (AES-GCM
   of the JSON payload), one row each. The secret row and its versions point at
@@ -143,6 +143,11 @@ Three more tables hang off a secret, and a delete removes all three:
   their values. A sign-in refresh keeps none.
 - `secret_approvals`: one row per secret and conversation, `pending`,
   `approved` or `denied`, with the decision that settles it.
+- `secret_uses`: how often agents read the secret, last when and from which
+  session, counted from the read events a few seconds after a read. It is apart
+  from the secret's row because every read loads that row, and a count written
+  there failed the reads beside it on write conflicts. A secret not read since
+  the counters moved still shows the ones on its own row.
 
 ### Entries a registry owns
 
@@ -294,17 +299,19 @@ named with its workspace and nothing is filed.
 A personal secret is its owner's alone. A team secret carries an optional
 `access` (`shared/contracts/secretAccess.ts`): a role for everyone in the
 team (`manage`, `use` or `none`) and grants of `use` or `manage` to groups
-(`team_groups`, `team_group_members`) and people. Absent means everyone in the
+(`team_groups`, `team_group_members`), people and the team's admins (`{ admins: true }`,
+whoever is one when it is judged). Absent means everyone in the
 team manages it, so a team that restricts nothing sees no change. A secret is
 **restricted** when the team's role is not `manage`.
 
-A person's role is the highest of the team's, their own grant and the grants
-of the groups they are in; there are no deny rules. `none` sees a locked row
+A person's role is the highest of the team's, their own grant, the grants
+of the groups they are in and, while they are an admin, the admins' grant; there are no deny rules. `none` sees a locked row
 (name, kind, short id, status `locked`, and who has access), never env, sites,
 note, fingerprint, guards, usage or request text. A requested row is never
 locked. `use` reads the value everywhere (reveal, `get`, `run`, `env`, `otp`,
 sign-in) and holds it in the redaction feed. `manage` adds rotate, fill,
-restore, edit, the guards, delete and access. Team admins hold no role by
+restore, edit, the guards, delete and access. Without an admins
+grant, team admins hold no role by
 being admins: they read any restricted secret's activity and can always change
 its access (the override), which takes a passkey, notifies its managers
 (of who gained or lost use or manage) and is recorded, so no secret is left unmanageable. The person who creates a
@@ -312,6 +319,27 @@ secret, and the one who fills a request, keep manage, and so does a manager
 changing access: a change that leaves them out keeps their Can manage. A
 manager steps down by setting their own grant to Can use, while someone else
 still manages it.
+
+**Admins only.** An admin switches a team's Vault to its admins alone in
+Settings > Vault access (`teams.vault_admins_only`, `vaultAccess.setAdminsOnly`,
+or `cast vault admins-only`, which only turns it on). Every secret open to the whole team narrows to
+`{ team: none, admins: manage }` in pages (`narrowToAdminsPage`), then
+settled as any narrowing is, so a value someone losing use held is marked
+exposed. Settling reads per person and per kept value, so it runs after every
+page has closed and in steps of its own (`settleLost`), and a large team cannot
+stop the secrets from closing. One `vault_closings` row per team records how far
+both got and the scheduled next step (`closeVault`); it goes when all is done.
+A step that failed or was canceled reads as stopped: Settings shows what is
+still open with Resume, which sends the switch's own value again. With no row,
+the same value again does nothing, so a secret an admin opened since stays open. Once closed, Settings
+keeps naming what the whole team can still use (`shared`). A secret already restricted keeps the people it names, one with `team: use` included: the whole team still reads it, and the review counts those apart (`adminsOnlyPreview`), and the open requests that keep a member who asked (`asked`). From then on a secret
+that names nobody lands the same way (`defaultAccessFor`, at create and at
+request); its author keeps manage, and a request's asker keeps use. Turning it
+off changes only what lands next. Becoming an admin or stopping is
+judged at once, and what follows (exposure, asks, approvals, the redaction
+version) is settled in pages (`settleMember`, then `settleMemberApprovals` for
+their approvals, which a secret can hold any number of), since a team can hold more
+secrets than one transaction may read.
 
 **The judge.** `lib/secretAccess.ts` `vaultAccessFor` reads the caller's
 memberships and groups once and answers a role per row, reading the team off
@@ -324,7 +352,13 @@ team's redaction version.
 changes its value, name, env, sites or access, or deletes it
 (`heldForPerson`); a token sets access only where a value first lands (create,
 a first request, fill: `--only` on a repeated request or a renewal is refused)
-and may switch a guard on. A widening goes through the
+and may switch a guard on. A team admin's token may also close what is still
+open: `cast vault restrict` (`setAccess` with a token) restricts a secret open to
+the whole team, always with the admins on Can manage, and `cast vault
+admins-only` turns that switch on, never off. Neither gives anyone a use they
+lacked, and an admin can undo either on the web, so an admin's agent can lock a
+Vault down without a person at the screen. A secret already restricted is refused
+to a token, narrowing included. A widening goes through the
 consequential confirm, takes a passkey on a secret with Passkey on, and is held in an
 agent-driven tab; a change that would leave nobody able to manage the secret
 is refused. A sign-in saved again from the person's own Chrome at their ask on
@@ -383,9 +417,13 @@ it, linked to its Vault detail.
 
 **Leaving.** `endMembership` removes the person's group rows in the team
 whether or not it holds a restricted secret yet; when it does, it removes their
-grants, asks (withdrawing their cards) and session gives on each, settles each
-as a narrowing, and tells the admins about any secret left without a manager.
-Rejoining revives nothing. A team being deleted skips all of it.
+grants on each in the same transaction (`leaveVault`), and a session give stands
+only under the membership it was made in (`giveStands`), so access stops at once
+and rejoining revives nothing. The rest runs a few secrets at a time
+(`settleLeave`), since a team can hold more than one transaction may read: their
+asks go (withdrawing their cards), their approvals and gives are deleted, each
+secret is settled as a narrowing, and the admins hear of any left without a
+manager. A team being deleted skips all of it.
 
 ## Surfaces
 
@@ -427,7 +465,7 @@ Rejoining revives nothing. A team being deleted skips all of it.
   finds the secrets naming them. The detail panel's Access section is shaped
   like a sharing dialog; a locked secret's panel shows who has it and Ask for
   access. The Add dialog restricts a new team secret to groups and people.
-  Settings > Vault groups lists each group's people and the secrets it opens;
+  Settings > Vault access holds the admins only switch and lists each group's people and the secrets it opens;
   admins edit it.
 - **Cmd+K.** A secret's name, env var, site or short id finds it in the
   palette (`components/secrets/PaletteSecrets.tsx`, `matchPaletteSecrets`):

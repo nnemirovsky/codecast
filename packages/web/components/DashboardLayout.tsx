@@ -90,11 +90,12 @@ import { FindBar } from "./FindBar";
 import { KeyboardShortcutsPanel, ShortcutTooltip } from "./KeyboardShortcutsHelp";
 import { AppLoader, SlowBootNote } from "./AppLoader";
 import { freshHomeLaunchPending, settleFreshHomeLaunch } from "../store/viewNav";
-import { useInboxStore, useTrackedStore, selectSessionRailOpen, selectSessionRailUserClosed, selectNavCollapsed, selectNavHidden, bucketProjectPath, ownCheckoutPath, projectAxisKeys, projectOfFromState, priorityRankOfFromState, resolveSimpleView, resolveInboxCompact, resolveVisualStyle, resolveInboxHome, isModernFocused, chipBucketFilters, chipProjectFilters, resolveInboxArrange } from "../store/inboxStore";
+import { useInboxStore, useTrackedStore, selectSessionRailOpen, selectSessionRailUserClosed, selectNavCollapsed, selectNavHidden, bucketProjectPath, filteredProjectPath, passesFilterTerms, ownCheckoutPath, projectAxisKeys, projectOfFromState, priorityRankOfFromState, resolveSimpleView, resolveInboxCompact, resolveVisualStyle, resolveInboxHome, isModernFocused, chipBucketFilters, chipProjectFilters, resolveInboxArrange } from "../store/inboxStore";
 import { newConversationAgentType } from "../lib/defaultAgent";
 import { ConnectToast } from "./simple/ConnectToast";
 import { pathOnMyMachines, savedDefaultProject } from "../lib/machinePicker";
 import { liveMachineRoster } from "../hooks/useSyncDevices";
+import { SessionDoneHost } from "./inbox/SessionActions";
 import { useShortcutAction, useShortcutContext, useGlobalShortcutActions, useShortcuts } from "../shortcuts";
 import { useFollowMode } from "../hooks/useFollowMode";
 import { usePrefetch } from "../hooks/usePrefetch";
@@ -113,9 +114,11 @@ import { ProfileSignInDialogHost } from "./ProfileSignInDialog";
 import { useChatToasts } from "../hooks/useChatToasts";
 import { ChatPrefetchFeeder } from "../hooks/useChatPrefetch";
 import { AddressedPrefetchFeeder } from "../hooks/useAddressedPrefetch";
+import { OverviewAheadFeeder } from "../hooks/useOverviewAhead";
 import { useSyncLineDecisionsEverywhere } from "../hooks/useSyncSessionDecisions";
 import { useSyncOpenDecisionDetails } from "../hooks/useSyncDecisionDetail";
-import { DecisionPagesFeeder, DecisionFramesPreload } from "./decisions/DecisionPagePrefetch";
+import { DecisionPagesFeeder, DecisionPagesPreload } from "./decisions/DecisionPagePrefetch";
+import { SessionPagesFeeder } from "../hooks/SessionPagesFeeder";
 import { useSyncCallsAhead } from "../hooks/useSyncCalls";
 import { useSyncPlanDetailsAhead } from "../hooks/useSyncPlans";
 import { useSyncDocs } from "../hooks/useSyncDocs";
@@ -180,9 +183,9 @@ const noop = () => {};
 // The session list, wherever the shell draws it (the rail, the right peek,
 // the phone drawer). It reads its own highlight pointers, so a session switch
 // re-renders the list, not the shell around it.
-const SessionRailList = memo(function SessionRailList({ pathname, onSessionSelect }: { pathname: string | null; onSessionSelect: (id: string) => void }) {
+const SessionRailList = memo(function SessionRailList({ pathname, onSessionSelect, collapsed }: { collapsed?: boolean; pathname: string | null; onSessionSelect: (id: string) => void }) {
   const activeSessionId = useInboxStore((st) => sessionListActiveIdOf(st, pathname));
-  return <SessionListPanel onSessionSelect={onSessionSelect} activeSessionId={activeSessionId} />;
+  return <SessionListPanel collapsed={collapsed} onSessionSelect={onSessionSelect} activeSessionId={activeSessionId} />;
 });
 
 // The shell's prop-less chrome, grouped into memo leaves: each part reads the
@@ -405,6 +408,7 @@ export function DashboardLayout(props: DashboardLayoutProps) {
     <DashboardNestCtx.Provider value={true}>
       <DashboardLayoutInner {...props} />
       <UndoTimelineHost />
+      <SessionDoneHost />
     </DashboardNestCtx.Provider>
   );
 }
@@ -499,8 +503,8 @@ function HostFeeders() {
   // live; a leaf of its own, so its wakes re-render nothing here.
   // Machine resource reports (one feeder per device): the pressure notice and /resources read them.
   // Installed apps: each one's page facts (version, relation, policy) handed to the desktop's main process, which has no sign-in.
-  // The work queue's places: every inbox card's "Queued · Nth" reads them.
-  return <><LiveRunsCheck /><PendingAgentFeatures /><MachineResourceFeeders /><SessionCardPullRequestsFeeder /><InstalledAppsFacts /><DecisionPagesFeeder /><CallsAheadFeeder /><PlanDetailsAheadFeeder /><WorkQueuePlacesFeeder /></>;
+  // The work queue's places: every inbox card's "Waiting to start · Nth" reads them.
+  return <><LiveRunsCheck /><PendingAgentFeatures /><MachineResourceFeeders /><SessionCardPullRequestsFeeder /><InstalledAppsFacts /><DecisionPagesFeeder /><SessionPagesFeeder /><CallsAheadFeeder /><PlanDetailsAheadFeeder /><WorkQueuePlacesFeeder /></>;
 }
 
 // A leaf, so each change of place re-renders nothing else.
@@ -539,7 +543,7 @@ const PlanDetailsAheadFeeder = memo(function PlanDetailsAheadFeeder() {
  *  do not replicate): open pull requests' diffs, the leading decisions' reports. */
 const WindowPrefetch = memo(function WindowPrefetch() {
   usePrefetchOpenPullRequestDetails();
-  return <DecisionFramesPreload />;
+  return <DecisionPagesPreload />;
 });
 
 /** The store's feeders and write wiring for one window. An embedded pane
@@ -574,7 +578,8 @@ export function DashboardSyncEffects({ windowEffects = !PANE_EMBED }: { windowEf
     <LocalDeviceProbe />
     {isSyncHost ? <HostFeeders /> : null}
     {isSyncHost ? <ChatPrefetchFeeder /> : null}
-    {isSyncHost ? <AddressedPrefetchFeeder /> : null}
+    <AddressedPrefetchFeeder />
+    {isSyncHost ? <OverviewAheadFeeder /> : null}
   </>;
 }
 
@@ -902,9 +907,7 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
     const store = useInboxStore.getState();
     // An exclude chip ("everything but X") expresses no project preference for
     // new sessions — only include mode constrains/seeds below.
-    const activeProjectFilter = store.projectFilterExclude ? null : store.activeProjectFilter;
-    // A label chip nulls activeProjectPath — derive the label's directory instead.
-    const activeProjectPath = store.projectFilterExclude ? null : store.activeProjectPath ?? bucketProjectPath(store);
+    const includedTerms = chipProjectFilters(store).filter((t) => !t.exclude);
     // Ctrl+N clones the selected session's project path (preserving its worktree /
     // subdirectory) — the session the user sees highlighted (sessionListActiveIdOf).
     // But a project-filter chip is an explicit "I'm working in this project": when
@@ -915,9 +918,10 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
     // Only a LIVE roster may veto a path: the persisted roster paints chips at
     // boot but a stale copy must not block a freshly cloned checkout.
     const seedable = (p: string | null | undefined) => pathOnMyMachines(liveMachineRoster(store), p);
-    // The project the person saved as their default outranks every guess below.
+    // One included project outranks the saved default, which outranks every guess below.
+    const filterPath = filteredProjectPath({ ...store, machineRoster: liveMachineRoster(store) });
     const saved = savedDefaultProject(store.clientState.ui, liveMachineRoster(store));
-    if (saved) return { path: saved, gitRoot: saved, agentType: store.currentConversation.agentType };
+    if (saved && !filterPath) return { path: saved, gitRoot: saved, agentType: store.currentConversation.agentType };
     const sessionListActiveId = sessionListActiveIdOf(store, pathname ?? null);
     const selected = sessionListActiveId
       ? (store.sessions[sessionListActiveId]
@@ -927,7 +931,7 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
       selected?.project_path &&
       seedable(selected.project_path) &&
       // Any key the session answers to on the chip axis: its folder, project, machine or Top N.
-      (!activeProjectFilter || projectAxisKeys(selected, projectOfFromState(store), priorityRankOfFromState(store)).includes(activeProjectFilter))
+      passesFilterTerms(includedTerms, projectAxisKeys(selected, projectOfFromState(store), priorityRankOfFromState(store)))
     ) {
       return {
         path: selected.project_path,
@@ -940,7 +944,7 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
     // URL directory filter or the last conversation's git root. Both name a
     // project; ownCheckoutPath turns a teammate's copy of it into ours.
     const mine = { sessions: store.sessions, recentProjects: store.recentProjects, machineRoster: liveMachineRoster(store) };
-    const chipPath = ownCheckoutPath(activeProjectPath, { ...mine, name: activeProjectFilter });
+    const chipPath = filterPath ?? ownCheckoutPath(store.projectFilterExclude ? null : bucketProjectPath(store), mine);
     if (chipPath) {
       return { path: chipPath, gitRoot: chipPath, agentType: ctx.agentType };
     }
@@ -995,6 +999,7 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
       deferCreate: true,
       reuse: true,
       landing: opts?.landing,
+      inheritFilter: { openedOn: path },
       // Source project + agent from the LIVE stub at create time (not these
       // closure values) so a project/agent switch in NewSessionView before the
       // first send sticks — same contract as the compose popup.
@@ -1335,7 +1340,7 @@ function DashboardLayoutInner({ children, hideSidebar }: DashboardLayoutProps) {
             {!isMobile && (
               <ErrorBoundary name="SessionList" level="panel">
                 <div className="w-full h-full border-l border-sol-border/30">
-                  <SessionRailList pathname={pathname ?? null} onSessionSelect={sessionListOnSelect} />
+                  <SessionRailList collapsed={!showSessionList} pathname={pathname ?? null} onSessionSelect={sessionListOnSelect} />
                 </div>
               </ErrorBoundary>
             )}

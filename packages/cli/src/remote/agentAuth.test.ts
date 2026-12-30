@@ -3,8 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  skippedLoginAdvice,
   AGENT_AUTH_SOURCES, AGENT_AUTH_WATCH_FILES, agentAuthHostKey, agentAuthPushGroups, describeHostLogins, HOST_LOGIN_NAMES, hostLoginSetting, agentAuthWatchDirs, assertNoLaptopPaths, bundleHash, codexAuthHealth,
-  collectAgentAuthBundle, describeBundle, filterProviderAuthMap, geminiAuthHealth, grokAuthHealth, mirrorEnvSkipReason,
+  antigravityAuthHealth, collectAgentAuthBundle, withoutOptInLogins, describeBundle, filterProviderAuthMap, geminiAuthHealth, grokAuthHealth, mirrorEnvSkipReason,
   parseClientVersion, planAgentAuthPush, readClaudeSettingsEnvForMirror, readInstalledClientVersions, trustOnlyBundle, type AgentAuthBundle,
 } from "./agentAuth";
 import { parseAgentAuthReceiverOutput, remoteHome, type RemoteHost } from "./session-move";
@@ -39,6 +40,15 @@ function write(rel: string, content: string | Buffer): void {
   fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(p, content);
 }
+
+test("skippedLoginAdvice: no new Codex sign-in for a login that only ran out", () => {
+  const expired = skippedLoginAdvice({ id: "codex", reason: "access token expired" });
+  expect(expired).toContain("Codex renews it the next time it runs on this machine");
+  expect(expired).not.toContain("codex login");
+  expect(skippedLoginAdvice({ id: "codex", reason: "logged-out stub" })).toBe("run codex login on this machine");
+  expect(skippedLoginAdvice({ id: "gh", reason: "access token expired" })).toBe("run gh login on this machine");
+  expect(skippedLoginAdvice({ id: "pi", reason: "cannot be read" })).toBeNull();
+});
 
 describe("codexAuthHealth — the live-JWT gate", () => {
   test("a live access token ships, with last_refresh for the host-fresher rule", () => {
@@ -258,6 +268,31 @@ describe("collectAgentAuthBundle — a fake HOME", () => {
     expect(paths({ off: [] })).toEqual(every);
   });
 
+  test("antigravity travels only where it was turned on, as the token and the two empty files agy needs beside it", () => {
+    const login = (access: string, refresh = "r") => write(".gemini/antigravity-cli/antigravity-oauth-token-unified", JSON.stringify({ token: { access_token: access, refresh_token: refresh }, auth_method: "consumer", unified: true }));
+    login("a");
+    const collect = (logins?: Parameters<typeof collectAgentAuthBundle>[0]["logins"]) => collectAgentAuthBundle({ home, env: {}, now: NOW, userId: "u", deviceId: "d", logins }).bundle;
+    const sent = (logins?: Parameters<typeof collectAgentAuthBundle>[0]["logins"]) => collect(logins).files.filter((f) => f.path.includes("antigravity")).map((f) => [f.path, f.content === ""]);
+    const whole = [["~/.gemini/antigravity-cli/antigravity-oauth-token-unified", false], ["~/.gemini/antigravity-unified-session", true], ["~/.gemini/antigravity-cli/antigravity-oauth-token-unified-session", true]];
+    for (const logins of [undefined, { off: [] }, { off: ["aws"] }, { only: ["codex"] }]) {
+      expect(sent(logins)).toEqual([]);
+      expect(collect(logins).absent.filter((p) => p.includes("antigravity"))).toEqual([]);
+    }
+    const on = { off: ["aws"], also: ["antigravity"] };
+    expect(sent(on)).toEqual(whole);
+    expect(sent({ only: ["antigravity"] })).toEqual(whole);
+    expect(sent(withoutOptInLogins(on))).toEqual([]);
+    expect(sent(withoutOptInLogins({ only: ["codex", "antigravity"] }))).toEqual([]);
+    expect(describeBundle(collect({ only: ["antigravity"] }))).toBe("antigravity");
+    // agy refreshes the access token every hour: only a new sign-in is a change worth a push.
+    const before = bundleHash(collect(on));
+    login("b");
+    expect(bundleHash(collect(on))).toBe(before);
+    login("b", "r2");
+    expect(bundleHash(collect(on))).not.toBe(before);
+    expect(antigravityAuthHealth(JSON.stringify({ token: { access_token: "a" } })).reason).toBe("no refresh token");
+    expect(antigravityAuthHealth("{}").reason).toBe("malformed");
+  });
   test("google_accounts.json rides along only with live gemini creds", () => {
     write(".gemini/oauth_creds.json", JSON.stringify({ refresh_token: "r", expiry_date: 1 }));
     write(".gemini/google_accounts.json", "{}");
@@ -357,8 +392,8 @@ describe("watch set", () => {
     expect(dirs).toContain("/Users/a/.pi/agent");
     expect(dirs).toContain("/Users/a/xdg/opencode");
     expect(dirs).toContain("/Users/a/.claude");
-    expect([...AGENT_AUTH_WATCH_FILES].sort()).toEqual(["auth.json", "google_accounts.json", "oauth_creds.json", "settings.json"]);
-    expect(AGENT_AUTH_SOURCES.map((s) => s.id)).toEqual(["codex", "grok", "gemini", "gemini-accounts", "opencode", "pi"]);
+    expect([...AGENT_AUTH_WATCH_FILES].sort()).toEqual(["antigravity-oauth-token-unified", "auth.json", "google_accounts.json", "oauth_creds.json", "settings.json"]);
+    expect(AGENT_AUTH_SOURCES.map((s) => s.id)).toEqual(["codex", "grok", "gemini", "gemini-accounts", "antigravity", "antigravity-session-1", "antigravity-session-2", "opencode", "pi"]);
   });
 });
 
@@ -407,6 +442,29 @@ describe("host login settings (#99)", () => {
     expect(() => hostLoginSetting(undefined, { off: "aws,awss" })).toThrow("unknown login awss");
     expect(HOST_LOGIN_NAMES).toEqual(expect.arrayContaining(["aws", "kube", "pgpass", "netrc", "git-credentials", "gh", "codex", "gcloud"]));
     expect(HOST_LOGIN_NAMES).not.toContain("aws-credentials");
+  });
+
+  test("an opt-in login is turned on by name alone, and no other option turns it on or loses it", () => {
+    const on = { off: ["aws"], also: ["antigravity"] };
+    expect(hostLoginSetting(undefined, { on: "antigravity" })).toEqual({ off: [], also: ["antigravity"] });
+    expect(hostLoginSetting({ off: ["aws"] }, { on: "antigravity" })).toEqual(on);
+    expect(hostLoginSetting({ only: ["gh"] }, { on: "antigravity" })).toEqual({ only: ["gh", "antigravity"] });
+    expect(hostLoginSetting({ off: ["aws"] }, { all: true })).toEqual({ off: [] });
+    expect(hostLoginSetting(on, { all: true })).toEqual({ off: [], also: ["antigravity"] });
+    expect(hostLoginSetting(on, { on: "aws" })).toEqual({ off: [], also: ["antigravity"] });
+    expect(hostLoginSetting(on, { off: "kube" })).toEqual({ off: ["kube"], also: ["antigravity"] });
+    expect(hostLoginSetting(on, { off: "aws,antigravity" })).toEqual({ off: ["aws"] });
+    expect(hostLoginSetting(on, { only: "gh" })).toEqual({ only: ["gh"] });
+    // Turned on and off again, a new host's narrow setting and an only list are what they were.
+    const aws = { profiles: ["p"], set_at: 1 };
+    for (const start of [{ off: ["aws", "kube", "pgpass", "netrc", "git-credentials"] }, { off: ["kube"], aws }, { only: ["gh"] }, { only: [] }]) {
+      const turnedOn = hostLoginSetting(start, { on: "antigravity" });
+      expect(turnedOn).not.toEqual(start);
+      expect(hostLoginSetting(turnedOn, { off: "antigravity" })).toEqual(start);
+      expect(hostLoginSetting(start, { off: "antigravity" })).toBe(start);
+    }
+    expect(hostLoginSetting(undefined, { off: "antigravity" })).toBeUndefined();
+    expect(describeHostLogins(on)).toBe("all but aws, plus antigravity");
   });
 
   test("describeHostLogins: the ls line", () => {

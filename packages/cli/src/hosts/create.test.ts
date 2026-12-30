@@ -11,13 +11,21 @@ const options: CreateHostOptions = { name: "dev", key: "~/.ssh/dev.pem", keyName
 describe("remote machine launch", () => {
   test("Linux launches one machine with IMDSv2, stop on shutdown, and a repeatable request token", () => {
     const plan = createHostPlan("linux", options);
-    expect(plan.type).toBe("t3.large");
+    expect(plan.type).toBe("t3.2xlarge");
+    expect(() => createHostPlan("linux", { ...options, type: "t3.large" })).toThrow("cloud hosts get at least 32 GB");
     expect(plan.args).toContain("HttpTokens=required,HttpEndpoint=enabled");
     expect(plan.args).toContain("--associate-public-ip-address");
     expect(JSON.parse(plan.args[plan.args.indexOf("--tag-specifications") + 1]!)[0].Tags).toContainEqual({ Key: "codecast-launch-token", Value: plan.clientToken });
     expect(plan.args[plan.args.indexOf("--count") + 1]).toBe("1");
     expect(plan.args.at(-1)).toBe(createHostPlan("linux", options).args.at(-1));
     expect(plan.args.at(-1)).not.toBe(createHostPlan("linux", { ...options, name: "other" }).args.at(-1));
+  });
+  test("custom Linux launches require verified memory at or above the floor", () => {
+    const launch = (type: string, memoryGb?: number) => createHostPlan("linux", { ...options, type }, memoryGb);
+    expect(() => launch("m5.large")).toThrow("verify");
+    expect(() => launch("m5.large", 8)).toThrow("at least 32 GB");
+    expect(() => launch("m5.large", NaN)).toThrow("verify");
+    expect(launch("m5.2xlarge", 32).type).toBe("m5.2xlarge");
   });
   test("Mac requires an explicitly allocated host and names the continuing cost", () => {
     expect(() => createHostPlan("mac", options)).toThrow("--dedicated-host");

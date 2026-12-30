@@ -48,6 +48,8 @@ export interface RunListRow {
   gate_decision_short_id?: string;
   gate_decision_status?: string;
   gate_answer?: string;
+  /** The session whose change the run carries. */
+  subject_conversation_id?: string;
   node_statuses?: RunNode[];
   created_at: number;
   updated_at: number;
@@ -268,15 +270,31 @@ export async function showRun(deps: PublishDeps, ref: string, options: { session
   else if (run.status === "running" || run.status === "paused" || run.status === "pending") console.log(fmt.muted(`\n  stop it: cast workflow cancel ${ref} --reason "<why>"`));
 }
 
+/** Why session `me` (its short id) may not cancel a change's run, or null: only the session whose change it carries may,
+ *  and a person. On 2026-12-29 one session keeping a queue of its own had cancelled 22 runs of other sessions' changes,
+ *  each of which began again from nothing. */
+export function cancelRefusal(run: Pick<RunListRow, "workflow_slug" | "workflow_name" | "subject_conversation_id">, me: string | null): string | null {
+  const owner = run.subject_conversation_id;
+  if (!me || !owner || (run.workflow_slug ?? run.workflow_name) !== "change" || owner.startsWith(me)) return null;
+  return `this run carries session ${owner.slice(0, 7)}'s change, so only that session or a person may cancel it (a person: from the run's page). Changes go out on their own; there is no queue to keep.`;
+}
+
 /** `cast workflow cancel <run>`. */
-export async function cancelRun(deps: PublishDeps, ref: string, options: { json?: boolean; reason?: string }): Promise<void> {
+export async function cancelRun(deps: PublishDeps, ref: string, options: { json?: boolean; reason?: string; then?: string }): Promise<void> {
+  if (options.then && options.then !== "requeue" && options.then !== "replaced") fail(`--then takes requeue or replaced, not "${options.then}"`);
+  if (options.then === "replaced" && !options.reason?.trim()) fail("--then replaced needs --reason naming the change that carries it");
   const run = await runByRef(deps, ref).catch((e: Error) => fail(e.message));
   if (!run) fail(`${ref} has no run`);
   if (run.status === "completed" || run.status === "failed") fail(`${ref}'s run already ended (${run.status}); nothing to cancel`);
   // The run's stop names this session and the reason, so who cancelled what and why reads from the run (ct-114124).
   // A backend from before that refuses the two fields: the stop is asked again without them.
   const from = deps.detectCurrentSessionId() ?? undefined;
-  const body = { run_id: run._id, ...(from ? { from_session: from } : {}), ...(options.reason?.trim() ? { reason: options.reason.trim() } : {}) };
+  const me = from && run.subject_conversation_id
+    ? await apiPost(deps, "/cli/sessions/state/get", { session: from, if_exists: true }, { read: true, exitOnError: false }).then((r) => r?.short_id ?? null, () => null)
+    : null;
+  const refused = cancelRefusal(run, me);
+  if (refused) fail(refused);
+  const body = { run_id: run._id, ...(from ? { from_session: from } : {}), ...(options.reason?.trim() ? { reason: options.reason.trim() } : {}), ...(options.then ? { then: options.then } : {}) };
   const cancel = (b: Record<string, unknown>) => apiPost(deps, "/cli/workflow-runs/cancel", b, { exitOnError: false });
   const result = await cancel(body)
     .catch((e: unknown) => (isOlderBackendRefusal(e) ? cancel({ run_id: run._id }) : Promise.reject(e))).catch((e: Error) =>

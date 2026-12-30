@@ -3,6 +3,10 @@ import { internal } from "./_generated/api";
 
 const crons = cronJobs();
 
+// Start and recover the one-time page-reference fill after deployment, without waiting for a list lookup.
+// Once complete this reads one marker and stops; an active fill already owns its single continuation.
+crons.interval("prepare decision page references", { minutes: 5 }, internal.pagesShown.ensureIndex, {});
+
 // Temporary sessions: expire the idle ones, delete those a day past expiry (sessionDelete.sweepTemporary).
 crons.interval("temporary session sweep", { minutes: 5 }, internal.sessionDelete.sweepTemporary, {});
 
@@ -60,6 +64,8 @@ crons.interval("close quiet problems under a live flow bar", { hours: 6 }, inter
 // A card every queue hides while its run still waits on it, or one still pending on a done or dropped task, tells the
 // session that can act on it, once per card and reason (hiddenCards.ts).
 crons.interval("tell sessions their card is hidden or its task closed", { minutes: 15 }, (internal as any).hiddenCards.tellHiddenCards, {});
+// A card a role heard and cannot answer, past its window and in nobody's queue, goes to its people (handUpStranded).
+crons.interval("hand up cards no role can answer", { hours: 1 }, (internal as any).sessionDecisions.handUpStranded, {});
 
 crons.interval("summarize long assistant conversations", { minutes: 10 }, internal.assistant.longHistory.compress, {});
 
@@ -75,8 +81,8 @@ crons.interval(
   // The only reader of a pull request's conversation comments. A batch stays small because a stored delivery can be
   // large, so a backlog is worked off by running often.
   { seconds: 15 },
-  internal.githubWebhooks.processCommentWebhooks,
-  { limit: 50 }
+  internal.lateWebhooks.comments,
+  {}
 );
 
 // Fit the tokens-per-percent rate against the slot that just closed. Runs on
@@ -506,6 +512,10 @@ crons.interval(
 // start switch is on (learning-loop.md LL5, caps.line_on on the role that leads
 // it), within its slots. Always registered; a line that is off starts nothing.
 crons.interval("start the line for scoped tasks", { minutes: 2 }, (internal as any).orgLine.sweep, {});
+// Runs left on a machine that is gone (goneMachines.ts): ended, one an hour.
+crons.interval("end runs whose machine is gone", { hours: 1 }, (internal as any).goneMachines.sweep, {});
+// Runs no runner claimed that waited over a day to resume (orgLineResumes.ts): one an hour.
+crons.interval("resume old unclaimed runs", { hours: 1 }, (internal as any).orgLineResumes.resumeOld, {});
 
 // The deploy stage's role trigger (deploys.md DP4): a role holding a deploy
 // grant asks for a deploy of its project's waiting fixes, within the grant's
@@ -520,8 +530,13 @@ crons.interval("codecast's deploy queue: send what waits once nothing is going o
 crons.interval("deploy sends no daemon picked up: move them to a standby machine or cut them on GitHub", { minutes: 2 }, (internal as any).deploySenders.sweepUnclaimedSends, {});
 crons.interval("production pauses: lift what a green commit ended, remind who lifts the rest", { minutes: 5 }, (internal as any).deployRollback.sweep, {});
 
+// A change sent to ship whose run stopped stays owed: restarted, asked of its session, or handed to a new one (owedChanges.ts).
+crons.interval("changes sent to ship that stopped: move each to its next step", { minutes: 2 }, (internal as any).owedChanges.sweep, {});
+
 // CI statuses GitHub has not taken yet are posted again (ciStatus.ts), and how late scheduled jobs start is measured (jobLag.ts).
 crons.interval("post CI statuses GitHub has not taken", { minutes: 2 }, internal.ciStatus.repostDue, {});
+// GitHub deliveries whose own scheduled job has not started after two minutes (lateWebhooks.ts).
+crons.interval("work off late GitHub deliveries", { minutes: 2 }, internal.lateWebhooks.sweep, {});
 crons.interval("measure how late scheduled jobs start", { minutes: 2 }, internal.jobLag.sample, {});
 
 // Promotions a source's hourly cap held back (ingest.promoteDue): filed as the
@@ -729,6 +744,9 @@ crons.interval("resume stalled data deletions", { minutes: 15 }, internal.regula
 
 // Dashboards with a refresh schedule read their queries while nobody has them open, so KPI alerts can fire (dataQueries.ts).
 crons.interval("refresh scheduled dashboards", { minutes: 10 }, internal.dataQueries.runSchedules, {});
+
+// Sessions waiting on their person with no word on what for (settleCatchUp.ts).
+crons.interval("judge settled sessions the live check missed", { minutes: 15 }, internal.settleCatchUp.run, {});
 
 // Replays texts the Linq webhook missed (channels/linqInbound.reconcile); the cursor holds on any error.
 crons.interval("reconcile linq line", { minutes: 10 }, internal.channels.linqInbound.reconcile, {});

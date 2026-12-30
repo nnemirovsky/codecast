@@ -1,4 +1,5 @@
 import { forgetNarrative } from "./lib/sessionNarrativeTrigger";
+import { limitLeft } from "./lib/modelRoom";
 import { normalizeRemoteAddress } from "@codecast/shared/contracts/remoteUrl";
 import { authoredSessionsPage, startedByAnother } from "./lib/sharingRules";
 import { currentMembershipVisibility } from "./teamVisibility";
@@ -34,7 +35,7 @@ import { isStaff } from "./lib/staff";
 import { recordAuthorityEvent } from "./lib/authorityEvents";
 import { verifyApiToken } from "./apiTokens";
 import { shareImpactKey } from "@codecast/shared/team";
-import { commandAnswer, commandMasksFor, findSessionCommandByRequest, reissueMissedKills, resumeConversationSession } from "./daemonCommandUtils";
+import { BLANKED_WHEN_CLOSED, blankBrowseRow, checkBrowseRequest, commandAnswer, commandMasksFor, dropBrowseAnswer, ensureBrowseRowBlanked, findSessionCommandByRequest, reissueMissedKills, resumeConversationSession, withoutFolderNames } from "./daemonCommandUtils";
 import { repositoryOfCheckout } from "./lib/checkoutRepository";
 export { repositoryOfCheckout };
 import { PRIVATE_LOCK, resolveTeamForPath, resolveCreationPrivacy, getProfileVisibilityPredicate, isTeamMember, profilePublicSessionVisible, conversationRepository, matchDirectoryMapping, type DirectoryMapping } from "./privacy";
@@ -65,10 +66,10 @@ import { readLocalViewRevision } from "./localFirstCommands";
 import { daemonLastSeenStale } from "./lib/daemonLiveness";
 import { linkTeamHostBeat } from "./lib/teamHostBeat";
 import { dropLateExportAnswer } from "./lib/folderExportLate";
-import { scheduleRecoveryOnNewAccount, scheduleSwitchAhead } from "./lib/hostRecovery";
+import { resumeRecovery, scheduleRecoveryOnNewAccount, scheduleSwitchAhead } from "./lib/hostRecovery";
 import { ensurePersonalShares } from "./lib/personalShares";
 import { beatDeviceAccountNames } from "./lib/deviceAccountNames";
-import { releaseDeadParentChildrenLater } from "./lib/deadParentRelease";
+import { keepIdOffTemporaryList, releaseDeadParentChildrenLater } from "./lib/deadParentRelease";
 import { provisionalTitle } from "./lib/provisionalTitle";
 import { daemonHeartbeatArgs, deviceBeatChanged } from "./lib/deviceBeat";
 import { normalizeUsername } from "./lib/username";
@@ -593,6 +594,7 @@ export const daemonHeartbeat = mutation({
         ...(args.provider_key_pubkey !== undefined ? { provider_key_pubkey: args.provider_key_pubkey } : {}),
         ...(args.managed_provider_ids !== undefined ? { managed_provider_ids: args.managed_provider_ids } : {}),
         ...(args.cloud_agent_blocks !== undefined ? { cloud_agent_blocks: args.cloud_agent_blocks.length ? args.cloud_agent_blocks : undefined } : {}),
+        ...(args.agent_clis !== undefined ? { agent_clis: args.agent_clis } : {}),
         ...(args.settings !== undefined ? { settings: args.settings } : {}),
         cli_version: args.version,
         ...(args.update_available !== undefined ? { update_available: args.update_available || undefined } : {}),
@@ -650,6 +652,7 @@ export const daemonHeartbeat = mutation({
       const switchAheadAt = await scheduleSwitchAhead(ctx, auth.userId, { deviceId: args.device_id, local: localDevice, ccAccounts: args.cc_accounts, previous: existingDevice?.cc_accounts, seenStale, bookedAt: existingDevice?.switch_ahead_at, now });
       // Only a beat whose meters changed books one, and that beat wrote the row already.
       if (switchAheadAt !== undefined && existingDevice) await ctx.db.patch(existingDevice._id, { switch_ahead_at: switchAheadAt });
+      if (existingDevice) await resumeRecovery(ctx, auth.userId, existingDevice, now);
       await scheduleRecoveryOnNewAccount(ctx, auth.userId, { ccAccounts: args.cc_accounts, previous: existingDevice?.cc_accounts });
       await beatDeviceAccountNames(ctx, auth.userId, args.device_id, { cc_accounts: args.cc_accounts ?? existingDevice?.cc_accounts, codex_accounts: args.codex_accounts ?? existingDevice?.codex_accounts }, existingDevice, now);
       await ensurePersonalShares(ctx, auth.userId, args.device_id, args.cc_accounts ?? existingDevice?.cc_accounts, existingDevice?.cc_accounts, existingDevice?.last_seen, now);
@@ -683,7 +686,8 @@ export const daemonHeartbeat = mutation({
         error: "expired_ttl",
         // Never leave an unconsumed encrypted key ciphertext lying in the row
         // (pl-207) — even expired, it's decryptable with the device's key file.
-        ...(stale.command === "set_provider_key" ? { args: undefined } : {}),
+        // A folder listing's typed path goes the same way (daemonCommandUtils.ts).
+        ...(BLANKED_WHEN_CLOSED.has(stale.command) ? { args: undefined } : {}),
       });
     }
 
@@ -861,7 +865,7 @@ async function stampStarted(ctx: any, commandArgs: string | undefined, result: s
   const conv = id ? await ctx.db.get(id) : null;
   if (!conv) return;
   if (started.cc_account_left && conv.cc_account === started.cc_account_left) {
-    await ctx.db.patch(conv._id, { cc_account: undefined, cc_account_auto: undefined });
+    await ctx.db.patch(conv._id, { cc_account: undefined, cc_account_auto: undefined, ...limitLeft(conv) });
   }
   if (!started.worktree_path || conv.worktree_path === started.worktree_path) return;
   await ctx.db.patch(conv._id, {
@@ -891,6 +895,7 @@ export const reportCommandResult = mutation({
       return { error: "Command not found" };
     }
     if (await dropLateExportAnswer(ctx, command, args.result)) return { success: true };
+    if (await dropBrowseAnswer(ctx, command, args.result, Date.now())) return { success: true };
     await ctx.db.patch(args.command_id, {
       executed_at: Date.now(),
       result: args.result,
@@ -902,8 +907,8 @@ export const reportCommandResult = mutation({
       // applied it; the ciphertext has no further use.
       ...(command.command === "set_provider_key" ? { args: undefined } : {}),
     });
-    if (command.command === "start_session" && !args.error) await stampStarted(ctx, command.args, args.result);
-    if (command.command === "resume_session" && !args.error) await settleLateResume(ctx, command);
+    if (command.command === "start_session") await (args.error ? ctx.runMutation(internal.workerSettle.startRefused, { start_args: command.args, error: args.error }) : stampStarted(ctx, command.args, args.result));
+    if (command.command === "resume_session") await settleLateResume(ctx, command, undefined, args.error);
     await noteStopDone(ctx, command, args);
     // A `cast decide --run` the machine could not take fails its card and tells the session.
     if (command.command === "run_cast" && args.error) {
@@ -1016,6 +1021,34 @@ export const requestTerminalEndpoints = mutation({
   },
 });
 
+// The new-session picker listing the folders of another of the viewer's machines (shared/contracts/browseFolders.ts).
+// Only their own, live machine, and only a read: the daemon answers directory names. The viewer reads the answer with
+// getCommandResult. The row's args and answer are blanked BROWSE_ROW_TTL_MS after it was asked, answered or not.
+export const requestBrowseFolders = mutation({
+  args: {
+    device_id: v.string(),
+    op: v.union(v.literal("dirs"), v.literal("find")),
+    folder: v.optional(v.string()),
+    hidden: v.optional(v.boolean()),
+    q: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) throw new Error("Not authenticated");
+    const now = Date.now();
+    const { device_id, ...request } = args;
+    const { args: argsJson } = await checkBrowseRequest(ctx, userId, device_id, request, now, DEVICE_ONLINE_MS);
+    const commandId = await ctx.db.insert("daemon_commands", { user_id: userId, command: "browse_folders" as const, args: argsJson, created_at: now, target_device_id: device_id });
+    await ensureBrowseRowBlanked(ctx, internal.users.blankBrowseFolders, commandId);
+    return { command_id: commandId };
+  },
+});
+
+export const blankBrowseFolders = internalMutation({
+  args: { command_id: v.id("daemon_commands") },
+  handler: async (ctx, args) => { await blankBrowseRow(ctx, args.command_id, Date.now()); },
+});
+
 export const sendDaemonCommandToAll = mutation({
   args: {
     command: v.union(
@@ -1077,6 +1110,8 @@ export const resumeSession = mutation({
     conversation_id: v.id("conversations"),
     /** A failed cloud park over the context cap: the files to leave out on the retry. */
     leave_out: v.optional(v.array(v.string())),
+    /** A failed cloud park whose host was full: the cloud host picked instead. */
+    device_id: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const authUserId = await getAuthUserId(ctx);
@@ -1086,7 +1121,7 @@ export const resumeSession = mutation({
     // Runner or second-party owner, runner-addressed command — the same core
     // as the dispatch resume handler, so an owned (Mr-Bot-run) session resumes
     // from the owner's inbox exactly like their own.
-    return await resumeConversationSession(ctx, authUserId, args.conversation_id, { leaveOut: args.leave_out });
+    return await resumeConversationSession(ctx, authUserId, args.conversation_id, { leaveOut: args.leave_out, deviceId: args.device_id });
   },
 });
 
@@ -1149,9 +1184,7 @@ export const getPendingCommands = query({
           .withIndex("by_user_pending", (q) => q.eq("user_id", args.user_id!))
       : ctx.db.query("daemon_commands");
 
-    const commands = await query.order("desc").take(100);
-
-    return commands;
+    return (await query.order("desc").take(100)).map(withoutFolderNames);
   },
 });
 
@@ -2922,6 +2955,7 @@ async function deleteConversationsForPathInternal(
   }
 
   await releaseDeadParentChildrenLater(ctx, conv);
+  await keepIdOffTemporaryList(ctx, conv);
   await ctx.db.delete(conv._id);
   const nextConv = await findNextConversationForPath(ctx, userId, pathPrefix);
   return { conversationsDeleted: 1, messagesDeleted: msgs.length, hasMore: !!nextConv };

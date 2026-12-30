@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { inlineForeignText } from "@codecast/shared/contracts";
 import { internalMutation, internalQuery, internalAction, mutation, query, type ActionCtx } from "./functions";
 import { internal } from "./_generated/api";
 import { Doc, Id } from "./_generated/dataModel";
@@ -16,6 +17,8 @@ import { isLinked, shepherdOwner } from "./lib/prWakeAuthor";
 import { holdsUnread } from "./lib/prWakeUnread";
 import { MAX_WAKE_RETRIES, SHEPHERD_MAX_RUNTIME_MS, chainLive, newChainMark, wakeRetryDelay } from "./lib/prWakeRetry";
 import { syncPullRequestSessions } from "./lib/prSessions";
+import { checksOnHead } from "./lib/checkEntries";
+import { checksHeardOf, headNews, knownSince, noteNews, pullNews } from "./lib/githubNews";
 import { GITHUB_API_BASE, fetchMergeState, type MergeStateResult } from "./prMergeState";
 import { sweepBaseValidator, type SweepBase } from "./lib/baseSweep";
 import { getPullRequest, moveRowPartFields, splitPrPatch, withPrParts } from "./lib/prParts";
@@ -76,6 +79,12 @@ export async function patchPullRequest(
 
   const patch: Record<string, any> = { ...updates };
   const merged: any = { ...before, ...patch };
+  // Whatever brings another head (a push, an edit, a read from GitHub), the checks follow it here and nowhere else.
+  const head = patch.head_sha ?? before.head_sha;
+  // Checks are written to a pull request only at their commit, and statuses while it is open: the rest were kept by commit.
+  if (head && (head !== before.head_sha || (patch.state === "open" && before.state !== "open"))) {
+    patch.checks = merged.checks = checksOnHead(before as any, head, await checksHeardOf(ctx, before.repository, head));
+  }
   if ("checks" in patch) {
     merged.checks_state = foldChecksState(merged.checks);
     patch.checks_state = merged.checks_state;
@@ -218,7 +227,7 @@ export async function ensureShepherdTask(ctx: Ctx, pr: PR): Promise<Id<"agent_ta
   if (!conversation) return null;
 
   const { id } = await insertTask(ctx as any, conversation.user_id, {
-    title: `Shepherd PR #${pr.number}`,
+    title: `Shepherd ${inlineForeignText(pr.title) || "a pull request"}`,
     prompt: buildWakePrompt({ pr: await withPrParts(ctx, pr, ["merge", "checks"]), reason: "bound" }),
     originating_conversation_id: String(pr.shepherd_conversation_id),
     project_path: conversation.project_path,
@@ -547,10 +556,23 @@ export const applyMergeState = internalMutation({
     requested_reviewers: v.optional(v.array(v.string())),
     behind_by: v.optional(v.number()),
     state: v.optional(v.string()),
+    // GitHub's time on what was read, and when it was asked. Optional: a read begun before this deploy sends none.
+    said_at: v.optional(v.number()),
+    read_at: v.optional(v.number()),
   },
   handler: async (ctx, args): Promise<{ retry: boolean }> => {
     const before = await ctx.db.get(args.pr_id);
     if (!before) return { retry: false };
+
+    // GitHub can answer with how things stood before a delivery we have worked off already, and two reads can be written in
+    // the other order than they were asked. Such a read is neither written nor told: after a delivery GitHub is asked
+    // again, and a later read has written all that this one would.
+    const read_at = args.read_at ?? Date.now();
+    const said_at = args.said_at ?? read_at;
+    if (await knownSince(ctx, pullNews(before.github_pr_id), said_at, read_at)) return { retry: true };
+    if (await knownSince(ctx, headNews(before.github_pr_id), said_at, read_at)) return { retry: false };
+    // Noted also when it only confirms the row, or an older push still to come would take the head back.
+    if (args.said_at !== undefined) await noteNews(ctx, { about: headNews(before.github_pr_id), said_at }, read_at);
 
     // `mergeable: null` is not an answer, it is "ask again in a moment", and
     // GitHub gives it after every push to the base branch. Writing it down

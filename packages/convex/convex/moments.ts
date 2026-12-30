@@ -37,6 +37,8 @@ import { agentJudgeFields, judgeInputs } from "./momentsSchema";
 import { judgeRunRow, liveBodyKey, momentRefs, momentView, readKeptBody } from "./lib/momentBody";
 import { putChunk } from "./lib/replayChunks";
 import { deleteHeldObjects } from "./lib/replayWrites";
+import { dropMomentText, letGo, namesText } from "./lib/momentText";
+export { dropMomentText } from "./lib/momentText";
 import type { ModelCallResult } from "@codecast/shared/contracts/modelCall";
 import { linesSince, renderExpectations, type ExpectationsVersion } from "@codecast/shared/contracts/expectations";
 import {
@@ -331,9 +333,12 @@ export const markReady = internalMutation({
   },
   handler: async (ctx, args): Promise<boolean> => {
     const m = await ctx.db.get(args.moment_id);
-    // The row is gone (an opted-out person's recording took it while the extraction uploaded): nothing names the body, and a kept one never expires.
-    if (!m) await deleteHeldObjects(ctx, [args.body_key]);
-    if (!m || m.status !== "extracting") return false;
+    if (!m || m.status !== "extracting") {
+      // The row is gone (an opted-out person's recording took it while the extraction uploaded), or another hand back settled the claim: a body no row names would never go.
+      if (m) await letGo(ctx, m._id, [args.body_key]);
+      else await deleteHeldObjects(ctx, [args.body_key]);
+      return false;
+    }
     await ctx.db.patch(m._id, {
       status: "ready",
       who: args.who,
@@ -349,7 +354,22 @@ export const markReady = internalMutation({
       rejudge_lines: undefined,
       updated_at: Date.now(),
     });
+    // Read again: nothing names the earlier body once this one stands, and a kept one never expires.
+    if (args.body_key) await letGo(ctx, m._id, [m.body_key]);
+    // The bucket's own rule deletes at 30 days: a shorter keep is ended here.
+    if (args.body_key && args.body_expires_at && args.body_expires_at < args.extracted_at + MOMENT_LIMITS.retention_ms) {
+      await ctx.scheduler.runAt(args.body_expires_at, internal.moments.endKeep, { moment_id: m._id, body_key: args.body_key });
+    }
     return true;
+  },
+});
+
+/** A body's keep is over, reviewed or not, and whether or not its row still names it (prune unhooks an expired one first). A later reading's body has its own. */
+export const endKeep = internalMutation({
+  args: { moment_id: v.id("moments"), body_key: v.string() },
+  handler: async (ctx, args) => {
+    if ((await ctx.db.get(args.moment_id))?.body_key === args.body_key) await dropMomentText(ctx, args.moment_id);
+    else await letGo(ctx, args.moment_id, [args.body_key]);
   },
 });
 
@@ -407,6 +427,7 @@ export const complete = action({
     const storage = f.moment.storage ?? "host";
     let bodyKey: string | undefined;
     const keep = f.source.config?.moment_retention === "keep";
+    const keptMs = f.source.config?.moment_retention === "review" ? MOMENT_LIMITS.review_retention_ms : MOMENT_LIMITS.retention_ms;
     if (storage === "codecast") {
       const bucket = replaysBucketFromEnv();
       if (!bucket) {
@@ -424,7 +445,7 @@ export const complete = action({
       blocks: record.blocks.length,
       body_bytes: json.length,
       ...(momentWho(record) ? { who: momentWho(record)! } : {}),
-      ...(bodyKey ? { body_key: bodyKey, ...(keep ? {} : { body_expires_at: extractedAt + MOMENT_LIMITS.retention_ms }) } : {}),
+      ...(bodyKey ? { body_key: bodyKey, ...(keep ? {} : { body_expires_at: extractedAt + keptMs }) } : {}),
     });
     // Another hand back of this claim already settled it, and judged it.
     if (!won) return { moment: args.moment, status: "ready", storage };
@@ -724,7 +745,7 @@ export const bodyForCli = action({
  * Daily: a 30-day body past its days is gone from R2 (the lifecycle rule on
  * moments-30d/), so its row stops pointing at it; a kept body has no expiry
  * and is never touched. A moment no extractor ever took, or one that failed,
- * is dropped after 30 days. Judge runs stay.
+ * is dropped after 30 days, unless its row still names stored text. Judge runs stay.
  */
 export const prune = internalMutation({
   args: {},
@@ -738,8 +759,9 @@ export const prune = internalMutation({
       cleared++;
     }
     for (const status of ["waiting", "failed", "skipped"] as const) {
-      const stale = await ctx.db.query("moments").withIndex("by_status_due", (q: any) => q.eq("status", status).lte("due_at", now - STALE_MS)).take(500);
-      for (const m of stale) {
+      const stale = await ctx.db.query("moments").withIndex("by_status_due", (q: any) => q.eq("status", status).lte("due_at", now - STALE_MS)).take(2000);
+      // The rows kept for their text are read past, so they do not hold up the ones behind them.
+      for (const m of stale.filter((m: Doc<"moments">) => !namesText(m)).slice(0, 500)) {
         await ctx.db.delete(m._id);
         dropped++;
       }

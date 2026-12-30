@@ -84,7 +84,10 @@ install_since() {
 deps_back() { [ "$installed" = 1 ] && install_since "$upstream" "$dir/rebase-install-back.log"; return 0; }
 [ "${#aside[@]}" -eq 0 ] || cast task comment $task_id "Moved ${#aside[@]} untracked file(s) that $upstream tracks out of the run's worktree, into $back, so the rebase could check $upstream out; they go back if the branch stays as it was: ${aside[*]}" -t progress > /dev/null
 
-if ! git rebase --autostash "$upstream" > "$dir/rebase.log" 2>&1; then
+# A git killed mid-write leaves an index.lock that nobody holds, and the rebase then cannot start: `cast ws free-index`
+# removes one that is stale, and the rebase runs once more. One in use stays, and the refusal is reported below.
+start_rebase() { git rebase --autostash "$upstream" > "$dir/rebase.log" 2>&1; }
+if ! start_rebase && ! { grep -q 'index\.lock' "$dir/rebase.log" && cast ws free-index "$dir/rebase.log" > /dev/null 2>&1 && start_rebase; }; then
   conflicted=()
   while IFS= read -r f; do conflicted+=("$f"); done < <(git diff --name-only --diff-filter=U | head -20)
   git rebase --abort > /dev/null 2>&1
@@ -151,6 +154,18 @@ if [ "$(git rev-list --count "$upstream..HEAD")" = 0 ]; then
   cast task comment $task_id "Already on $target${landed:+ as ${landed:0:10}}: nothing of $br is left to ship, so the flow goes on to watch." -t progress > /dev/null
   answer true true "already on $upstream${landed:+ as ${landed:0:10}}"
   exit 0
+fi
+
+# A change that sets back what the default branch changed recently rebases clean, and Land refuses it at its turn. Said
+# here it costs no wait in line, and it goes to the change's session: rebasing again would only make the same tree. A
+# cast without the verb exits otherwise, and Land still looks.
+undoes="$(cast flow set-back --branch "$br" --base "$target" 2>/dev/null)"
+if [ $? = 5 ] && [ -n "$undoes" ]; then
+  git reset -q --keep "$was"
+  restore
+  cast task comment $task_id "Not rebased: $undoes. The branch is as it was." -t review > /dev/null
+  answer false false "$undoes"
+  exit 1
 fi
 
 # Where a rebase skipped the check because the landing gate was on, it leaves $dir/rebase-unchecked naming the

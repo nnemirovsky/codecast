@@ -54,18 +54,21 @@ import { GIT_PUSH } from "../gitPush.js";
 import * as fs from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
+import { onStepSignal, stopThenRelease } from "../land/stepGroups.js";
 import type { EventEmitter } from "node:events";
-import { defaultExec, fetchOrigin, landedSha, mergePullRequest, undoneChanges, type Exec, type Wait } from "../lineMerge.js";
+import { defaultExec, fetchOrigin, landedSha, mergePullRequest, setBackLine, type Exec, type Wait } from "../lineMerge.js";
 import { deploysFor, runShell, shipKeyRefusal, shipSpec, type Log } from "../land/shipCheckout.js";
 import type { ShipDeployStep } from "../workspace/types.js";
 import { readFrozenChange } from "./flowChangeFile";
 import { handedWords, mergeOffRole } from "@codecast/shared/contracts/mergeOff";
+import { uncommittedContents } from "./uncommittedContents.js";
 import { LEASE_LINE_MS, LeaseLineWait, LeftLine, holdRepoLease, keepPlaceIn, leaseAccessRefused, leaseHolder, leaseRouteMissing, takeKeptPlace, type RepoLease } from "../land/repoLease.js";
-import { acquiredTree, holdExit, landedAs, mainCheckout, noteLanded, treeOwnsExit, noteRestoring, stopSteps, sweepScratchTrees, takeMergeLock, trackStep, treeWithRetries, type ScratchTree, watchStationSteps, type StepTiming } from "./mergeScratch";
+import { landPlace } from "./landPlace";
+import { holdExit, landedAs, mainCheckout, noteLanded, treeOwnsExit, noteRestoring, stopSteps, takeMergeLock, trackStep, treeAfterKill, treeWithRetries, type ScratchTree, watchStationSteps, type StepTiming } from "./mergeScratch";
 import { chainBetween, recordRebase, verifyRebaseChain, type RebaseLink, type RegeneratedRebase } from "./rebaseRecord";
 import { pushDefaultBranch } from "./landPush";
 import { GENERATED_FILE, generatorsFor, readGenerators, writtenBy } from "./generatedFiles";
-import { rebaseOnto } from "./rebaseOnto";
+import { conflictBeforeTree, conflictLine, rebaseOnto } from "./rebaseOnto";
 import { diffsInteract } from "./diffsInteract";
 import type { LandingCiArgs } from "./landingCi";
 import { gateCameOn, judgeLanding, landingRound } from "./landSplit";
@@ -74,7 +77,7 @@ import { LANDING_HOLDER, RUN_TRAILER, batchPass, batchWithdrawn, waitingLanding,
 export type MergeStationResult = { code: 0 | 1 | 2 | 3 | 4 | 5 | 7; line: string };
 
 export type MergeStationArgs = StepTiming & {
-  /** The run's checkout: the repository the scratch tree is made from. */
+  /** The run's checkout: the repository whose land place (landPlace.ts) the station works in. */
   cwd: string;
   /** The pull request that merges; null lands `head` straight onto `into` with no pull request. */
   pr: number | null;
@@ -111,9 +114,6 @@ export type MergeStationArgs = StepTiming & {
 const LEASE_WAIT_MS = 15 * 60_000;
 /** The token of a place in line a station gave up waiting in (exit 4), in $run_dir: the next visit asks with it. */
 const LINE_TOKEN_FILE = "merge-lease-token";
-/** How long a signalled station has to stop its running step and release its lease before it exits, inside the
- *  runner's kill grace (STATION_KILL_GRACE_MS, 10s). */
-const STOP_BUDGET_MS = 8000;
 
 type Outcome = { step: ShipDeployStep; ok: boolean; sha: string; output?: string };
 
@@ -228,13 +228,16 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
   };
   const holder = leaseHolder(`${pr === null ? `${LANDING_HOLDER}${short(head)}` : `the merge of PR #${pr}`} (run ${args.runId})`);
   // Landed or red while this run was not in line (an earlier visit that kept its place, a Land that pushed and died).
-  // The place an earlier visit kept is given up first: no one behind it waits on a run that is done.
+  // The place an earlier visit kept is given up first, or parked for the fix of a red one: no one behind waits on it.
   const before = line?.check(true);
   if (before) {
-    if (kept && args.repository) await args.post("/cli/repo-lease", { repository: args.repository, op: "release", token: kept, holder, run_id: args.runId }).catch(() => {});
+    if (kept && args.repository) keepPlaceIn(tokenFile, await args.post("/cli/repo-lease", { repository: args.repository, op: "red" in before ? "park" : "release", token: kept, holder, run_id: args.runId }).then((r) => (r?.parked ? { token: kept } : null), () => null));
     line?.cleanup();
     return await settle(before);
   }
+  const conflict = () => (already ? null : conflictBeforeTree(exec, repo, { branch, into, head }, args.wait));
+  const early = kept ? null : conflict();
+  if (early) { offSignals(); line?.cleanup(); return { code: 1, line: early }; }
   if (!args.repository) unleased = "no GitHub repository is named for this checkout's origin";
   else {
     holding = holdRepoLease(args.post, { repository: args.repository, holder, runId: args.runId, log, signal: stopping.signal, waitMs: args.leaseLineMs ?? LEASE_LINE_MS, keepPlace: true, ...(kept ? { token: kept } : {}), ...(line ? { whileWaiting: line.whileWaiting } : {}), ...(args.line?.pollMs ? { pollMs: args.line.pollMs } : {}), progress: stepWatch.progress, onStalled: stepWatch.onStalled, onLost: stepWatch.onLost, ...(args.stallMs ? { stallMs: args.stallMs } : {}), ...(args.renewMs ? { renewMs: args.renewMs } : {}) });
@@ -248,6 +251,7 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
       }
       line?.cleanup();
       const decided = err instanceof LeftLine ? line?.outcome() : null;
+      if (err instanceof LeftLine) keepPlaceIn(tokenFile, err.kept);
       if (decided) return await settle(decided);
       if (!leaseAccessRefused(err, args.repository) && !leaseRouteMissing(err)) {
         offSignals();
@@ -259,26 +263,31 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
     if (!unleased) {
       line?.cleanup();
       const late = line?.waited() ? line.check(true) : null;
-      if (late) { await lease.release(); return await settle(late); }
+      if (late) { "red" in late ? keepPlaceIn(tokenFile, await lease.park()) : await lease.release(); return await settle(late); }
+      const now = conflict();
+      if (now) {
+        // The session rebases it and the run comes back to Land: in the place it had, not behind everyone who came since.
+        keepPlaceIn(tokenFile, await lease.park());
+        offSignals(); return { code: 1, line: now };
+      }
     }
   }
   const needsLease = (steps: ShipDeployStep[]) => `${steps.map((s) => s.name).join(", ")} must go out before the merge, and only under the lease on ${args.repository ?? "the repository"}'s deploys, which could not be taken: ${unleased}`;
   // The checkout's lock still matters under the lease: a lease lost without its holder dying (a laptop asleep past it)
-  // goes to the next in line, and two stations of one checkout must still never share a scratch sweep or deploy at once.
+  // goes to the next in line, and two stations of one checkout must still never deploy at once.
   let unlock: () => void;
   try { unlock = await takeMergeLock(args.cwd, log); } catch (err) { await lease.release(); offSignals(); throw err; }
   // The steps that went out and the tree each deployed: a failure after one sends them again from main.
   const deployed = new Map<string, { step: ShipDeployStep; tip: string }>();
-  let tree: ScratchTree | null = null;
+  let tree: ScratchTree | null = null, stray = false, back = false; // stray: what a killed step started still runs; back: the change is fixed or rebased, and comes again in its place
   const leaseHeld = () => lease.assertHeld();
   const lostLease = (before: string, during = false) => stepWatch.lostLine(args.repository, before, during);
   try {
-    if (!args.scratch) await sweepScratchTrees(repo);
-    const made = await treeWithRetries(() => (args.scratch ?? acquiredTree)(repo, already ?? head), "to rebase in", log, args.wait);
+    const makeTree = (from: string) => treeWithRetries(() => (args.scratch ?? landPlace({ log, park: `origin/${into}` }))(repo, from), "to rebase in", log, args.wait);
+    const made = await makeTree(already ?? head);
     if ("error" in made) return refuse(made.error);
     tree = made;
-    const work = tree;
-    const at = work.path;
+    let work = tree, at = work.path;
     const runStep = args.runStep ?? runShell;
     const latest = () => {
       const r = fetchOrigin(exec, at, [into], args.wait);
@@ -307,6 +316,7 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
     // Under the lease (taken back if it lapsed), each such step goes out again from main; otherwise the line says
     // exactly what is deployed.
     const fail = async (code: 1 | 2 | 3 | 4 | 7, line: string): Promise<MergeStationResult> => {
+      back = code === 1 || code === 3 || code === 7;
       if (!deployed.size) return { code, line };
       const out = [...deployed.values()];
       const where = out.map((d) => `${d.step.target ?? d.step.name} is deployed at ${short(d.tip)}`).join(", ");
@@ -369,11 +379,7 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
       const generated = readGenerators(exec, at, onto);
       if (generated.error) log(`${generated.error}: a conflict in generated files goes to the change's session`);
       const rebased = rebaseOnto(exec, at, repo, onto, generated.generators);
-      if ("conflicted" in rebased) {
-        const was = git(at, "merge-base", "HEAD", onto).stdout.trim();
-        const theirs = lines(git(at, "log", "--format=%h %s", "-n", "5", `${was}..${onto}`, "--", ...rebased.conflicted.map((f) => `:(literal)${f}`)).stdout);
-        return await fail(1, `${branch} conflicts with ${into} in ${rebased.conflicted.join(", ")}; ${into}'s commits that touched them: ${theirs.join("; ")}`);
-      }
+      if ("conflicted" in rebased) return await fail(1, conflictLine(exec, at, { branch, into, head: "HEAD", onto, files: rebased.conflicted }));
       if ("reason" in rebased) return await fail(2, rebased.reason);
       if (rebased.taken.length) {
         // Conflicts only in files a generator writes: main's side was taken, and the generators write them anew
@@ -383,14 +389,14 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
         await work.setup();
         setUpFrom ||= rebased.sha;
         // What setup itself left uncommitted (an install rewriting a lockfile, say) is not the generators' doing.
-        const before = uncommitted(exec, at);
+        const before = uncommittedContents(exec, at);
         for (const g of gens) {
           const r = await runStep(g.run, at, log, {}, trackStep);
           if (r.code !== 0) return await fail(1, `${branch} conflicts with ${into} in ${rebased.taken.join(", ")}, and their generator failed on the rebased tree (${g.run}, exit ${r.code}): ${tail(r.output) || "no output"}`);
         }
         const moved = git(at, "rev-parse", "HEAD").stdout.trim();
         if (moved !== rebased.sha) return await fail(2, `regenerating ${rebased.taken.join(", ")} moved the tree off the rebased ${short(rebased.sha)} to ${short(moved)}: a generator must only write files`);
-        const after = uncommitted(exec, at);
+        const after = uncommittedContents(exec, at);
         const written = [...new Set([...before.keys(), ...after.keys()])].filter((f) => before.get(f) !== after.get(f));
         const stray = written.filter((f) => !writtenBy(gens, f));
         if (stray.length) return await fail(2, `regenerating ${rebased.taken.join(", ")} changed files ${GENERATED_FILE} does not list for its generators: ${stray.slice(0, 5).join(", ")}`);
@@ -404,11 +410,8 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
       if (tip !== head) log(`rebased ${short(head)} onto ${into} at ${short(onto)}: ${short(tip)}`);
       // A change that sets main's recent work back was built on a stale tree: the conflict route, since the change's
       // session rebuilds it on main as well as anyone could.
-      const undone = undoneChanges(exec, at, onto, tip);
-      if (undone.length) {
-        const theirs = undone.map((u) => `${u.file} from ${git(at, "log", "-1", "--format=%h %s", u.commit).stdout.trim()}`);
-        return await fail(1, `${branch} would set back what ${into} changed after it was built: ${theirs.join("; ")}; rebuild the change on ${into}`);
-      }
+      const undone = setBackLine(exec, at, { branch, into, onto, tip });
+      if (undone) return await fail(1, undone);
       if (rebased.taken.length && gated) log(`${branch} conflicted with ${into} only in generated files (${rebased.taken.join(", ")}), regenerated at ${short(tip)}; the landing CI judges it`);
       else if (rebased.taken.length) {
         // Generator output over both sides' sources is a tree CI never ran and no review read, so it never merges
@@ -480,14 +483,32 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
         await work.setup(stale);
         if (!setUpFrom || stale) setUpFrom = top;
       }
-      for (const step of steps) {
+      const killed = new Set<ShipDeployStep>();
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
         if (!(await leaseHeld())) return await fail(2, lostLease(step.name));
         if (latest() !== onto) { log(`${into} moved before ${step.name}; onto it again`); continue rounds; }
         log(`before the merge, ${step.name}: ${step.run}`);
         const r = await stepWatch.run(step.name, (env, onChild) => runStep(step.run, at, log, { CAST_SHIP_BASE: onto, CAST_SHIP_TIP: top, ...(gated ? { CAST_LANDING_CI_SHA: top } : {}), ...env }, onChild));
         if (stepWatch.stalled() || stepWatch.cut()) return await fail(2, lostLease(step.name, true));
         if (r.code !== 0) {
+          // Killed from outside (a host's memory guard, 2026-12-30), which says nothing about the change: once more, past the same checks.
+          const kill = (r.code === 143 || r.code === 137) && !stopping.signal.aborted;
+          if (kill) {
+            const next = await treeAfterKill(work, () => makeTree(top), args.drainMs);
+            if (next === "running") {
+              stray = true;
+              return refuse(`${step.name} was killed (exit ${r.code}) and what it started still runs, so nothing merged and the turn to deploy is left to lapse${deployed.size ? `; ${[...deployed.keys()].join(", ")} went out before it` : ""}`);
+            }
+            if ("error" in next) return await fail(2, `${step.name} was killed (exit ${r.code}), and ${next.error}`);
+            tree = work = next; at = work.path;
+            await work.setup(); setUpFrom = top;
+          }
           if (latest() !== onto) { log(`${into} moved while ${step.name} ran (${tail(r.output)}); onto it again`); continue rounds; }
+          if (kill && !killed.has(step)) {
+            log(`${step.name} was killed (exit ${r.code}), not by this landing; it runs once more`);
+            killed.add(step); i--; continue;
+          }
           return await fail(2, `before-merge step ${step.name} failed (exit ${r.code})${names ? ` (on a batch of ${batch.length + 1} landings: ${names}; it may be another landing's)` : ""}: ${tail(r.output) || "no output"}`);
         }
         deployed.set(step.name, { step, tip: top });
@@ -546,9 +567,9 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
     return await recordLanded(args, afterLease, landedUrl, mine, outcomes, { from: pr === null ? landedOnto : `${landed.sha}^` },
       batchPass(exec, at, { tip, onto: landedOnto, runId: args.runId, task: process.env.task_id }, carried, landed.sha));
   } finally {
-    await lease.release();
+    if (!stray) { back ? keepPlaceIn(tokenFile, await lease.park()) : await lease.release(); }
     offSignals();
-    if (tree) await tree.release();
+    if (tree && !stray) await tree.release();
     unlock();
   }
 }
@@ -562,27 +583,19 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
 export function stopOnSignal(args: MergeStationArgs, stopping: AbortController, release: () => Promise<unknown>): () => void {
   const signals: EventEmitter = args.signals ?? process;
   const exit = args.exit ?? ((code: number) => process.exit(code));
-  const handlers = ([["SIGINT", 2], ["SIGTERM", 15]] as const).map(([sig, n]) => [sig, () => {
+  return onStepSignal(signals, (code) => {
     if (stopping.signal.aborted) return;
     stopping.abort();
-    const until = Date.now() + STOP_BUDGET_MS;
-    // The running step first: a deploy still pushing when the lease goes lets the next merge in line push over it.
-    // A step that will not stop in time keeps the lease until it lapses rather than hand it on mid-push.
-    const ending = stopSteps(until - Date.now()).then(async (stopped) => {
-      if (stopped) await Promise.race([release(), new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
-      else args.log?.(`a before-merge step did not stop within ${STOP_BUDGET_MS / 1000}s; the lease stays held until it lapses`);
-    });
+    const ending = stopThenRelease(stopSteps, release, args.log);
     holdExit(ending);
     // A held tree's own handler (mergeScratch) exits once the tree is released; exiting here first would cut that off.
     // Past the merge the change is merged, and says so with exit 0, as that handler does.
     void ending.finally(() => {
       if (signals === process && treeOwnsExit()) return;
       const sha = landedAs();
-      if (sha) { console.log(sha); exit(0); } else exit(128 + n);
+      if (sha) { console.log(sha); exit(0); } else exit(code);
     });
-  }] as const);
-  for (const [sig, h] of handlers) signals.on(sig, h);
-  return () => { for (const [sig, h] of handlers) signals.off(sig, h); };
+  });
 }
 
 type Cleared = { head: string; url: string; merged: boolean; ci: any };
@@ -673,19 +686,19 @@ async function proveRegenerated(args: MergeStationArgs, exec: Exec, r: Regenerat
   const log = args.log ?? (() => {});
   const git = (cwd: string, ...a: string[]) => exec("git", a, cwd);
   let tree: ScratchTree;
-  try { tree = await (args.scratch ?? acquiredTree)(mainCheckout(args.cwd), r.link.to); } catch (err) {
+  try { tree = await (args.scratch ?? landPlace({ log, park: `origin/${args.into}` }))(mainCheckout(args.cwd), r.link.to); } catch (err) {
     return `no worktree could be made to run their generators in (${message(err)})`;
   }
   try {
     log(`checking that ${r.files.join(", ")} at ${short(r.link.to)} are what ${r.generators.map((g) => g.run).join(", ")} write`);
     await tree.setup();
-    const before = uncommitted(exec, tree.path);
+    const before = uncommittedContents(exec, tree.path);
     for (const g of r.generators) {
       const run = await (args.runStep ?? runShell)(g.run, tree.path, log, {}, trackStep);
       if (run.code !== 0) return `${g.run} failed there (exit ${run.code}): ${tail(run.output) || "no output"}`;
     }
     if (git(tree.path, "rev-parse", "HEAD").stdout.trim() !== r.link.to) return "a generator moved the tree off it";
-    const after = uncommitted(exec, tree.path);
+    const after = uncommittedContents(exec, tree.path);
     const written = [...new Set([...before.keys(), ...after.keys()])].filter((f) => before.get(f) !== after.get(f));
     return written.length ? `their generators write ${written.slice(0, 5).join(", ")} differently` : null;
   } catch (err) {
@@ -693,21 +706,6 @@ async function proveRegenerated(args: MergeStationArgs, exec: Exec, r: Regenerat
   } finally {
     await tree.release();
   }
-}
-
-/** Every uncommitted path in the tree, staged, unstaged or untracked, with a hash of what it holds now (empty when
- *  it is gone): two readings differ exactly where something wrote between them. */
-function uncommitted(exec: Exec, at: string): Map<string, string> {
-  const entries = exec("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], at).stdout.split("\0");
-  const out = new Map<string, string>();
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (!entry) continue;
-    out.set(entry.slice(3), "");
-    if (entry[0] === "R" || entry[0] === "C") out.set(entries[++i], "");
-  }
-  for (const f of out.keys()) out.set(f, exec("git", ["hash-object", "--", f], at).stdout.trim());
-  return out;
 }
 
 /** merge.json, written the moment the merge lands, before anything else can stop the station. */
@@ -772,7 +770,7 @@ export async function landCommand(opts: { head?: string; dir?: string; run?: str
   const branch = process.env.branch || defaultExec("git", ["symbolic-ref", "-q", "--short", "HEAD"], opts.cwd).stdout.trim() || "HEAD";
   let repository: string | null = null;
   try { repository = (await import("../prCommand.js")).readLocalGitContext(opts.cwd).repository; } catch {}
-  const r = await runMergeStation({ cwd: opts.cwd, pr: null, head: at.stdout.trim(), pushTokenCommand: opts.pushTokenCommand ?? null, branch, runDir, runId, into, repository, post: opts.post, log: (l) => console.error(l) });
+  const r = await runMergeStation({ cwd: opts.cwd, pr: null, head: at.stdout.trim(), pushTokenCommand: opts.pushTokenCommand ?? null, branch, runDir, runId, into, repository, post: opts.post, log: (l) => console.error(`${new Date().toISOString().slice(11, 19)} ${l}`) });
   return say(landExit(r));
 }
 

@@ -9,6 +9,10 @@
  * of one it tracks, never the copy on disk. A route that hands work to another
  * place names what it held back (heldBack).
  *
+ * A sync between a laptop and a cloud host reads the same names
+ * (cloud/syncSide.ts) but keeps the files out of its trees altogether, since
+ * its two sides can sit on different commits.
+ *
  * The rule reads names alone. A secret under an ordinary name, a held file
  * renamed to one included, is knownValuesInPush's to find. Templates such as
  * .env.example are held too: people do paste a real value into one, and in
@@ -24,12 +28,14 @@ import { execFileSync } from "./proc.js";
 
 const STAGES = ["local", "production", "prod", "development", "dev", "staging", "test", "preview", "bak"];
 // Endings by name rather than `*.env.*`, which would hold a source file such as vite.env.d.ts.
-const HELD_NAMES: readonly string[] = [
+/** Also what a cloud start leaves behind when git does not track it, unless the project names it. */
+export const HELD_NAMES: readonly string[] = [
   ...CREDENTIAL_NAME_PATTERNS, "*.der", "google_accounts.json",
   "*.env", ...STAGES.flatMap((s) => [`*.env.${s}`, `env.${s}`]), ".dev.vars*", ".flaskenv", "local.settings.json",
   "service-account*.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", ".secrets",
 ];
-const HELD_RE = new RegExp(`(?:^|/)(?:${HELD_NAMES.map((n) => n.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")).join("|")})(?:/|$)`, "i");
+/** Exported for a program that runs on another machine and can import nothing. */
+export const HELD_RE = new RegExp(`(?:^|/)(?:${HELD_NAMES.map((n) => n.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")).join("|")})(?:/|$)`, "i");
 
 /** Is `rel`, or a folder on its way, named like a file a snapshot never takes from the disk? */
 export const isHeldPath = (rel: string): boolean => HELD_RE.test(rel);
@@ -103,7 +109,7 @@ export async function heldBack(cwd: string, exclude: readonly string[] = []): Pr
 const shellQuote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 
 /** Shell that sets h and m to the blob id and mode of "$f" on disk: "-" for a file that is gone, "?" for what is no readable file. A link's is stored, as git reads it to compare one. */
-const fileShell = (hash: string) => `m=0; if [ -L "$f" ]; then m=120000; h=$(printf %s "$(readlink "$f")" | git hash-object -w --stdin); elif [ -f "$f" ]; then m=100644; [ ! -x "$f" ] || m=100755; h=$(${hash} -- "$f" 2>/dev/null); ` +
+export const fileShell = (hash: string, storeLink = true) => `m=0; if [ -L "$f" ]; then m=120000; h=$(readlink -n "$f" | git hash-object ${storeLink ? "-w " : ""}--stdin); elif [ -f "$f" ]; then m=100644; [ ! -x "$f" ] || m=100755; h=$(${hash} -- "$f" 2>/dev/null); ` +
   `elif [ -e "$f" ]; then h=; else h=-; fi; h=\${h:-?}`;
 
 /** heldBack in shell, run at a checkout's root: each file as `<mark><blob id> <mode> <path>` (fileShell). */
@@ -169,10 +175,21 @@ export async function heldOnTheWay(cwd: string, way: { at: string; start: string
 }
 
 /** Shell that gives the index in use `files` as they are on disk; `id` is any object id of the repository. */
-export function heldIndexShell(files: readonly HeldFile[], id: string): string {
+function heldIndexShell(files: readonly HeldFile[], id: string): string {
   if (!files.length) return ":";
   const lines = files.map((c) => shellQuote(`${c.now === "-" ? "0" : c.mode} ${c.now === "-" ? "0".repeat(id.length) : c.now}\t${c.path}`));
   return `printf '%s\\0' ${lines.join(" ")} | git update-index -z --index-info`;
+}
+
+/**
+ * Shell that takes a checkout's work tree from tree `from` to tree `to`
+ * through a throwaway index refreshed against the disk, so read-tree refuses
+ * any file that is no longer what `from` says instead of overwriting it, and
+ * leaves every file the two trees agree on alone. `held`: files the disk has
+ * otherwise than `from`, and how. The real index stays as it is.
+ */
+export function retreeShell(from: string, to: string, held: readonly HeldFile[] = []): string {
+  return `t=$(mktemp -d) && (export GIT_INDEX_FILE="$t/index"; git read-tree ${shellQuote(from)} && ${heldIndexShell(held, from)} && f=$(git write-tree --missing-ok) && { git update-index -q --refresh >/dev/null; git read-tree -m -u "$f" ${shellQuote(to)}; }); s=$?; rm -rf "$t"; [ $s = 0 ]`;
 }
 
 /** Adds to `left`, as absolute paths, the files a snapshot of `root` held back and no setup copy (`copied`) brought either. */

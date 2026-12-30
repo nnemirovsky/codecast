@@ -246,6 +246,12 @@ export function landedSha(exec: Exec, cwd: string, pr: string, into: string, wai
 
 const lines = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 
+/** The paths a `-z --name-only` lists, as they are: without -z git quotes a name with a letter outside ASCII. */
+const paths = (text: string) => text.split("\0").map((p) => p.replace(/^\n+/, "")).filter(Boolean);
+
+/** The fields of a `--raw` line, with a file missing on a side as an empty blob. */
+const rawBlobs = (line: string) => line.split(" ").map((f) => (/^0{40,}$/.test(f) ? "" : f));
+
 /** The files `landing` would set back to their content from before one of the default branch's own recent changes
  *  to them, each with the change it undoes. A commit squashed onto the default branch's head over a tree built on an
  *  older default branch carries all the work that landed in between back out, as a fast forward that every other
@@ -264,14 +270,28 @@ export function undoneChanges(exec: Exec, cwd: string, onto: string, landing: st
   const git = (...args: string[]) => exec("git", args, cwd);
   // `rev:path` reads the path from the repository's top, wherever in it the step runs; a missing file reads empty.
   const blob = (rev: string, file: string) => { const r = git("rev-parse", "--verify", "-q", `${rev}:${file}`); return r.status === 0 ? r.stdout.trim() : ""; };
+  // One git command for every touched file, and one for each file's history with what it held before each change. Asked
+  // blob by blob, a batch of 24 took 1,450 of them and a loaded machine held the line ten minutes before it asked CI (2026-12-30).
+  const raw = ["--raw", "--no-abbrev", "--no-renames"];
   const setBack: Array<{ file: string; commit: string }> = [];
   const dropped: Array<{ file: string; commit: string }> = [];
   const reverted = branchReverts(git, onto, head);
-  for (const file of lines(git("diff", "--name-only", "--no-renames", onto, landing).stdout)) {
-    const mine = blob(landing, file);
-    if (mine === blob(onto, file)) continue;
-    const changes = lines(git("log", "--format=%H", "-n", String(depth), onto, "--", `:(top,literal)${file}`).stdout);
-    const at = changes.findIndex((c) => blob(`${c}^`, file) === mine);
+  const touched = git("diff", ...raw, "-z", onto, landing).stdout.split("\0");
+  for (let i = 0; i + 1 < touched.length; i += 2) {
+    const file = touched[i + 1], [, , was, now] = rawBlobs(touched[i]);
+    if (now === was) continue;
+    // What `--raw` calls missing may be a directory where the file was: `blob` reads that apart from nothing at all.
+    const mine = now || blob(landing, file);
+    const changes: string[] = [], before: string[] = [];
+    for (const entry of git("log", "-z", "--format=%x01%H", ...raw, "-n", String(depth), onto, "--", `:(top,literal)${file}`).stdout.split("\x01").slice(1)) {
+      const [commit, ...rest] = entry.split("\0");
+      // The path also takes in what lay under it while it was a directory, so only the file's own line counts. A merge
+      // has none: git names no side of it, and told to (--diff-merges) it lists merges that changed nothing here too.
+      const own = rest.indexOf(file);
+      if (own > 0) before[changes.length] = rawBlobs(rest[own - 1].trim())[2];
+      changes.push(commit);
+    }
+    const at = changes.findIndex((c, n) => (before[n] || blob(`${c}^`, file)) === mine);
     if (at < 0) continue;
     // Setting the file back undoes that commit and every newer change main made to it, so the branch must revert
     // each of them. The newest one it does not revert is named otherwise.
@@ -285,6 +305,17 @@ export function undoneChanges(exec: Exec, cwd: string, onto: string, landing: st
   const own = ownApiFiles(git, onto, landing, setBack.map((s) => s.file), deleted);
   if (setBack.some((s) => !own.has(s.file))) return [...setBack, ...dropped].slice(0, most);
   return dropped.filter((d) => !deleted.has(d.file)).slice(0, most);
+}
+
+/** What a change that would set main's work back is told, or null when it sets nothing back: said by Rebase before the
+ *  change joins the landing line (`cast flow set-back`), and by Land against the main it lands on. A change that means
+ *  to undo a commit of main's gets through by naming it (branchReverts). */
+export function setBackLine(exec: Exec, cwd: string, o: { branch: string; into: string; onto: string; tip: string }): string | null {
+  const undone = undoneChanges(exec, cwd, o.onto, o.tip);
+  if (!undone.length) return null;
+  const theirs = undone.map((u) => `${u.file} from ${exec("git", ["log", "-1", "--format=%h %s", u.commit], cwd).stdout.trim()}`);
+  const reverts = [...new Set(undone.map((u) => `This reverts commit ${u.commit}.`))];
+  return `${o.branch} would set back what ${o.into} changed after it was built: ${theirs.join("; ")}; rebuild the change on ${o.into}, or, where undoing it is the point, say so in one of the change's commit messages: ${reverts.join(" ")}`;
 }
 
 /** The commits the branch's own commits revert on purpose, from where `head` left `onto`: `git revert` names each in
@@ -302,7 +333,7 @@ function branchReverts(git: (...args: string[]) => ReturnType<Exec>, onto: strin
 function branchDeletions(git: (...args: string[]) => ReturnType<Exec>, onto: string, head: string): Set<string> {
   const base = git("merge-base", onto, head).stdout.trim();
   if (!base) return new Set();
-  return new Set(lines(git("log", "--format=", "--name-only", "--no-renames", "--diff-filter=D", `${base}..${head}`).stdout));
+  return new Set(paths(git("log", "-z", "--format=", "--name-only", "--no-renames", "--diff-filter=D", `${base}..${head}`).stdout));
 }
 
 const CONVEX_API = /(^|\/)_generated\/api\.d\.ts$/;
@@ -316,7 +347,7 @@ const CONVEX_API = /(^|\/)_generated\/api\.d\.ts$/;
 function ownApiFiles(git: (...args: string[]) => ReturnType<Exec>, onto: string, landing: string, files: string[], deleted: Set<string>): Set<string> {
   const apis = files.filter((f) => CONVEX_API.test(f));
   if (!apis.length) return new Set();
-  const changed = (from: string, to: string, ...only: string[]) => lines(git("diff", "--name-only", "--no-renames", ...only, from, to).stdout);
+  const changed = (from: string, to: string, ...only: string[]) => paths(git("diff", "-z", "--name-only", "--no-renames", ...only, from, to).stdout);
   const gone = changed(onto, landing, "--diff-filter=D");
   if (!gone.length || gone.some((f) => !deleted.has(f))) return new Set();
   const added = git("log", "--format=%H", "-n", "1", "--no-renames", "--diff-filter=A", onto, "--", ...gone.map((f) => `:(top,literal)${f}`)).stdout.trim();

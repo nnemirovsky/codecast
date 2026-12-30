@@ -7,13 +7,14 @@ import { internal } from "./_generated/api";
 import { hasRecentPendingDaemonCommand } from "./daemonCommandUtils";
 import { cancelTasksBoundToConversation } from "./lib/agentTaskRows";
 import { cancelQueuedMessagesOnKill } from "./pendingMessages";
+import { cancelQueuedMachineMessages } from "./lib/cancelMessages";
 import { releaseSubagentSlot, subagentEnded } from "./subagentFleet";
 import { leaveStartQueue } from "./lib/startQueue";
 import { classifyHideTransition, cascadeTakesDown, finishedByRow, holdFactsOnServer, nestedGroupOf } from "./lib/closeAside";
 import { leadStillInClose, standsApartFromLead, stillHolds } from "@codecast/shared/contracts/closeCascade";
-import { releaseDeadParentChildrenLater } from "./lib/deadParentRelease";
+import { keepIdOffTemporaryList, releaseDeadParentChildrenLater } from "./lib/deadParentRelease";
 import { scheduleSessionWaiters } from "./lib/workerSettleTrigger";
-import { killRetires } from "./lib/prioritySessionRow";
+import { killRetires, priorityOfOwnSession } from "./lib/prioritySessionRow";
 import { refuseSeatKill, recordStop, stoppedByValidator, type StoppedBy } from "./lib/seatKill";
 export { classifyHideTransition };
 import { rideLeadStash } from "./lib/stashRide";
@@ -221,7 +222,7 @@ export async function enqueueKillSessionCommand(
 
 export async function reapEmptyConversation(
   ctx: { db: any },
-  conv: { _id: any; user_id: any },
+  conv: { _id: any; user_id: any; author_user_id?: any; session_id?: string },
   managed?: any[],
 ): Promise<"kill_enqueued" | "deleted"> {
   const now = Date.now();
@@ -242,7 +243,7 @@ export async function reapEmptyConversation(
     .withIndex("by_conversation_id", (q: any) => q.eq("conversation_id", conv._id))
     .collect();
   for (const d of diffs) await ctx.db.delete(d._id);
-  await ctx.db.delete(conv._id);
+  await keepIdOffTemporaryList(ctx, conv); await ctx.db.delete(conv._id);
   return "deleted";
 }
 
@@ -338,6 +339,12 @@ export async function applyHideTransition(
   let canceledSchedules = 0;
   let canceledMessages = 0;
   let teardownEnqueued = false;
+  // A closed orchestrator stays closed: a next look, or a note still queued for it, would bring back what its
+  // owner closed, mid-turn or not. What a person wrote stays queued, and does bring it back.
+  if (opts?.close && doc && (await priorityOfOwnSession(ctx, doc))) {
+    canceledSchedules = await cancelTasksBoundToConversation(ctx, doc.user_id, doc._id);
+    canceledMessages = await cancelQueuedMachineMessages(ctx, doc);
+  }
   if (action === "reap") {
     // Tear the agent down, but leave the row for gcEmptyConversations' grace
     // window. "No work" here reads only the server: a first message can still
@@ -376,7 +383,14 @@ export async function applyHideTransition(
       killPatch.inbox_closed_at = patch.inbox_dismissed_at;
     } else {
       if (!doc?.inbox_killed_at) killPatch.inbox_killed_at = Date.now();
-      if (!doc?.persistent) killPatch.status = "completed";
+      if (!doc?.persistent) {
+        killPatch.status = "completed";
+        // App Done also covers the workers stopped by this gesture.
+        const cause = opts?.cause?.replace(/^cascade<-/, "");
+        if (cause === "web:killSession" || cause === "web:killSessions") {
+          killPatch.inbox_done_at = doc.inbox_killed_at ?? killPatch.inbox_killed_at;
+        }
+      }
     }
     if (doc) killPatch.stop_record = recordStop(doc, { at: killPatch.inbox_closed_at ?? killPatch.inbox_killed_at ?? doc.inbox_killed_at, cause: opts?.cause ?? "hide", by: opts?.by, already: !opts?.close && !!doc.inbox_killed_at });
     if (Object.keys(killPatch).length > 0) await ctx.db.patch(doc._id, killPatch);
@@ -413,7 +427,8 @@ export async function applyHideTransition(
     // ones is a no-op — and a schedule re-armed since the first kill SHOULD die
     // again with it.)
     //
-    // A close is not a retirement either: it keeps both, for every session.
+    // A close is not a retirement either: it keeps both, for every session but
+    // a priority's orchestrator, whose schedules and machine messages went above.
     if (!opts?.close && doc && (await killRetires(ctx, doc))) {
       canceledSchedules = await cancelTasksBoundToConversation(ctx, doc.user_id, doc._id);
       canceledMessages = await cancelQueuedMessagesOnKill(ctx, doc._id);
@@ -720,6 +735,7 @@ export async function deleteConversationBySessionIdCore(
   const done = msgs.length < 500;
   if (done) {
     await releaseDeadParentChildrenLater(ctx as any, conv);
+    await keepIdOffTemporaryList(ctx, conv);
     await ctx.db.delete(conv._id);
   }
   return { found: true, deleted: msgs.length, done };
@@ -769,7 +785,7 @@ export const deleteCursorConversationsWithMessages = mutation({
         await ctx.db.delete(msg._id);
         messagesDeleted++;
       }
-      await forgetNarrative(ctx, conv._id);
+      await keepIdOffTemporaryList(ctx, conv); await forgetNarrative(ctx, conv._id);
       await ctx.db.delete(conv._id);
     }
 

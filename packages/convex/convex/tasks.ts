@@ -10,13 +10,14 @@ import { releaseEndedRun, type RunEnd } from "./lib/runHold";
 import { projectFromPlan, sessionDefaultProject } from "./lib/planFiling";
 import { resolveActor, roleOfConversation } from "./lib/actor";
 import { agentPriorityNote } from "./lib/agentPriority";
-import { allRolesInBoundary, liveRoleByHandle, roleByHandleForRead } from "./lib/orgAccess";
+import { allRolesInBoundary, liveRoleByHandle, machineryRole, roleByHandleForRead } from "./lib/orgAccess";
 import { taskWork } from "./lib/orgOwnership";
 import { ownerOf } from "@codecast/shared/contracts/orgLead";
 import { matchHandle, teamRoster } from "./lib/mentionResolve";
 import { chainAssignees, roleAssigneeInfo, type AssigneeInfo } from "@codecast/shared/contracts/orgAssignee";
 import { enqueueStartSession } from "./lib/startQueue";
 import { resolveSpawnDefinition, resolveTaskSpawnDevice } from "./spawn";
+import { refuseMissingAgent } from "./lib/missingAgent";
 import { resolveDefinitionFor } from "./agentDefinitions";
 import { fromCallWorkspace, resolveFromCall } from "./callReads";
 import { linkTaskUnder, priorityForTask } from "./priorityCreate";
@@ -62,7 +63,7 @@ import { requireInitiative } from "./lib/initiativeRef";
 import { projectTasks, projectTasksIn } from "./lib/projectWork";
 import { taskCommentsWithSessionInfo, type CommentSessionCache } from "./lib/commentSessionInfo";
 import { bucketTs } from "./presenceState";
-import { canSendProductMessage, enqueuePendingMessage, tellRole } from "./pendingMessages";
+import { canSendProductMessage, enqueuePendingMessage, refusedAsDone, tellRole } from "./pendingMessages";
 import { addConversationToWorkItem, linkConversationToEntityBestEffort, linkedEntityIdsForConversation } from "./conversationLinks";
 import { agentCommentLevelOf, dropThreadRead, postedByFlowStep, taskCommentAuthorKind, taskCommentIsNews, taskThreadParticipants, touchThread, type TaskCommentAuthorKind } from "./threadReads";
 import { extractMentionHandles } from "@codecast/shared/chat";
@@ -98,7 +99,7 @@ import {
   workspacesMatch,
   visibleInTeamList,
   activeTeamMembershipFor,
-  accessJudgeFor,
+  accessJudgeFor, linkReaderFor,
   makePermanent,
 } from "./lib/access";
 import { forbidden, notFound } from "./lib/auth";
@@ -363,7 +364,7 @@ export async function resolveAssigneeStr(
     const handle = assignee.slice(1).trim();
     const match = lookupTeam ? matchHandle(await teamRoster(ctx, lookupTeam), handle) : null;
     if (match && !match.is_bot) return match._id.toString();
-    const role = await roleByHandle(handle);
+    const role = (await roleByHandle(handle)) ?? (handle.toLowerCase() === "release" && lookupSeat && !opts.read ? await machineryRole(ctx, lookupSeat) : null);
     if (role) return settle(role);
     const anyone = await resolveAssigneeToUserId(ctx, handle, lookupTeam);
     if (!anyone) throw new Error(await nobodyAnswersMessage(ctx, handle, lookupTeam));
@@ -2031,16 +2032,16 @@ export const get = query({
 
     // Nesting context, so `cast task show` answers both "what larger work is
     // this part of" and "what did I break this into". Children come off the
-    // by_parent_id index; both sides are already same-workspace by
-    // construction (resolveParentTask), so no extra access check is needed.
-    const parent = task.parent_id ? await ctx.db.get(task.parent_id) : null;
+    // by_parent_id index. Each is named only to a reader of its own.
+    const links = linkReaderFor(ctx, auth.userId);
+    const parent = await links.row("tasks", task.parent_id);
     const allChildren = await ctx.db
       .query("tasks")
       .withIndex("by_parent_id", (q) => q.eq("parent_id", task!._id))
       .collect();
     // Same active predicate as every other surface (chip, context, close-guard)
     // so the count `cast task show` prints matches them all.
-    const children = allChildren.filter((c: any) => isActiveTask(c));
+    const children = await links.only("tasks", allChildren.filter((c: any) => isActiveTask(c)));
 
     // The audit trail: who made the task and every recorded change since. The
     // web page shows the same rows in its Activity timeline.
@@ -2383,7 +2384,7 @@ export const update = mutation({
       // session the task's one owner and moves its own focus here, so a
       // session bound to another task rebinds rather than silently staying.
       if (explicitStart) {
-        releasedOwners = (await claimTaskOwnership(ctx, conv, task, { take: args.take === true, now })).released;
+        releasedOwners = (await claimTaskOwnership(ctx, conv, task, { take: args.take === true, now, viewer: auth.userId })).released;
         // The binding may file the session under the lead that owns the work (S35).
         await ctx.scheduler.runAfter(0, internal.sessionOwnership.reconcileHold, { conversation_id: conv._id });
         if (task.plan_id && !conv.active_plan_id) {
@@ -2565,7 +2566,7 @@ async function deliverCommentToOwner(
   const [owner] = await boundSessionsOf(ctx, task);
   if (!owner) return null;
   if (!(await isSessionWorking(ctx, owner, Date.now()))) return null;
-  if (!(await canSendProductMessage(ctx, c.actorId, owner))) return null;
+  if (!(await canSendProductMessage(ctx, c.actorId, owner)) || await refusedAsDone(ctx, c.actorId, owner)) return null;
   await enqueuePendingMessage(ctx, owner, c.actorId, {
     content: formatTaskCommentMessage({ task: task.short_id, title: task.title ?? "", from: c.from, body: c.text.trim() }),
     client_id: `task-comment:${c.commentId}`,
@@ -2922,8 +2923,9 @@ export const context = query({
     // matching the depth cap. Assignee names included so a second agent can
     // tell which open subtasks are already claimed.
     let parent: { short_id: string; title: string; status: string } | null = null;
+    const links = linkReaderFor(ctx, auth.userId);
     if (task.parent_id) {
-      const p: any = await ctx.db.get(task.parent_id);
+      const p: any = await links.row("tasks", task.parent_id);
       if (p && isSameWorkspace(p, workspaceForResource(task))) {
         parent = { short_id: p.short_id, title: p.title, status: p.status };
       }
@@ -2939,8 +2941,7 @@ export const context = query({
         .withIndex("by_parent_id", (q: any) => q.eq("parent_id", parentId))
         .collect();
       const out: any[] = [];
-      for (const c of children) {
-        if (!isActiveTask(c)) continue;
+      for (const c of await links.only("tasks", children.filter(isActiveTask))) {
         out.push({
           short_id: c.short_id,
           title: c.title,
@@ -2954,10 +2955,10 @@ export const context = query({
     };
     const subtasks = await describeChildren(task._id, 1);
     const subtaskProgress = subtasks.length > 0
-      ? subtaskProgressOf(await ctx.db
+      ? subtaskProgressOf(await links.only("tasks", await ctx.db
           .query("tasks")
           .withIndex("by_parent_id", (q: any) => q.eq("parent_id", task._id))
-          .collect())
+          .collect()))
       : null;
 
     return {
@@ -4108,7 +4109,7 @@ export async function spawnSessionForTask(
   await addConversationToWorkItem(ctx, userId, "task", task, conversationId);
   // The launcher chose this session to do the work: it becomes the task's one
   // owner, and any earlier bound session lets go.
-  await claimTaskOwnership(ctx, await ctx.db.get(conversationId), task, { take: true, now });
+  await claimTaskOwnership(ctx, await ctx.db.get(conversationId), task, { take: true, now, viewer: userId });
   await ctx.scheduler.runAfter(0, internal.sessionOwnership.reconcileHold, { conversation_id: conversationId });
 
   // NB: intentionally do NOT reassign the task to "agent" — the launcher stays
@@ -4157,6 +4158,16 @@ export async function notePickupOnIssue(ctx: any, task: any, conversationId: Id<
   await schedulePushComment(ctx, task, await insertTaskComment(ctx, task._id, { author: "codecast", text, comment_type: "note", conversation_id: conversationId }));
 }
 
+/** A person's start of a task, from the app or the CLI, refused where the machine lacks the agent. */
+async function startTaskSession(ctx: any, userId: Id<"users">, shortId: string, opts: NonNullable<Parameters<typeof spawnSessionForTask>[3]>) {
+  const task = await ctx.db.query("tasks").withIndex("by_short_id", (q: any) => q.eq("short_id", shortId)).first();
+  if (!task) throw new Error("Task not found");
+  if (!(await canLaunchTaskSession(ctx, userId, task))) throw new Error("Unauthorized");
+  const started = await spawnSessionForTask(ctx, userId, task, opts);
+  await refuseMissingAgent(ctx, userId, started.conversationId, opts.target_device_id);
+  return started;
+}
+
 export const assignToAgent = mutation({
   args: {
     short_id: v.string(),
@@ -4168,15 +4179,7 @@ export const assignToAgent = mutation({
   handler: async (ctx, { short_id, agent_type, initial_message }) => {
     const userId = await getAuthUserId(ctx);
     if (!userId) throw new Error("Not authenticated");
-
-    const task = await ctx.db
-      .query("tasks")
-      .withIndex("by_short_id", (q) => q.eq("short_id", short_id))
-      .first();
-    if (!task) throw new Error("Task not found");
-    if (!(await canLaunchTaskSession(ctx, userId, task))) throw new Error("Unauthorized");
-
-    return await spawnSessionForTask(ctx, userId, task, { agent_type, initial_message, person_start: true });
+    return await startTaskSession(ctx, userId, short_id, { agent_type, initial_message, person_start: true });
   },
 });
 
@@ -4196,15 +4199,7 @@ export const spawnForTask = mutation({
   handler: async (ctx, args) => {
     const auth = await verifyApiToken(ctx, args.api_token);
     if (!auth) throw new Error("Unauthorized");
-
-    const task = await ctx.db
-      .query("tasks")
-      .withIndex("by_short_id", (q) => q.eq("short_id", args.short_id))
-      .first();
-    if (!task) throw new Error("Task not found");
-    if (!(await canLaunchTaskSession(ctx, auth.userId, task))) throw new Error("Unauthorized");
-
-    return await spawnSessionForTask(ctx, auth.userId, task, {
+    return await startTaskSession(ctx, auth.userId, args.short_id, {
       agent_type: args.agent_type,
       initial_message: args.initial_message,
       isolated: args.isolated,

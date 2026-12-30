@@ -12,6 +12,7 @@
 // (bench/bootGraph.guard.test.ts), and no CLI command places inbox rows.
 //
 // PURE isomorphic code, like inboxProjection.ts.
+import { threadStateAskRow, threadStateRows } from "./threadState";
 import { AGENT_IDLE_GRACE_MS, DORMANT_CLAIM_TTL_MS, HEARTBEAT_ALIVE_MS, STATUS_TRUST_TTL_MS } from "./agentStatus";
 import { isLoopFresh, LOOP_OVERDUE_GRACE_MS } from "./loopState";
 import { openTasksVouchForWaiting } from "./openTasks";
@@ -77,6 +78,8 @@ export function rowLiveDeadlines(row: LiveFactsRow): Array<number | null> {
     u + PARKED_WAKE_TTL_MS,
     // A pin outliving its hold over a machine that does not serve it (rowMachineWaitHeld).
     machineWaitEnds(row),
+    // A stop no recovery pass came back to (rowRecoveryWaits).
+    row.recovery_until ?? null,
   ];
 }
 
@@ -84,11 +87,11 @@ export function rowLiveDeadlines(row: LiveFactsRow): Array<number | null> {
 // wrong with each kind. "blocker", an open task on the held task's
 // blocked_by, is recomputed on every task write, so it is exact. "wait" (a PR,
 // decision or time wait) rests on a webhook or a job that can be lost, so it
-// counts only for PARKED_WAKE_TTL_MS of quiet. "run" executes on the
-// spawner's machine, whose daemon resumes its runner and resumes the spawner
-// with the run's end whether its pane lives or not, so the session's own
-// heartbeat says nothing about the run (a parked pane exits or hibernates,
-// ct-112910); a machine that is off holds the run live until it returns.
+// counts only for PARKED_WAKE_TTL_MS of quiet. "run" executes on whatever
+// machine took it, whose daemon resumes its runner, and the run's end resumes
+// the spawner whether its pane lives or not, so the session's own heartbeat
+// says nothing about the run (a parked pane exits or hibernates, ct-112910);
+// a machine that is off holds the run live until it returns.
 // Since a hung runner is never resumed and a runner that keeps dying runs out
 // of resumes, it counts only for PARKED_WAKE_TTL_MS of quiet. "worker", a fleet worker
 // still holding its slot, ends by its own declaration or a drain's at-rest
@@ -193,11 +196,24 @@ export function rowVerifiedWake(
   );
 }
 
+/** Codecast continues this stopped session by itself: the recovery pass wrote
+ *  when it looks again (convex lib/recoveryWait.ts), and that time is ahead. */
+export function rowRecoveryWaits(row: { pending_api_error?: boolean | null; pending_api_error_kind?: string | null; recovery_until?: number | null }, epoch: number): boolean {
+  return row.pending_api_error === true && (row.pending_api_error_kind === "limit" || row.pending_api_error_kind === "auth") && (row.recovery_until ?? 0) > epoch;
+}
+
 // conversations.start_queue_key: set while the session waits in the work queue
 // (convex/workQueue.ts). Only the wake inputs read it.
 export type QueueRow = { start_queue_key?: number | null };
 
-export type WakeInputs = Pick<WorkStateInput, "verifiedWake" | "parkedWakeLive" | "prioritySleep" | "pinPredatesTurn" | "pinSpeaks" | "dormantClaimExpired" | "startQueued" | "machineWaitHeld">;
+/** Why the row's queued message waits on a screen only the person can clear, or
+ *  null. A running turn outranks it: the screen the hold read has moved on. */
+export function sendHeldReason(row: Pick<MachineWaitRow, "has_pending_messages" | "send_held">, trustedStatus: string | null | undefined): string | null {
+  if (!row.has_pending_messages || !row.send_held) return null;
+  return trustedStatus === "working" || trustedStatus === "thinking" || trustedStatus === "compacting" ? null : row.send_held;
+}
+
+export type WakeInputs = Pick<WorkStateInput, "machineQueued" | "limitWait" | "recoveryWait" | "personAsk" | "verifiedBlockWait" | "verifiedWake" | "parkedWakeLive" | "prioritySleep" | "pinPredatesTurn" | "pinSpeaks" | "dormantClaimExpired" | "startQueued" | "machineWaitHeld" | "sendHeld">;
 
 // The wake and pin inputs of classifyWorkState, from the row. Every caller
 // (placeProjectableRow, cast sessions, the needs-input push) takes them from
@@ -208,20 +224,46 @@ export type WakeInputs = Pick<WorkStateInput, "verifiedWake" | "parkedWakeLive" 
 // with no verified wake, quiet past DORMANT_CLAIM_TTL_MS.
 export function rowWakeInputs(
   row: Parameters<typeof rowVerifiedWake>[0] & Pick<ProjectableInboxRow, "last_turn_at" | "thread_state_at" | "thread_state_status">
-    & Partial<Pick<ProjectableInboxRow, "last_turn_allows_park" | "last_message_preview" | "last_user_message" | "last_turn_origin" | "settle_verdict" | "settle_verdict_at">> & QueueRow & MachineWaitRow,
+    & Partial<Pick<ProjectableInboxRow, "pin_predates_user_message" | "pending_api_error" | "pending_api_error_kind" | "recovery_until" | "settle_ask" | "thread_state" | "last_turn_allows_park" | "last_message_preview" | "last_user_message" | "last_turn_origin" | "settle_verdict" | "settle_verdict_at">> & QueueRow & MachineWaitRow,
   status: { trusted: string | null | undefined; raw: string | null | undefined },
   epoch: number,
   childProducing = false,
 ): WakeInputs {
+  const current = isSettleVerdictCurrent(row) && (row.settle_verdict_at ?? 0) >= (row.thread_state_at ?? 0);
   const verifiedWake = childProducing || rowVerifiedWake(row, epoch);
-  const carried = rowPinCarried(row);
+  const pinAsks = () => !!row.thread_state && !!threadStateAskRow(threadStateRows(`.\n${row.thread_state}`));
+  const machineQueued = row.pending_since != null && row.person_waiting_since == null;
+  // The classifier said the agent stopped with its own work left. A verified
+  // wake resumes that work, so the hint leaves a dormant pin carried. An ask
+  // that only lacks its need may be a real question, so it does not.
+  const resumeHint = current && row.settle_verdict === "needs_input" && !!row.settle_ask?.stalled && !row.settle_ask.need;
+  const carried = rowPinCarried(row) ||
+    (resumeHint && verifiedWake && row.thread_state_status === "dormant" && !pinAsks() && rowPinCarried({ ...row, settle_verdict: null }));
   const pinPredatesTurn = rowPinPredatesTurn(row) && !carried;
   // A carried pin speaks over the daemon's idle too: the daemon reports idle
   // after any turn the agent did not re-pin, and that turn was a machine's.
   const pinSpeaks = status.trusted === "idle" && (carried || (status.raw === "working" && row.last_turn_at != null && !pinPredatesTurn));
+  const personAsk = (current && row.settle_verdict === "needs_input" && !!row.settle_ask?.need) ||
+    (machineQueued && !pinPredatesTurn && row.thread_state_status === "blocked" && pinAsks());
+  // An ask the person has not answered outlasts the stop: a machine's turn since the pin is no answer.
+  const recoveryWait = rowRecoveryWaits(row, epoch) && !personAsk && !((!pinPredatesTurn || row.last_turn_origin === "machine") && pinAsks());
   const claim = status.trusted === "dormant" || (pinSpeaks && row.thread_state_status === "dormant");
   return {
     verifiedWake,
+    machineQueued,
+    // An automatic tick can itself hit the limit. Its untyped resume hint
+    // doesn't cancel the wake. A person's turn or a real question still wins.
+    recoveryWait,
+    limitWait: recoveryWait || (row.pending_api_error_kind === "limit" && verifiedWake &&
+      (!pinPredatesTurn || (row.last_turn_origin === "machine" && !row.pin_predates_user_message &&
+        current && !!row.settle_ask && !row.settle_ask.need)) &&
+      row.thread_state_status === "dormant" && !pinAsks()),
+    // A stalled verdict may also file as needs_input but has no human need.
+    personAsk,
+    verifiedBlockWait: verifiedWake && row.thread_state_status === "blocked" &&
+      !!row.thread_state && !!row.thread_state_at && row.settle_verdict === "machine_wait" &&
+      current &&
+      !pinAsks(),
     // Like every structural park, only while the machine delivered the last
     // turn: a person who spoke last reads the answer under Done.
     parkedWakeLive: rowParkedWakeLive(row, epoch) && rowLastTurnAllowsPark(row),
@@ -234,6 +276,7 @@ export function rowWakeInputs(
     // Waiting in the work queue: no process yet, and the queue's drain starts it.
     startQueued: row.start_queue_key != null,
     machineWaitHeld: rowMachineWaitHeld(row, pinPredatesTurn, epoch),
+    sendHeld: sendHeldReason(row, status.trusted) !== null,
   };
 }
 
