@@ -14,14 +14,17 @@ const KEEP = 500;
 let lastMs = 0;
 let counter = 0;
 
-/** An id of OpenCode's own shape (`msg_` + 12 hex of time and a counter + 14 random characters), so the messages keep their order. */
-export function opencodeMessageId(now = Date.now()): string {
+/** An id of OpenCode's own shape (`<prefix>` + 12 hex of time and a counter + 14 random characters), so the ids keep their order. */
+export function opencodeId(prefix: "msg_" | "ses_", now = Date.now()): string {
   if (now !== lastMs) { lastMs = now; counter = 0; }
   counter++;
   const value = BigInt(now) * 0x1000n + BigInt(counter);
   const time = Array.from({ length: 6 }, (_, i) => Number((value >> BigInt(40 - 8 * i)) & 0xffn).toString(16).padStart(2, "0")).join("");
-  return `msg_${time}${Array.from(randomBytes(14), (b) => CHARS[b % 62]).join("")}`;
+  return `${prefix}${time}${Array.from(randomBytes(14), (b) => CHARS[b % 62]).join("")}`;
 }
+
+export const opencodeMessageId = (now = Date.now()): string => opencodeId("msg_", now);
+export const opencodeSessionId = (now = Date.now()): string => opencodeId("ses_", now);
 
 const fileOf = (dir: string, sessionId: string) => path.join(dir, "ledgers", `${sessionId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
 

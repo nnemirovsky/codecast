@@ -15,6 +15,8 @@ import * as path from "node:path";
 
 const WORKTREE_SEGMENT = "/.codecast/worktrees/";
 const KEEP = /^(PORT_[A-Z0-9_]+|CODECAST_PORT_[A-Z0-9_]+|CODECAST_WORKTREE_(PATH|NAME)|CODECAST_BRANCH|CODECAST_RESOURCE_INDEX)$/;
+/** Is this one of the names a worktree's workspace state exports into a session (its ports and identity)? */
+export const isWorktreeEnvName = (name: string): boolean => KEEP.test(name);
 /** The reserved record `cast ws root` writes for the main checkout (workspace/lifecycle.ts ROOT_WORKSPACE_NAME). */
 const ROOT_WORKSPACE_NAME = "shared-checkout";
 

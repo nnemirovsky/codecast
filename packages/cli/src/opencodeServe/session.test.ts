@@ -172,7 +172,7 @@ describe("sending", () => {
     const f = serve();
     const { session } = open(f);
     await session.ready;
-    await expect(session.sendMessage("m1", "/undo")).rejects.toThrow("/undo runs only in OpenCode's terminal");
+    await expect(session.sendMessage("m1", "/undo")).rejects.toThrow("/undo does not work in a session without a terminal yet");
     expect(prompts(f)).toHaveLength(0);
     // Text that only looks like one goes through.
     await session.sendMessage("m2", "/etc/hosts has the wrong entry");
@@ -335,12 +335,14 @@ describe("Stop", () => {
 });
 
 describe("the server going away", () => {
-  test("a server that dies in a turn ends the turn with a failure the person sees, and the next message starts it again", async () => {
+  test("a server that dies in a turn and cannot be brought back ends the turn with a failure the person sees, and the next message starts it again", async () => {
     let f = serve();
-    const { session, events } = open(() => f);
+    let down = false;
+    const { session, events } = open(() => { if (down) throw new Error("cannot start"); return f; });
     await session.ready;
     await session.sendMessage("m1", "go");
     await pollUntil(() => session.status === "working", "working");
+    down = true;
     f.stop();
     await pollUntil(() => events.results.length === 1, "the turn's failure", { ms: 10_000 });
     expect(events.results[0]!.isError).toBe(true);
@@ -348,9 +350,24 @@ describe("the server going away", () => {
     expect(session.lastError?.message).toContain("OpenCode server stopped");
     expect(session.status).toBe("idle");
     // A new server (the old one's process is gone) holding the same session.
+    down = false;
     f = serve();
     const id = await session.sendMessage("m2", "again");
     expect(f.messages.map((m) => m.id)).toEqual([id]);
+  });
+
+  test("one look that fails says nothing about the turn: a timeout or a 5xx from a server that is still there ends nothing", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    await session.sendMessage("m1", "go");
+    await pollUntil(() => session.status === "working", "working");
+    // The server answers its list of what is running with errors for a while, then recovers: still the same turn.
+    const real = f.requests.length;
+    f.failActive = 3;
+    await pollUntil(() => f.requests.slice(real).filter((r) => r.path === "/api/session/active").length >= 4, "four looks", { ms: 10_000 });
+    expect(events.results).toEqual([]);
+    expect(session.status).toBe("working");
   });
 
   test("a server replaced under a running turn is a failure, never a success, and is reported once", async () => {
@@ -379,5 +396,359 @@ describe("the server going away", () => {
     await pollUntil(() => f.streams() === 1, "the stream again", { ms: 10_000 });
     f.startTurn(SES);
     await pollUntil(() => session.status === "working", "working through the new stream");
+  });
+});
+
+const colorForm = { title: "Pick", fields: [{ key: "color", type: "string", title: "Color?", required: true, options: [{ value: "r", label: "Red" }, { value: "g", label: "Green" }] }] };
+
+describe("questions the server asks through forms", () => {
+  test("a question to pick from opens the question card, and the pick goes back in the form's own type, once", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    f.askForm(SES, colorForm);
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    const card = events.permissions[0]!;
+    expect(card.toolName).toBe("AskUserQuestion");
+    expect(card.input).toEqual({ questions: [{ question: "Color?", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }] });
+    expect(session.status).toBe("needs_input");
+    expect(session.answer(card.requestId, { behavior: "allow", updatedInput: { answers: { "Color?": "Green" } } })).toBe(true);
+    expect(session.answer(card.requestId, { behavior: "allow", updatedInput: { answers: { "Color?": "Red" } } })).toBe(false);
+    await pollUntil(() => f.formReplies.length === 1, "the reply");
+    expect(f.formReplies).toEqual([{ sessionID: SES, formID: card.requestId, answer: { color: "g" } }]);
+    await pollUntil(() => events.settled.length === 1, "settled");
+    expect(events.settled).toEqual([[card.requestId, "answer"]]);
+    expect(session.status).toBe("idle");
+  });
+
+  test("several questions, a list to pick several from, a yes or no and a hidden field with its default are one form", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    const form = f.askForm(SES, { title: "Setup", fields: [
+      { key: "tools", type: "multiselect", title: "Which tools?", options: [{ value: "lint", label: "Linter" }, { value: "fmt", label: "Formatter" }, { value: "ts", label: "Types" }] },
+      { key: "ci", type: "boolean", title: "Run in CI?" },
+      { key: "token", type: "string", hidden: true, default: "secret-default" },
+    ] });
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    expect((events.permissions[0]!.input as { questions: unknown[] }).questions).toHaveLength(2);
+    session.answer(form.id, { behavior: "allow", updatedInput: { answers: { "Which tools?": "Linter, Types", "Run in CI?": "No" } } });
+    await pollUntil(() => f.formReplies.length === 1, "the reply");
+    expect(f.formReplies[0]!.answer).toEqual({ token: "secret-default", tools: ["lint", "ts"], ci: false });
+  });
+
+  test("a question answered in the person's own words takes the words as its answer, in its own type", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    const form = f.askForm(SES, { title: "Count", fields: [{ key: "n", type: "integer", title: "How many?", required: true }] });
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    const { OWN_WORDS_PREFIX } = await import("../claudeSdk/pollAnswer.js");
+    session.answer(form.id, { behavior: "deny", message: `${OWN_WORDS_PREFIX}7` });
+    await pollUntil(() => f.formReplies.length === 1, "the reply");
+    expect(f.formReplies[0]!.answer).toEqual({ n: 7 });
+  });
+
+  test("dismissed, or answered in words that are no answer, cancels the form and carries the person's words to the asker", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    const form = f.askForm(SES, colorForm);
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    const { OWN_WORDS_PREFIX } = await import("../claudeSdk/pollAnswer.js");
+    session.answer(form.id, { behavior: "deny", message: `${OWN_WORDS_PREFIX}neither, I want blue` });
+    await pollUntil(() => f.formCancels.length === 1, "the cancel");
+    expect(f.formCancels[0]!.message).toContain("neither, I want blue");
+    expect(f.formReplies).toEqual([]);
+  });
+
+  test("a form with a field that cannot be shown honestly is cancelled, the asker is told why, and the person sees it", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    f.askForm(SES, { title: "Sign in", fields: [{ key: "authorization", type: "external", url: "https://example.com/login", title: "Log in" }] });
+    await pollUntil(() => f.formCancels.length === 1, "the cancel");
+    expect(f.formCancels[0]!.message).toContain("needs a step outside codecast");
+    expect(events.permissions).toEqual([]);
+    await pollUntil(() => events.results.length === 1, "told");
+    expect(events.results[0]).toMatchObject({ isError: true, error: { message: expect.stringContaining("cannot be answered here") } });
+    expect(session.status).toBe("idle");
+  });
+
+  test("an answer the server does not accept cancels the form with its words, and the person is told", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    const form = f.askForm(SES, { title: "Pick", fields: [{ key: "tools", type: "multiselect", title: "Which?", minItems: 2, options: [{ value: "a", label: "A" }, { value: "b", label: "B" }] }] });
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    f.rejectFormReply = "pick at least 2";
+    session.answer(form.id, { behavior: "allow", updatedInput: { answers: { "Which?": "A" } } });
+    await pollUntil(() => f.formCancels.length === 1, "the cancel");
+    expect(f.formCancels[0]!.message).toContain("was not accepted: ");
+    expect(f.formCancels[0]!.message).toContain("pick at least 2");
+    await pollUntil(() => events.results.some((r) => r.error?.message.includes("did not accept")), "told");
+  });
+
+  test("auto mode never answers a question", async () => {
+    const f = serve();
+    const { session, events } = open(f, ["--auto"]);
+    await session.ready;
+    f.askForm(SES, colorForm);
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(f.formReplies).toEqual([]);
+    expect(f.formCancels).toEqual([]);
+    await session.setPermissionMode("bypassPermissions");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(f.formReplies).toEqual([]);
+    expect(session.pending).toHaveLength(1);
+  });
+
+  test("the server's own lists catch a form whose event was missed, a subagent's included, and close one answered elsewhere", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    f.muted = true;
+    f.askForm(SES, colorForm);
+    f.sessions.set("ses_child", { id: "ses_child", directory: "/work", parentID: SES });
+    const child = f.askForm("ses_child", { title: "Child asks", fields: [{ key: "ok", type: "boolean", title: "Fine?" }] });
+    await pollUntil(() => events.permissions.length === 2, "both found by the lists", { ms: 10_000 });
+    expect(events.permissions.map((p) => p.input as { questions: Array<{ question: string }> }).map((i) => i.questions[0]!.question).sort()).toEqual(["Color?", "Fine?"]);
+    // Answered in OpenCode's own terminal meanwhile: the card closes.
+    f.forms.delete(child.id);
+    await pollUntil(() => events.settled.some(([id]) => id === child.id), "settled by the list", { ms: 10_000 });
+    expect(events.settled.find(([id]) => id === child.id)![1]).toBe("abort");
+  });
+
+  test("a form that belongs to no session (MCP's global one) is not this session's to show or cancel", async () => {
+    const f = serve();
+    const { session, events } = open(f);
+    await session.ready;
+    f.askForm("global", { title: "Sign in", fields: [{ key: "k", type: "string" }] });
+    await new Promise((r) => setTimeout(r, 400));
+    expect(events.permissions).toEqual([]);
+    expect(f.formCancels).toEqual([]);
+  });
+});
+
+describe("the session's own environment", () => {
+  test("is uploaded before the first message, without the server's password, and again on a new server", async () => {
+    let f = serve();
+    const { session } = open(() => f, [], { environment: async () => ({ PATH: "/bin", PORT_WEB: "4100", CODECAST_LAUNCH_TOKEN: "t1" }) });
+    await session.ready;
+    await session.sendMessage("m1", "hello");
+    expect(f.environmentUploads).toEqual([{ sessionID: SES, variables: { PATH: "/bin", PORT_WEB: "4100", CODECAST_LAUNCH_TOKEN: "t1" } }]);
+    const order = f.requests.filter((r) => (r.method === "PUT" && r.path.endsWith("/environment")) || r.path.endsWith("/prompt")).map((r) => r.method);
+    expect(order).toEqual(["PUT", "POST"]);
+    await session.sendMessage("m2", "again");
+    expect(f.environmentUploads).toHaveLength(1);
+    // A new server knows no environment of any session.
+    f.stop();
+    f = serve();
+    (session as unknown as { lose(): void }).lose();
+    await session.sendMessage("m3", "after the restart");
+    expect(f.environmentUploads).toHaveLength(1);
+  });
+
+  test("a message is not sent when the environment could not be set, and that is an error to retry, not a refusal", async () => {
+    const f = serve();
+    const { session } = open(f, [], { environment: async () => { throw new Error("no environment"); } });
+    await session.ready;
+    const err = await session.sendMessage("m1", "hello").catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(OpencodeRefusedError);
+    expect(err.message).toContain("was not sent");
+    expect(prompts(f)).toHaveLength(0);
+  });
+
+  test("a subagent's session gets the environment as soon as it is known", async () => {
+    const f = serve();
+    const { session } = open(f, [], { environment: async () => ({ PORT_WEB: "4100" }) });
+    await session.ready;
+    await pollUntil(() => f.streams() === 1, "the stream");
+    f.sessions.set("ses_child", { id: "ses_child", directory: "/work", parentID: SES });
+    f.publish("session.created", { sessionID: "ses_child", parentID: SES });
+    await pollUntil(() => f.environments.has("ses_child"), "the child's environment");
+    expect(f.environments.get("ses_child")).toEqual({ PORT_WEB: "4100" });
+    // A session of nobody's is given nothing.
+    f.sessions.set("ses_other", { id: "ses_other", directory: "/work" });
+    f.publish("session.created", { sessionID: "ses_other" });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(f.environments.has("ses_other")).toBe(false);
+  });
+});
+
+describe("a message that was not sent is not a refusal", () => {
+  test("a session that has stopped, or a server that is not there, is an error the daemon retries", async () => {
+    const f = serve();
+    const { session } = open(f);
+    await session.ready;
+    await session.stop();
+    const err = await session.sendMessage("m1", "hello").catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(OpencodeRefusedError);
+    expect(err.refused).toBeUndefined();
+    let down = false;
+    const g = serve();
+    const second = open(() => { if (down) throw new Error("no server"); return g; });
+    await second.session.ready;
+    down = true;
+    (second.session as unknown as { lose(): void }).lose();
+    const e2 = await second.session.sendMessage("m2", "hello").catch((e) => e);
+    expect(e2).not.toBeInstanceOf(OpencodeRefusedError);
+    expect(e2.message).toContain("not sent");
+  });
+
+  test("only the server's own no and a command that does not work here are refusals", async () => {
+    const f = serve();
+    f.commands = ["mine"];
+    const { session } = open(f);
+    await session.ready;
+    f.refuseNext = { status: 400, tag: "InvalidRequestError" };
+    const no = await session.sendMessage("m1", "hello").catch((e) => e);
+    expect(no).toBeInstanceOf(OpencodeRefusedError);
+    const custom = await session.sendMessage("m2", "/mine now").catch((e) => e);
+    expect(custom).toBeInstanceOf(OpencodeRefusedError);
+    expect(custom.message).toContain("/mine is a command of yours");
+    expect(custom.message).toContain("does not work in a session without a terminal yet");
+    expect(prompts(f)).toHaveLength(1);
+  });
+
+  test("a list of commands that cannot be had never blocks a message", async () => {
+    const f = serve();
+    const { session } = open(f, [], { commands: async () => { throw new Error("no list"); } });
+    await session.ready;
+    await session.sendMessage("m1", "/mine now");
+    expect(prompts(f)).toHaveLength(1);
+  });
+});
+
+describe("what a look at the server is told, and when", () => {
+  test("a turn that started while a look was asking is not ended by the look's older answer", async () => {
+    const f = serve();
+    const { session, events } = open(f, [], { reconcileMs: 60_000 });
+    await session.ready;
+    await pollUntil(() => f.streams() === 1, "the stream");
+    let release!: () => void;
+    f.holdActive = new Promise<void>((r) => { release = r; });
+    const look = session.reconcile();
+    await pollUntil(() => f.requests.some((r) => r.path === "/api/session/active"), "the look asking");
+    f.holdActive = null;
+    // The look's answer says nothing is running. Then the turn starts, and the event arrives before the answer does.
+    f.startTurn(SES);
+    await pollUntil(() => session.status === "working", "working");
+    release();
+    await look;
+    expect(session.status).toBe("working");
+    expect(events.results).toEqual([]);
+  });
+
+  test("a card that was shown while a look was asking is not settled by the look's older answer", async () => {
+    const f = serve();
+    const { session, events } = open(f, ["--auto"], { reconcileMs: 60_000 });
+    await session.ready;
+    await pollUntil(() => f.streams() === 1, "the stream");
+    let release!: () => void;
+    f.holdActive = new Promise<void>((r) => { release = r; });
+    const look = session.reconcile();
+    await pollUntil(() => f.requests.some((r) => r.path === "/api/session/active"), "the look asking");
+    f.holdActive = null;
+    f.askPermission(SES, { action: "external_directory", resources: ["/etc"], metadata: { required: true } });
+    await pollUntil(() => events.permissions.length === 1, "the card");
+    release();
+    await look;
+    // The look went on to list the requests after the hold: the card is there, and stays.
+    expect(events.settled).toEqual([]);
+    expect(session.pending).toHaveLength(1);
+  });
+
+  test("looks never overlap", async () => {
+    const f = serve();
+    const { session } = open(f, [], { reconcileMs: 60_000 });
+    await session.ready;
+    let release!: () => void;
+    f.holdActive = new Promise<void>((r) => { release = r; });
+    const before = f.requests.filter((r) => r.path === "/api/session/active").length;
+    const a = session.reconcile();
+    const b = session.reconcile();
+    await pollUntil(() => f.requests.filter((r) => r.path === "/api/session/active").length === before + 1, "one look asking");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(f.requests.filter((r) => r.path === "/api/session/active").length).toBe(before + 1);
+    f.holdActive = null;
+    release();
+    await Promise.all([a, b]);
+  });
+
+  test("a message taken is work in progress even when every event is missed, and ends when a look finds the run over", async () => {
+    const f = serve();
+    const { session, events } = open(f, [], { reconcileMs: 100 });
+    await session.ready;
+    f.muted = true;
+    await session.sendMessage("m1", "go");
+    expect(session.status).toBe("working");
+    // The run began and failed while no event could be heard.
+    f.endTurn(SES, "failed");
+    await pollUntil(() => events.results.length === 1, "found by a look", { ms: 10_000 });
+    expect(events.results[0]).toMatchObject({ subtype: "error", isError: true });
+    expect(session.status).toBe("idle");
+  });
+
+  test("a look that finds a missed end says how it ended when the server can tell", async () => {
+    for (const how of ["interrupted", "succeeded"] as const) {
+      const f = serve();
+      const { session, events } = open(f, [], { reconcileMs: 100 });
+      await session.ready;
+      await session.sendMessage("m1", "go");
+      await pollUntil(() => session.status === "working", "working");
+      f.muted = true;
+      f.endTurn(SES, how);
+      await pollUntil(() => events.results.length === 1, "found by a look", { ms: 10_000 });
+      expect(events.results[0]).toMatchObject({ subtype: how === "interrupted" ? "interrupted" : "success", isError: false });
+    }
+  });
+
+  test("a message the server took but never started a run for is given up on after a while, without a result", async () => {
+    const f = serve();
+    f.noTurn = true;
+    const { session, events } = open(f, [], { reconcileMs: 100, expectMs: 600 });
+    await session.ready;
+    await session.sendMessage("m1", "go");
+    expect(session.status).toBe("working");
+    await pollUntil(() => session.status === "idle", "given up", { ms: 10_000 });
+    expect(events.results).toEqual([]);
+  });
+});
+
+describe("leaving the server comes before the host is told to go", () => {
+  test("a stop leaves first and only then ends", async () => {
+    const f = serve();
+    const order: string[] = [];
+    const { session } = open(f, [], { leave: async () => { await new Promise((r) => setTimeout(r, 50)); order.push("left"); } });
+    session.on("exit", () => order.push("exit"));
+    await session.ready;
+    await session.stop();
+    expect(order).toEqual(["left", "exit"]);
+  });
+
+  test("a start that failed leaves too, before the exit", async () => {
+    const f = serve();
+    f.sessions.clear();
+    const order: string[] = [];
+    const { session } = open(f, [], { leave: async () => { await new Promise((r) => setTimeout(r, 50)); order.push("left"); } });
+    session.on("exit", () => order.push("exit"));
+    await session.ready.catch(() => {});
+    await pollUntil(() => order.includes("exit"), "the exit");
+    expect(order).toEqual(["left", "exit"]);
+  });
+
+  test("a session that is leaving does not ask for its server again", async () => {
+    const f = serve();
+    let asked = 0;
+    const { session } = open(() => { asked++; return f; }, [], { leave: async () => { await new Promise((r) => setTimeout(r, 300)); }, reconcileMs: 20 });
+    await session.ready;
+    const stopping = session.stop();
+    const during = asked;
+    await stopping;
+    expect(asked).toBe(during);
   });
 });

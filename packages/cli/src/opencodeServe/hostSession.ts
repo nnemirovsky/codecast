@@ -8,13 +8,20 @@ import { OpencodeServeSession } from "./session.js";
 import { serveKey } from "./paths.js";
 import { dialectRefusal, serveRefusal } from "./selectors.js";
 
-/** The environment the server runs in: the profile's own (its roots and credentials, nothing of the machine's login) or the machine's. */
+/**
+ * The environment the server runs in: the profile's own (its roots and credentials, nothing of the machine's login) or
+ * the machine's, which also holds the machine's managed provider keys (a terminal session without a profile has them
+ * sourced from their 0600 file, and the server would otherwise start every turn without them). A profile never meets
+ * those keys. Neither carries one session's variables: `base` is whatever process asks, and a host's is not a server's.
+ * A key changed while a server runs reaches the server that starts next, once its last session has left.
+ */
 export async function serveEnvFor(profileId: string | undefined, base: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
   if (profileId) {
     const { opencodeProfileEnv } = await import("../opencodeProfileEnv.js");
     return { ...opencodeProfileEnv(profileId, base), PATH: agentSpawnPath() };
   }
-  return { ...base, PATH: agentSpawnPath(base.HOME && `${base.HOME}/.opencode/bin`) };
+  const { serverBase, managedKeys } = await import("./sessionEnv.js");
+  return { ...(await serverBase(base)), PATH: agentSpawnPath(base.HOME && `${base.HOME}/.opencode/bin`), ...(await managedKeys()) };
 }
 
 /** The OpenCode store that holds the session's messages, read only, for what the server cannot say. */
@@ -46,7 +53,7 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
       if (!gated) {
         // 2.x only: a 1.x OpenCode runs in the terminal, and a person is told why.
         const refusal = serveRefusal(version);
-        if (refusal) throw new Error(refusal);
+        if (refusal) throw new Error(`${refusal} This session cannot run until that changes.`);
         gated = true;
       }
       const handle = await ensureServer({
@@ -57,7 +64,7 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
       const mismatch = dialectRefusal(version, handle.record.version);
       if (mismatch) {
         await (await import("./serverProcess.js")).releaseLease(key, spec.sessionId, { log });
-        throw new Error(mismatch);
+        throw new Error(`${mismatch} This session cannot run until that changes.`);
       }
       return { conn: { baseUrl: handle.baseUrl, auth: handle.auth }, key };
     },
@@ -66,5 +73,6 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
       await releaseLease(key, spec.sessionId, { log });
     },
     storeHas: (sessionId, messageId) => hasOpencodeMessage(profileId, sessionId, messageId),
+    environment: async () => (await import("./sessionEnv.js")).sessionEnvironment(await serveEnvFor(profileId, base), spec.env),
   });
 }

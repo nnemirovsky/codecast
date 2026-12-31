@@ -7,6 +7,9 @@
 import { pollDeclineText, pollMenuSteps, type PollMessage } from "../pollMessage.js";
 import type { SdkPermissionAnswer } from "./protocol.js";
 
+/** What the card's words answer says when a person typed instead of picking: what follows is theirs. */
+export const OWN_WORDS_PREFIX = "The user answered in their own words instead of picking an option: ";
+
 interface Question {
   question: string;
   multiSelect?: boolean;
@@ -22,7 +25,7 @@ export function askAnswerFromPoll(input: Record<string, unknown>, poll: PollMess
   const prose = pollDeclineText(poll);
   if (prose !== null) {
     if (!prose) return { behavior: "deny", message: "The user dismissed the question." };
-    return { behavior: "deny", message: `The user answered in their own words instead of picking an option: ${prose}` };
+    return { behavior: "deny", message: `${OWN_WORDS_PREFIX}${prose}` };
   }
   const answers: Record<string, string> = {};
   let q = 0;

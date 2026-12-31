@@ -48,9 +48,31 @@ export interface PermissionRequest {
   message?: string;
 }
 
-export interface SessionInfo { id: string; directory?: string; title?: string; parentID?: string }
+export interface SessionInfo {
+  id: string;
+  directory?: string;
+  title?: string;
+  parentID?: string;
+  /** How the last finished run ended (OpenCode records it when the session goes idle). */
+  outcome?: "succeeded" | "failed" | "interrupted";
+  /** When the latest run started and the last one ended, in milliseconds. */
+  busy?: number;
+  idle?: number;
+}
+
+/** A form OpenCode asks a person to fill (a question to the person, an elicitation): its fields as the server sent them. */
+export interface FormInfo { id: string; sessionID: string; title: string; metadata?: Record<string, unknown>; fields: Array<Record<string, unknown>> }
+
+export type FormAnswerValue = string | number | boolean | string[];
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function formsOf(data: unknown): FormInfo[] {
+  if (!Array.isArray(data)) return [];
+  return data.flatMap((f): FormInfo[] => (isRecord(f) && typeof f.id === "string" && typeof f.sessionID === "string" && Array.isArray(f.fields)
+    ? [{ id: f.id, sessionID: f.sessionID, title: typeof f.title === "string" ? f.title : "", ...(isRecord(f.metadata) ? { metadata: f.metadata } : {}), fields: f.fields.filter(isRecord) }]
+    : []));
+}
 
 export class OpencodeApi {
   private readonly doFetch: typeof fetch;
@@ -89,8 +111,13 @@ export class OpencodeApi {
     return r;
   }
 
-  async createSession(body: { directory: string; agent?: string; model?: { id: string; providerID: string; variant?: string } }): Promise<SessionInfo> {
+  /**
+   * Create a session. The id is the caller's: a create whose answer was lost is asked again under the same id and gets the
+   * same session (OpenCode returns an existing one unchanged), and can be deleted by it.
+   */
+  async createSession(body: { id?: string; directory: string; agent?: string; model?: { id: string; providerID: string; variant?: string } }): Promise<SessionInfo> {
     const r = await this.call<{ data?: { id?: string; title?: string; location?: { directory?: string } } }>("POST", "/api/session", {
+      ...(body.id ? { id: body.id } : {}),
       location: { directory: body.directory },
       ...(body.agent ? { agent: body.agent } : {}),
       ...(body.model ? { model: body.model } : {}),
@@ -103,8 +130,18 @@ export class OpencodeApi {
   /** The session, or null when the server does not hold it. */
   async getSession(id: string): Promise<SessionInfo | null> {
     try {
-      const r = await this.call<{ data?: { id?: string; parentID?: string; location?: { directory?: string } } }>("GET", `/api/session/${encodeURIComponent(id)}`);
-      return r?.data?.id ? { id: r.data.id, ...(r.data.parentID ? { parentID: r.data.parentID } : {}), ...(r.data.location?.directory ? { directory: r.data.location.directory } : {}) } : null;
+      const r = await this.call<{ data?: { id?: string; parentID?: string; outcome?: string; location?: { directory?: string }; time?: { busy?: number; idle?: number } } }>("GET", `/api/session/${encodeURIComponent(id)}`);
+      const d = r?.data;
+      if (!d?.id) return null;
+      const outcome = d.outcome === "succeeded" || d.outcome === "failed" || d.outcome === "interrupted" ? d.outcome : undefined;
+      return {
+        id: d.id,
+        ...(d.parentID ? { parentID: d.parentID } : {}),
+        ...(d.location?.directory ? { directory: d.location.directory } : {}),
+        ...(outcome ? { outcome } : {}),
+        ...(typeof d.time?.busy === "number" ? { busy: d.time.busy } : {}),
+        ...(typeof d.time?.idle === "number" ? { idle: d.time.idle } : {}),
+      };
     } catch (err) {
       if (err instanceof OpencodeApiError && err.status === 404) return null;
       throw err;
@@ -177,6 +214,52 @@ export class OpencodeApi {
       if (err instanceof OpencodeApiError && err.status === 404) return "gone";
       throw err;
     }
+  }
+
+  /** Replace the environment the session's shell commands run in (what OpenCode's terminal does with its own, before a prompt). */
+  async setEnvironment(sessionId: string, variables: Record<string, string>): Promise<void> {
+    await this.call("PUT", `/api/session/${encodeURIComponent(sessionId)}/environment`, { variables }, 10_000);
+  }
+
+  /** The forms the session is waiting on a person for. Their bus events are ephemeral, so after a gap this is the only source. */
+  async forms(sessionId: string): Promise<FormInfo[]> {
+    const r = await this.call<{ data?: unknown }>("GET", `/api/session/${encodeURIComponent(sessionId)}/form`, undefined, 10_000);
+    return formsOf(r?.data);
+  }
+
+  /** The forms pending in a directory, whichever session asked: how a subagent's form is found when its event was missed. */
+  async formsAt(directory: string): Promise<FormInfo[]> {
+    const r = await this.call<{ data?: unknown }>("GET", `/api/form?location%5Bdirectory%5D=${encodeURIComponent(directory)}`, undefined, 10_000);
+    return formsOf(r?.data);
+  }
+
+  /** Answer a form once. "gone" when the server no longer holds it, "invalid" (with the server's words) when it did not accept the answer. */
+  async formReply(sessionId: string, formId: string, answer: Record<string, FormAnswerValue>): Promise<{ kind: "replied" } | { kind: "gone" } | { kind: "invalid"; message: string }> {
+    try {
+      await this.call("POST", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}/reply`, { answer });
+      return { kind: "replied" };
+    } catch (err) {
+      if (err instanceof OpencodeApiError && (err.status === 404 || err.status === 409)) return { kind: "gone" };
+      if (err instanceof OpencodeApiError && err.status >= 400 && err.status < 500) return { kind: "invalid", message: err.message };
+      throw err;
+    }
+  }
+
+  /** Cancel a form, telling its asker why. "gone" when it was settled already. */
+  async formCancel(sessionId: string, formId: string, message: string): Promise<"cancelled" | "gone"> {
+    try {
+      await this.call("DELETE", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}?message=${encodeURIComponent(message)}`);
+      return "cancelled";
+    } catch (err) {
+      if (err instanceof OpencodeApiError && (err.status === 404 || err.status === 409)) return "gone";
+      throw err;
+    }
+  }
+
+  /** The names of the commands registered for a directory (a person's own, and what config adds). */
+  async commands(directory: string): Promise<Set<string>> {
+    const r = await this.call<{ data?: unknown }>("GET", `/api/command?location%5Bdirectory%5D=${encodeURIComponent(directory)}`, undefined, 10_000);
+    return new Set(Array.isArray(r?.data) ? (r!.data as unknown[]).flatMap((c) => (isRecord(c) && typeof c.name === "string" ? [c.name.toLowerCase()] : [])) : []);
   }
 
   async setModel(sessionId: string, model: { id: string; providerID: string; variant?: string }): Promise<void> {

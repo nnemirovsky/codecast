@@ -15,6 +15,8 @@
 export interface FakeMessage { id: string; sessionID: string; text: string; at: number }
 export interface FakePermission { id: string; sessionID: string; action: string; resources: string[]; metadata?: Record<string, unknown>; message?: string }
 
+export interface FakeForm { id: string; sessionID: string; title: string; metadata?: Record<string, unknown>; fields: Array<Record<string, unknown>> }
+
 export interface FakeServeOptions {
   password: string;
   pid?: number;
@@ -45,6 +47,27 @@ export interface FakeServe {
   dropStreams(): void;
   /** How many event streams are open. */
   streams(): number;
+  forms: Map<string, FakeForm>;
+  formReplies: { sessionID: string; formID: string; answer: Record<string, unknown> }[];
+  formCancels: { sessionID: string; formID: string; message: string | null }[];
+  /** The environment each session was given (`PUT /api/session/:id/environment`), in the order uploaded. */
+  environments: Map<string, Record<string, string>>;
+  environmentUploads: { sessionID: string; variables: Record<string, string> }[];
+  /** The names `GET /api/command` lists. */
+  commands: string[];
+  /** How the last run of each session ended, as `GET /api/session/:id` says it. */
+  outcomes: Map<string, "succeeded" | "failed" | "interrupted">;
+  /** Answer the next `GET /api/session/active` calls with a 503. */
+  failActive: number;
+  /** While set, `GET /api/session/active` computes its answer at once and sends it only when this settles: a slow look. */
+  holdActive: Promise<void> | null;
+  /** The next reply to a form is refused with this message (the server's own validation: a count, a range, a pattern). */
+  rejectFormReply: string | null;
+  /** True: a prompt is taken but no run starts for it (a server slow to start one, or one that never does). */
+  noTurn: boolean;
+  /** While true no event reaches any stream: what a slow or dropped reader misses. */
+  muted: boolean;
+  askForm(sessionID: string, f: { title?: string; fields: Array<Record<string, unknown>>; metadata?: Record<string, unknown> }): FakeForm;
   /** Answer the next prompts by admitting them and then dropping the connection (the answer is lost). */
   loseNextAnswers: number;
   /** Answer the next prompts with a 500 before admitting anything. */
@@ -60,19 +83,31 @@ let counter = 0;
 const nextId = (prefix: string) => `${prefix}_${Date.now().toString(36)}${(counter++).toString(36).padStart(4, "0")}`;
 
 export function startFakeServe(opts: FakeServeOptions): FakeServe {
+  const busy = new Map<string, number>();
+  const idle = new Map<string, number>();
   const sinks = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
   const state: FakeServe = {
     port: 0, url: "", password: opts.password, pid: opts.pid ?? process.pid,
     stop: () => { state.dropStreams(); server.stop(true); },
     requests: [], sessions: new Map(), messages: [], permissions: new Map(), replies: [], running: new Set(),
+    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null,
+    askForm(sessionID, f) {
+      const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, ...(f.metadata ? { metadata: f.metadata } : {}) };
+      state.forms.set(form.id, form);
+      state.publish("form.created", { form });
+      return form;
+    },
     publish(type, data) {
+      if (state.muted) return;
       const frame = encoder.encode(`data: ${JSON.stringify({ id: nextId("evt"), type, data })}\n\n`);
       for (const s of sinks) try { s.enqueue(frame); } catch {}
     },
-    startTurn(sessionID) { state.running.add(sessionID); state.publish("session.execution.started", { sessionID }); },
+    startTurn(sessionID) { state.running.add(sessionID); busy.set(sessionID, Date.now()); state.publish("session.execution.started", { sessionID }); },
     endTurn(sessionID, how = "succeeded") {
       if (!state.running.delete(sessionID)) return;
+      idle.set(sessionID, Date.now());
+      state.outcomes.set(sessionID, how);
       state.publish(`session.execution.${how}`, { sessionID });
     },
     askPermission(sessionID, p) {
@@ -109,8 +144,19 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       }
       if (p === "/api/session" && method === "POST") {
         const id = body?.id ?? nextId("ses");
+        const existing = state.sessions.get(id);
+        if (existing) return json({ data: { id, title: "t", projectID: "prj", location: { directory: existing.directory } } });
         state.sessions.set(id, { id, directory: body?.location?.directory ?? "/server/cwd", parentID: body?.parentID ?? undefined, agent: body?.agent ?? undefined, model: body?.model ?? undefined, permissions: body?.permissions ?? undefined });
+        if (body?.parentID) state.publish("session.created", { sessionID: id, parentID: body.parentID });
         return json({ data: { id, title: "t", projectID: "prj", location: { directory: state.sessions.get(id)!.directory } } });
+      }
+      if (p === "/api/command") return json({ location: { directory: "/" }, data: state.commands.map((name) => ({ name })) });
+      if (p === "/api/form") return json({ location: { directory: "/" }, data: [...state.forms.values()] });
+      if (p === "/api/session/active" && state.failActive > 0) { state.failActive--; return err("ServiceUnavailable", 503); }
+      if (p === "/api/session/active" && state.holdActive) {
+        const answer = json({ data: Object.fromEntries([...state.running].map((id) => [id, { type: "running" }])) });
+        await state.holdActive;
+        return answer;
       }
       if (p === "/api/session/active") return json({ data: Object.fromEntries([...state.running].map((id) => [id, { type: "running" }])) });
       if (p === "/api/permission/request") return json({ location: { directory: "/" }, data: [...state.permissions.values()] });
@@ -119,7 +165,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       const [, sid, rest = ""] = m;
       const session = state.sessions.get(sid);
       if (!session) return err("SessionNotFoundError", 404, { sessionID: sid });
-      if (rest === "" && method === "GET") return json({ data: { id: sid, title: "t", projectID: "prj", ...(session.parentID ? { parentID: session.parentID } : {}), location: { directory: session.directory } } });
+      if (rest === "" && method === "GET") return json({ data: { id: sid, title: "t", projectID: "prj", ...(state.outcomes.has(sid) ? { outcome: state.outcomes.get(sid) } : {}), time: { created: 1, updated: 1, ...(busy.has(sid) ? { busy: busy.get(sid) } : {}), ...(idle.has(sid) ? { idle: idle.get(sid) } : {}) }, ...(session.parentID ? { parentID: session.parentID } : {}), location: { directory: session.directory } } });
       if (rest === "" && method === "DELETE") { state.sessions.delete(sid); return new Response(null, { status: 204 }); }
       if (rest === "prompt" && method === "POST") {
         const early = opts.onPrompt?.(body, state);
@@ -131,7 +177,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         if (!item) {
           item = { id, sessionID: sid, text: body.text, at: Date.now() };
           state.messages.push(item);
-          if (body?.resume !== false) state.startTurn(sid);
+          if (body?.resume !== false && !state.noTurn) state.startTurn(sid);
         }
         // What the message says drives the fake (as fakeGrok's does): "[ask]" opens a permission request, "[end]" ends
         // the turn, "[fail]" fails it, "[required]" asks for one a person must answer. Any other turn runs until interrupted.
@@ -156,6 +202,34 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         const was = state.running.has(sid);
         state.endTurn(sid, "interrupted");
         return json({ interrupted: was });
+      }
+      if (rest === "environment" && method === "PUT") {
+        if (!body || typeof body.variables !== "object") return err("InvalidRequestError", 400);
+        state.environments.set(sid, { ...body.variables });
+        state.environmentUploads.push({ sessionID: sid, variables: { ...body.variables } });
+        return new Response(null, { status: 204 });
+      }
+      if (rest === "form" && method === "GET") return json({ data: [...state.forms.values()].filter((x) => x.sessionID === sid) });
+      const formRoute = /^form\/([^/]+)(\/reply)?$/.exec(rest);
+      if (formRoute) {
+        const form = state.forms.get(formRoute[1]);
+        if (!form || form.sessionID !== sid) return err("FormNotFoundError", 404, { formID: formRoute[1] });
+        if (formRoute[2] && method === "POST") {
+          if (state.rejectFormReply) { const message = state.rejectFormReply; state.rejectFormReply = null; return err("FormInvalidAnswerError", 422, { message }); }
+          const known = new Set(form.fields.map((f) => f.key));
+          const bad = Object.keys(body?.answer ?? {}).find((k) => !known.has(k));
+          if (bad) return err("FormInvalidAnswerError", 422, { message: `no field ${bad}` });
+          state.forms.delete(form.id);
+          state.formReplies.push({ sessionID: sid, formID: form.id, answer: structuredClone(body.answer) });
+          state.publish("form.replied", { id: form.id, sessionID: sid, answer: body.answer });
+          return new Response(null, { status: 204 });
+        }
+        if (!formRoute[2] && method === "DELETE") {
+          state.forms.delete(form.id);
+          state.formCancels.push({ sessionID: sid, formID: form.id, message: u.searchParams.get("message") });
+          state.publish("form.cancelled", { id: form.id, sessionID: sid });
+          return new Response(null, { status: 204 });
+        }
       }
       if (rest === "permission" && method === "GET") return json({ data: [...state.permissions.values()].filter((x) => x.sessionID === sid) });
       const reply = /^permission\/([^/]+)\/reply$/.exec(rest);
