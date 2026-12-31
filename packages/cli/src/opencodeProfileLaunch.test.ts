@@ -644,7 +644,8 @@ describe("the daemon's launch sites", () => {
   const source = fs.readFileSync(new URL("./daemon.ts", import.meta.url), "utf-8");
 
   test("start_session resolves the profile before tearing anything down, never sources the machine's keys, and records it on the started entry", () => {
-    const start = source.slice(source.indexOf('case "start_session": {'), source.indexOf('case "start_session": {') + 40_000);
+    const from = source.indexOf('case "start_session": {');
+    const start = source.slice(from, source.indexOf('\n      case "', from));
     const resolve = start.indexOf("startOpencodeProfileLaunch(syncServiceRef, conversationId, parsed)");
     expect(resolve).toBeGreaterThan(0);
     expect(resolve).toBeLessThan(start.indexOf("teardownConversationBackendsLive(conversationId"));
