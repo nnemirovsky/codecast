@@ -21,7 +21,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { getAllDeviceRoots, getDeviceLocalRoots } from "./lib/deviceRoots";
 import { enqueueStartSession, ownDevice } from "./lib/startQueue";
-import { agentBackendArgs, setAgentBackendHandler } from "./lib/agentBackend";
+import { saveAgentBackend } from "./lib/agentBackend";
 import { DEVICE_ONLINE_MS } from "./deviceRouting";
 import { reissueStrandedCloudSpawns } from "./cloudPlacement";
 import { reissueWaitingMigrations, settleLateResume } from "./lib/migrationReissue";
@@ -4001,7 +4001,10 @@ export const setClaudeBackend = mutation({
 });
 
 // Settings → Agents "Sessions run in": one row per agent that can run without a terminal (lib/agentBackend.ts).
-export const setAgentBackend = mutation({ args: agentBackendArgs, handler: setAgentBackendHandler });
+export const setAgentBackend = mutation({
+  args: { agent: v.string(), backend: v.union(v.literal("sdk"), v.literal("tmux")), api_token: v.optional(v.string()) },
+  handler: async (ctx, args) => await saveAgentBackend(ctx, args),
+});
 
 export const getAgentDefaultParams = query({
   args: {},
