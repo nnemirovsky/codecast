@@ -145,6 +145,29 @@ describe("OpenCode through the SDK backend", () => {
     await until(() => !fs.existsSync(file) || null, 30_000, "the ledger to go");
   }, T);
 
+  test("a start that fails leaves the ledger, so a message the person sent is never sent again under a new id", async () => {
+    const w = await opencodeWorld();
+    await w.backend.deliver("conv1", "m1", "hello");
+    const id = sentAs(w.sessionId, "m1")!;
+    const file = path.join(serveDir, "ledgers", `${w.sessionId}.json`);
+    expect(await w.sends()).toBe(1);
+    w.backend.detachAll();
+    backends.splice(backends.indexOf(w.backend), 1);
+    // Something else keeps the server up (the fake forgets its sessions with it), while a daemon whose host cannot start fails and forgets the session, which is not its end.
+    await ensureServer({ key: "machine", binary: fake.binary, cwd: w.world.dir, env: { PATH: process.env.PATH, HOME: process.env.HOME }, dir: serveDir, noLaunchd: true, lease: { id: "keep" } });
+    const bad = makeBackend(w.world, () => null, {}, ["/bin/false"], 3_000);
+    await expect(bad.backend.start("conv1", w.spec)).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 2_500));
+    expect(fs.existsSync(file)).toBe(true);
+    expect(sentAs(w.sessionId, "m1")).toBe(id);
+    // The person's retry of the same message, once a host does start, finds it and sends nothing.
+    const good = makeBackend(w.world);
+    await good.backend.start("conv1", w.spec);
+    expect(await good.backend.deliver("conv1", "m1", "hello")).toBe("sent");
+    expect(sentAs(w.sessionId, "m1")).toBe(id);
+    expect(await w.sends()).toBe(1);
+  }, T);
+
   test("the last session to leave stops the server", async () => {
     const w = await opencodeWorld();
     const pid = readRecord(servePaths("machine", serveDir))!.pid;

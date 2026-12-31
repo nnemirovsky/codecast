@@ -206,6 +206,8 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         if (body.text.includes("[form]")) setTimeout(() => state.askForm(sid, QUESTIONS), 5);
         // One free-text question, and one choice that takes words (custom).
         if (body.text.includes("[form-words]")) setTimeout(() => state.askForm(sid, { ...QUESTIONS, fields: [{ key: "q0", title: "Name", description: "What should it be called?", type: "string" }] }), 5);
+        // The same two questions, with no place for words.
+        if (body.text.includes("[form-pick]")) setTimeout(() => state.askForm(sid, { ...QUESTIONS, fields: QUESTIONS.fields.map((f) => ({ ...f, custom: false })) }), 5);
         if (body.text.includes("[form-custom]")) setTimeout(() => state.askForm(sid, { ...QUESTIONS, fields: [QUESTIONS.fields[0]!] }), 5);
         if (body.text.includes("[end]")) setTimeout(() => state.endTurn(sid), 20);
         if (body.text.includes("[fail]")) setTimeout(() => { state.running.delete(sid); state.publish("session.execution.failed", { sessionID: sid, error: { type: "provider.auth", message: "bad key", status: 401 } }); }, 20);

@@ -78,7 +78,8 @@ export interface ClaudeSdkSessionEvents {
   session: [string];
   init: [SdkInitInfo];
   permission: [SdkPermissionRequest];
-  permission_settled: [string, "answer" | "abort"];
+  /** The third is what a form was settled with, for its card (OpenCode only). */
+  permission_settled: [string, "answer" | "abort", string?];
   result: [{ subtype: string; isError: boolean; text: string | null; error: SdkTurnError | null }];
   message: [SDKMessage];
   exit: [string];

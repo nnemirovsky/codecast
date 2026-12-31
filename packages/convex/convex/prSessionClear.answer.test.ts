@@ -51,6 +51,16 @@ describe("a result the SDK backend writes when a message is no answer", () => {
     expect(await stamp(w, s)).toBeUndefined();
   });
 
+  test("the close the daemon writes for an OpenCode question nobody waits on is no answer either", async () => {
+    for (const text of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) {
+      const w = await world();
+      const s = await working(w);
+      await w.ask(s, MERGE + 30_000);
+      await w.sync(s, resultOf("toolu_q1", text));
+      expect(await stamp(w, s)).toBeUndefined();
+    }
+  });
+
   test("a person's own words typed into the question are theirs: they hold it", async () => {
     const w = await world();
     const s = await working(w);
@@ -164,6 +174,8 @@ describe("the words the filter matches are the ones the CLI writes", () => {
   test("the SDK backend's denies and the daemon's terminal closes still say what the filter expects", () => {
     const backend = read("../../cli/src/claudeSdk/backend.ts");
     for (const t of ["The user replied in chat instead of answering", "The user answered in their own words instead of picking an option:", "The user dismissed the question"]) expect(backend).toContain(t);
+    const card = read("../../cli/src/opencodeServe/formCard.ts");
+    for (const t of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) expect(card).toContain(t);
     const daemon = read("../../cli/src/daemon.ts");
     for (const t of ["Timed out in the terminal", "Closed in the terminal", "Answered from the app"]) expect(daemon).toContain(t);
   });

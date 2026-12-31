@@ -50,6 +50,24 @@ describe("a question the daemon closed", () => {
   });
 });
 
+describe("the result the daemon writes when it closes a card for an OpenCode question (cli/src/opencodeServe/forms.ts, formCard.ts)", () => {
+  const runtime = q("Which runtime?", "Bun", "Node");
+  const goals = q("What matters?", "Fast", "Small");
+  const said = (pairs: string) => `User has answered your questions: ${pairs}. You can now continue with the user's answers in mind.`;
+
+  test("picks and typed words are read back as the card's answers", () => {
+    expect(parsePollAnswers([runtime, goals], said('"Which runtime?"="Node", "What matters?"="Fast"'))).toEqual({ "Which runtime?": "Node", "What matters?": "Fast" });
+    expect(parsePollAnswers([runtime, goals], said('"Which runtime?"="Deno", "What matters?"="Fast, Small"'))).toEqual({ "Which runtime?": "Deno", "What matters?": "Fast, Small" });
+  });
+
+  test("a card closed with no one waiting says so in a short label, and reads as no answer", () => {
+    for (const closed of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) {
+      expect(parsePollAnswers([runtime], closed)).toEqual({});
+      expect(pollClosedLabel({ content: closed }, {})).toBe(closed);
+    }
+  });
+});
+
 describe("pollDeadline", () => {
   test("counts down in M:SS and expires at the deadline", () => {
     expect(pollDeadline(undefined, 0)).toBeNull();

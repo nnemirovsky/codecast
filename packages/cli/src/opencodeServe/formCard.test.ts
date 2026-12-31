@@ -13,7 +13,7 @@ import { until, fakeWorld } from "../claudeSdk/testing/harness.js";
 import { LateAnswerError } from "../lateAnswer.js";
 import { backends, makeBackend, worlds, useBackends } from "../test-helpers/sdkBackendWorld.js";
 import { OpencodeApi } from "./api.js";
-import { FormCards, type CardLine } from "./formCard.js";
+import { CLOSED_NOBODY_WAITS, CLOSED_SESSION_ENDED, FormCards, type CardLine } from "./formCard.js";
 import { sentAs } from "./ledger.js";
 import { servePaths } from "./paths.js";
 import { ensureServer, releaseLease } from "./serverProcess.js";
@@ -89,7 +89,8 @@ describe("a question of OpenCode's, on the card", () => {
     expect((await w.told()).formCancels).toEqual([]);
     // The card is closed with its result, once.
     await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
-    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: "Answered" }]);
+    // In the words Claude's own result uses, which is what the web and the phone read the picks back from.
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: `User has answered your questions: "Which runtime?"="Node", "What matters?"="Fast". You can now continue with the user's answers in mind.` }]);
     expect(cardsOf(w.post.lines)).toHaveLength(1);
   }, T);
 
@@ -126,7 +127,7 @@ describe("a question of OpenCode's, on the card", () => {
     const again = makeBackend(w.world, () => null, { post: second.post });
     await again.backend.reattachAll();
     await until(() => resultsOf(second.lines).length || null, 60_000, "the card closed");
-    expect(resultsOf(second.lines)).toEqual([{ toolUseId: formId, content: "Closed: OpenCode no longer waits for an answer" }]);
+    expect(resultsOf(second.lines)).toEqual([{ toolUseId: formId, content: CLOSED_NOBODY_WAITS }]);
   }, T);
 
   test("an answer to a question that is gone is told to the person and is not sent, as for Claude", async () => {
@@ -138,12 +139,63 @@ describe("a question of OpenCode's, on the card", () => {
     expect((await w.told()).formReplies).toHaveLength(1);
   }, T);
 
-  test("a host that dies with a question open has its card closed", async () => {
+  test("a host that dies with a question open leaves its card open, and the next host's answer closes it", async () => {
     const w = await world();
     const { formId } = await open(w, "ask me [form]");
     process.kill(readHostState(w.sessionId, w.world.hostDir)!.pid, "SIGKILL");
+    await new Promise((r) => setTimeout(r, 2500));
+    // Nothing closed it: the form is the server's, and still stands.
+    expect(resultsOf(w.post.lines)).toEqual([]);
+    expect(await w.api.forms(w.sessionId)).toHaveLength(1);
+    // The next host lists it again without a second card, and the answer typed on the card reaches the server.
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, { keys: ["1", "Right", "1", "Right"] }))).toBe("answered");
+    await until(async () => (await w.told()).formReplies.length || null, 60_000, "the answer at the server");
     await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
-    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: "Closed: the session stopped" }]);
+    expect(cardsOf(w.post.lines)).toHaveLength(1);
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: expect.stringContaining(`"Which runtime?"="Bun"`) }]);
+  }, T);
+
+  test("the end of the session closes a card its host never settled", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    await w.backend.stop("conv1", { forget: true });
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: CLOSED_SESSION_ENDED }]);
+  }, T);
+
+  test("words typed at a card of several questions answer each question that has a place for words", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, { text: "Runtime: Deno\n\nGoals: Fast, Small", display: "Runtime: Deno  ·  Goals: Fast, Small" }))).toBe("answered");
+    await until(async () => (await w.told()).formReplies.length || null, 30_000, "the answer at the server");
+    const told = await w.told();
+    expect(told.formReplies[0]!.answer).toEqual({ q0: "Deno", q1: ["Fast", "Small"] });
+    expect(told.formCancels).toEqual([]);
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: `User has answered your questions: "Which runtime?"="Deno", "What matters?"="Fast, Small". You can now continue with the user's answers in mind.` }]);
+  }, T);
+
+  test("words at a card with no place for them cancel it, and the card says the words were passed on", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form-pick]");
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, { text: "Runtime: Deno", display: "Deno" }))).toBe("answered");
+    await until(async () => (await w.told()).formCancels.length || null, 30_000, "the cancel");
+    expect((await w.told()).formReplies).toEqual([]);
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    const [closed] = resultsOf(w.post.lines);
+    expect(closed!.toolUseId).toBe(formId);
+    expect(closed!.content).toContain("Deno");
+  }, T);
+
+  test("a card whose first write failed is there once the post works (the retry by itself is proved in the card unit tests)", async () => {
+    let failures = 1;
+    const post = wrote();
+    const flaky = { lines: post.lines, post: async (c: string, more: CardLine[]) => { if (failures-- > 0) throw new Error("offline"); await post.post(c, more); } };
+    const w = await world(flaky);
+    await w.backend.deliver("conv1", "m1", "ask me [form]");
+    const card = await until(() => cardsOf(post.lines)[0] ?? null, 60_000, "the question card, written by a later try");
+    expect(card.toolCalls![0]!.name).toBe("AskUserQuestion");
+    expect(failures).toBeLessThan(0);
   }, T);
 });
 
@@ -180,8 +232,26 @@ describe("the cards themselves", () => {
     await cards.close("conv1", "frm_1", "Answered");
     expect(resultsOf(lines)).toEqual([]);
     down = false;
-    await cards.retire("conv1", new Set(), "Closed");
-    expect(resultsOf(lines)).toEqual([{ toolUseId: "frm_1", content: "Closed" }]);
+    await cards.retire("conv1", new Set());
+    expect(resultsOf(lines)).toEqual([{ toolUseId: "frm_1", content: CLOSED_NOBODY_WAITS }]);
+  });
+
+  test("a card that could not be written is tried again by itself, with a growing pause, and not once its form is gone", async () => {
+    const lines: CardLine[] = [];
+    let failures = 2;
+    const tries: number[] = [];
+    const cards = new FormCards(async (_c, more) => { tries.push(Date.now()); if (failures-- > 0) throw new Error("offline"); lines.push(...more); }, () => {}, path.join(serveDir, "cards3.json"), 50);
+    await cards.open("conv1", request);
+    await until(() => cardsOf(lines)[0] ?? null, 10_000, "the card");
+    expect(tries).toHaveLength(3);
+    expect(tries[2]! - tries[1]!).toBeGreaterThanOrEqual(tries[1]! - tries[0]! - 10); // the pause does not shrink
+    // A form that went away while its card was waiting is not written afterwards.
+    failures = 1;
+    const gone = { ...request, requestId: "frm_2", toolUseId: "frm_2" };
+    await cards.open("conv1", gone);
+    await cards.retire("conv1", new Set());
+    await new Promise((r) => setTimeout(r, 400));
+    expect(cardsOf(lines)).toHaveLength(1);
   });
 });
 

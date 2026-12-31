@@ -178,8 +178,8 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
     broadcast({ type: "permission", request });
     persist();
   });
-  session.on("permission_settled", (requestId, by) => {
-    broadcast({ type: "permission_settled", requestId, by });
+  session.on("permission_settled", (requestId, by, text) => {
+    broadcast({ type: "permission_settled", requestId, by, ...(text ? { text } : {}) });
     persist();
   });
   session.on("result", (r) => {

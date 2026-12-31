@@ -379,10 +379,10 @@ export class ClaudeSdkBackend {
     });
     client.on("permission", openPrompt);
     // A prompt that ended without its card (the turn was interrupted, Claude moved on) closes the card.
-    client.on("permission_settled", (requestId, by) => {
+    client.on("permission_settled", (requestId, by, text) => {
       if (by === "abort") prompts.get(requestId)?.abort();
       prompts.delete(requestId);
-      if (opencode()) card((c) => c.close(conversationId, requestId, by === "answer" ? "Answered" : "Closed: OpenCode no longer waits for an answer"));
+      if (opencode()) card((c) => c.settled(conversationId, requestId, by, text));
       if (!client.state?.pending.some((p) => QUESTION_TOOLS.has(p.toolName))) this.deps.questionClosed?.(conversationId);
     });
     client.on("result", (r) => {
@@ -392,7 +392,6 @@ export class ClaudeSdkBackend {
     client.on("gone", (reason) => {
       for (const c of prompts.values()) c.abort();
       prompts.clear();
-      if (opencode()) card((c) => c.retire(conversationId, new Set(), "Closed: the session stopped"));
       this.deps.questionClosed?.(conversationId);
       if (this.live.get(conversationId)?.client === client) this.live.delete(conversationId);
       this.deps.log(`[claude-sdk] host for ${conversationId.slice(0, 12)} (${current().slice(0, 8)}) gone: ${reason}`);
@@ -401,7 +400,7 @@ export class ClaudeSdkBackend {
     // A reattached host may hold prompts a previous daemon opened cards for; its state lists them.
     const replay = () => {
       for (const request of client.state?.pending ?? []) openPrompt(request);
-      if (opencode() && client.state) card((c) => c.retire(conversationId, new Set(client.state!.pending.map((p) => p.requestId)), "Closed: OpenCode no longer waits for an answer"));
+      if (opencode() && client.state) card((c) => c.retire(conversationId, new Set(client.state!.pending.map((p) => p.requestId))));
     };
     replay();
     client.on("state", replay);
@@ -625,8 +624,11 @@ export class ClaudeSdkBackend {
   /** Stop the conversation's host. `forget` also drops the binding (a kill, an agent switch). */
   stop(conversationId: string, opts: { forget: boolean }): Promise<boolean> {
     return this.withLock(conversationId, async () => {
+      // A real end: its questions are closed first (the host's own stop settles them as "nobody waits") and its ledger goes. A host that only died leaves both, as a Claude session's open question stays.
+      const ends = opts.forget && this.bindings.get(conversationId)?.spec.agent === "opencode";
+      if (ends) await this.cards().then((c) => c?.retire(conversationId, new Set(), "ended")).catch(() => {});
       const stopped = await this.stopHost(conversationId);
-      if (opts.forget) this.forget(conversationId);
+      if (opts.forget) this.forget(conversationId, true);
       return stopped;
     });
   }
@@ -692,7 +694,7 @@ export class ClaudeSdkBackend {
     return asked || !!pid;
   }
 
-  private forget(conversationId: string): void {
+  private forget(conversationId: string, ended = false): void {
     const b = this.bindings.get(conversationId);
     if (!b) return;
     this.bindings.delete(conversationId);
@@ -702,7 +704,8 @@ export class ClaudeSdkBackend {
       const state = readHostState(b.hostId, this.dir);
       if (state && await hostProcessAlive(state.pid, b.hostId, this.dir)) return false;
       cleanupDeadHost(b.hostId, this.dir, true);
-      if (b.spec.agent === "opencode") void import("../opencodeServe/ledger.js").then((l) => l.dropLedger(b.sessionId)).catch(() => {});
+      // Only a real end drops what a retry of a sent message is judged by: a start that failed leaves it, or the next try would send the message again under a new id.
+      if (ended && b.spec.agent === "opencode") void import("../opencodeServe/ledger.js").then((l) => l.dropLedger(b.sessionId)).catch(() => {});
       return true;
     };
     void sweep().then((done) => { if (!done) setTimeout(() => void sweep(), 5_000).unref?.(); });

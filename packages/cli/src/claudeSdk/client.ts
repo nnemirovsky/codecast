@@ -26,7 +26,7 @@ export interface SdkHostClientEvents {
   /** Claude moved to another session in the same process (a /clear). */
   session: [string];
   permission: [SdkPermissionRequest];
-  permission_settled: [string, "answer" | "abort"];
+  permission_settled: [string, "answer" | "abort", string?];
   result: [{ subtype: string; isError: boolean; text: string | null; error: SdkTurnError | null }];
   too_old: [string | null, string];
   /** The host is gone: it exited, or its process is dead and its socket refuses. */
@@ -174,7 +174,7 @@ export class SdkHostClient extends EventEmitter<SdkHostClientEvents> {
         return;
       case "permission_settled":
         if (this._state) this._state = { ...this._state, pending: this._state.pending.filter((p) => p.requestId !== frame.requestId) };
-        this.emit("permission_settled", frame.requestId, frame.by);
+        this.emit("permission_settled", frame.requestId, frame.by, frame.text);
         return;
       case "result":
         this.emit("result", frame);

@@ -19,9 +19,9 @@ type Msg = { role: string; tool_calls?: readonly { id: string; name: string }[] 
 
 // What the SDK backend denies with (cli claudeSdk/backend.ts), a result that is no answer even when the transcript
 // leaves its error flag off. Its one deny that carries a person's words (a pick that names nothing, with text typed
-// beside it) stays theirs. A test reads the CLI's source, so these cannot drift from what it writes.
+// beside it) stays theirs. The last one is the daemon's own close of an OpenCode question nobody waits on any more (the session ended, the form is gone). A test reads the CLI's source, so these cannot drift from what it writes.
 const OWN_WORDS = "The user answered in their own words instead of picking an option:";
-const NO_ANSWER = ["The user replied in chat instead of answering", "The user dismissed the question", "The user doesn't want to proceed"];
+const NO_ANSWER = ["The user replied in chat instead of answering", "The user dismissed the question", "The user doesn't want to proceed", "The question is closed:"];
 // A scraped terminal dialog is synced as a synthetic question (cli daemon.ts closeSyntheticPrompt), and the daemon
 // writes three resolutions for it, all there is in packages/cli: "Timed out in the terminal" (the dialog's own
 // auto-deny deadline lapsed, an unattended agent's permission ask that nobody saw), "Closed in the terminal" (it left

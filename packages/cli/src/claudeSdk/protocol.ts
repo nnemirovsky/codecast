@@ -107,7 +107,7 @@ export type HostFrame =
   | { type: "state"; state: SdkHostState }
   | { type: "reply"; id: string; ok: boolean; error?: string; data?: unknown }
   | { type: "permission"; request: SdkPermissionRequest }
-  | { type: "permission_settled"; requestId: string; by: "answer" | "abort" }
+  | { type: "permission_settled"; requestId: string; by: "answer" | "abort"; text?: string }
   | { type: "activity"; activity: SdkActivity }
   | { type: "session"; claudeSessionId: string }
   | { type: "result"; subtype: string; isError: boolean; text: string | null; error: SdkTurnError | null }

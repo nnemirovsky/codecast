@@ -25,7 +25,8 @@ export interface FormQuestion {
   options: Array<{ label: string; description?: string }>;
 }
 
-export type FormOutcome = { kind: "reply"; answer: Record<string, FormAnswerValue> } | { kind: "cancel"; message: string };
+/** `said` is what the card closes with (what was picked or typed, in the words Claude's own result uses), and what the web and the phone read the answers back from. */
+export type FormOutcome = { kind: "reply"; answer: Record<string, FormAnswerValue>; said: string } | { kind: "cancel"; message: string; said?: string };
 
 export type FormPlan =
   /** Shown on the question card; `answer` turns the person's answer into what goes back to the server. */
@@ -49,12 +50,20 @@ interface Item {
   field: Field;
 }
 
+const headerOf = (i: Item): string | undefined => (str(i.field.title) && i.question !== str(i.field.title) ? str(i.field.title) : undefined);
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
 
 const cancel = (why: string): FormPlan => ({ kind: "cancel", why });
 
-/** What the ACP client reads as a field that collects a secret (elicitation.rs CREDENTIAL). */
-const CREDENTIAL = /password|passphrase|secret|token|api[_ -]?key|credential|private[_ -]?key/i;
+/**
+ * What reads as a field that collects a secret. OpenCode's own client matches the letters anywhere (elicitation.rs
+ * CREDENTIAL), which cancels "Which tokenizer?" and "How many tokens should the summary be?". Whole words here, and a
+ * token only when it is a credential: one with a word that makes it one before it, or one the person is asked to hand over.
+ */
+const CREDENTIAL = /\b(?:password|passphrase|passcode|secrets?|credentials?|(?:api|ssh|private|secret|access)[ _-]?keys?)s?\b|\b(?:access|auth|authentication|api|bearer|personal[ _-]access|oauth|refresh|secret|github|gitlab|npm|slack|login|session|security|jwt|service|deploy|pat)[ _-]tokens?\b|\b(?:paste|enter|provide|share|send|give|type)\b[^.?!]{0,30}\btokens?\b|\b(?:your|my) tokens?\b|^\s*tokens?\W*$/i;
+/** A field named for one: `token`, `access_token`, `password`. */
+const CREDENTIAL_KEY = /(?:^|[_.-])(?:token|password|passwd|secret|passphrase|apikey)$/i;
+const looksSecret = (text: string): boolean => CREDENTIAL.test(text);
 const KINDS = new Set(["question", "websearch.provider"]);
 
 /** What a form needs, as a card, or why it cannot have one. */
@@ -88,7 +97,7 @@ export function planForm(form: FormInfo): FormPlan {
     if (new Set(choices.map((c) => c.label)).size !== choices.length) return cancel(`"${label}" has two options with the same label`);
     // A choice cannot carry a secret, so one worded like it is still asked, without its typed answer. Anything else worded like one is not asked.
     const select = (type === "string" || type === "multiselect") && choices.length > 0;
-    const secret = type !== "boolean" && [str(f.key), str(f.title), str(f.description), ...choices.map((c) => c.label)].some((t) => t && CREDENTIAL.test(t));
+    const secret = type !== "boolean" && ([str(f.title), str(f.description), ...choices.map((c) => c.label)].some((t) => t && looksSecret(t)) || (!!str(f.key) && (CREDENTIAL_KEY.test(str(f.key)!) || looksSecret(str(f.key)!))));
     if (secret && !select) return cancel(`"${label}" asks for something that looks like a secret, which codecast never collects`);
     const custom = f.custom === true && !secret;
     if (type === "boolean") {
@@ -109,7 +118,7 @@ export function planForm(form: FormInfo): FormPlan {
   const input = {
     questions: items.map((i): FormQuestion => ({
       question: i.question,
-      ...(i.question !== str(i.field.title) && str(i.field.title) ? { header: str(i.field.title) } : {}),
+      ...(headerOf(i) ? { header: headerOf(i) } : {}),
       multiSelect: i.kind === "multi",
       options: i.choices.map((c) => ({ label: c.label, ...(c.description ? { description: c.description } : {}) })),
     })),
@@ -117,7 +126,7 @@ export function planForm(form: FormInfo): FormPlan {
   return { kind: "ask", input, answer: (a) => answerOf(items, fixed, a), words: items.length === 1 && items[0]!.words };
 }
 
-const dismissed = (): FormOutcome => ({ kind: "cancel", message: "The user dismissed the question without answering it." });
+const dismissed = (): FormOutcome => ({ kind: "cancel", message: "The user dismissed the question without answering it.", said: "The user dismissed the question." });
 
 /** A typed answer of a words-only or custom field, in the field's own type, or why it is not one. */
 function typed(item: Item, text: string): { value: FormAnswerValue } | { why: string } {
@@ -130,29 +139,56 @@ function typed(item: Item, text: string): { value: FormAnswerValue } | { why: st
   return { value: text };
 }
 
+/** How the card names a question in the words a person types for several (the web's typedAnswerId): its header, else the question's first 60 characters. */
+const idOf = (item: Item, index: number): string => headerOf(item) || item.question.replace(/\s+/g, " ").trim().slice(0, 60) || `Q${index + 1}`;
+
+/**
+ * The words a person typed on a card, laid out per question. One question takes all of them. Several are written as
+ * "Header: answer" segments (the web joins them with a blank line, the daemon flattens that to "  ·  "), matched back by that prefix.
+ * Null when no question can be told apart in them.
+ */
+function typedGiven(items: Item[], words: string): Record<string, string> | null {
+  if (items.length === 1) return { [items[0]!.question]: words };
+  const ids = items.map((item, i) => `${idOf(item, i)}: `);
+  const given: Record<string, string> = {};
+  let current: string | undefined;
+  for (const segment of words.split(/\s*\n\n\s*| {2}· {2}/)) {
+    const i = ids.findIndex((id) => segment.startsWith(id));
+    if (i >= 0) {
+      current = items[i]!.question;
+      given[current] = segment.slice(ids[i]!.length).trim();
+    } else if (current) given[current] += `  ·  ${segment}`;
+  }
+  return Object.keys(given).length ? given : null;
+}
+
 function answerOf(items: Item[], fixed: Record<string, FormAnswerValue>, a: SdkPermissionAnswer): FormOutcome {
   if (a.behavior === "deny") {
-    // The person typed instead of picking. In a form that is one words question (or a pick-or-words one), those words are the answer.
+    // The person typed instead of picking. Those words are the answer to each question that has a place for words.
     const words = a.message.startsWith(OWN_WORDS_PREFIX) ? a.message.slice(OWN_WORDS_PREFIX.length).trim() : null;
-    const only = items.length === 1 ? items[0]! : null;
-    if (words && only?.words) {
-      const t = typed(only, words);
-      if ("why" in t) return { kind: "cancel", message: `The user answered in their own words, and ${t.why}: ${words}` };
-      return { kind: "reply", answer: { ...fixed, [only.key]: only.kind === "multi" ? [String(t.value)] : t.value } };
-    }
-    return { kind: "cancel", message: a.message };
+    const given = words ? typedGiven(items, words) : null;
+    if (!words || !given) return { kind: "cancel", message: a.message, said: words ? `${OWN_WORDS_PREFIX}${words}` : a.message.startsWith("The user dismissed") ? "The user dismissed the question." : undefined };
+    const out = fromGiven(items, fixed, given);
+    // Words no question had a place for are passed on to the asker, and the card says they were.
+    return out.kind === "cancel" ? { ...out, message: a.message.startsWith(OWN_WORDS_PREFIX) ? `${a.message} (${out.message})` : out.message, said: `${OWN_WORDS_PREFIX}${words}` } : out;
   }
   const given = (a.updatedInput as { answers?: Record<string, unknown> } | undefined)?.answers;
   if (!given || typeof given !== "object") return dismissed();
+  return fromGiven(items, fixed, Object.fromEntries(Object.entries(given).filter((e): e is [string, string] => typeof e[1] === "string")));
+}
+
+/** What the person gave to each question (by its text), as the form's answer, or the reason it cannot be one. */
+function fromGiven(items: Item[], fixed: Record<string, FormAnswerValue>, given: Record<string, string>): FormOutcome {
   const answer: Record<string, FormAnswerValue> = { ...fixed };
   const missing: string[] = [];
+  const said: string[] = [];
   for (const item of items) {
-    const raw = given[item.question];
-    const text = typeof raw === "string" ? raw.trim() : "";
+    const text = (given[item.question] ?? "").trim();
     if (!text) {
       if (item.required) missing.push(item.question);
       continue;
     }
+    said.push(`"${item.question}"="${text}"`);
     const pick = (label: string): Choice["value"] | undefined => item.choices.find((c) => c.label === label)?.value;
     if (item.kind === "multi") {
       const labels = text.split(", ").map((s) => s.trim()).filter(Boolean);
@@ -179,5 +215,5 @@ function answerOf(items: Item[], fixed: Record<string, FormAnswerValue>, a: SdkP
     }
   }
   if (missing.length) return { kind: "cancel", message: `No answer was given to: ${missing.join(", ")}` };
-  return { kind: "reply", answer };
+  return { kind: "reply", answer, said: `User has answered your questions: ${said.join(", ")}. You can now continue with the user's answers in mind.` };
 }
