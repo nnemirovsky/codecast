@@ -49,7 +49,7 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
   return new OpencodeServeSession(spec, {
     log,
     dir,
-    server: async () => {
+    server: async (o) => {
       const [{ ensureServer }, dialect] = await Promise.all([import("./serverProcess.js"), import("../opencodeServerDialect.js")]);
       const env = await serveEnvFor(profileId, base);
       const version = await dialect.readOpencodeVersion(spec.executable, env);
@@ -60,7 +60,7 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
         gated = true;
       }
       const handle = await ensureServer({
-        key, binary: spec.executable, cwd: spec.cwd, env, log, dir, lease: { id: spec.sessionId },
+        key, binary: spec.executable, cwd: spec.cwd, env, log, dir, lease: { id: spec.sessionId }, ...(o?.look ? { answerWaitMs: 5_000 } : {}),
         configContent: async (binary, e) => (await dialect.serveConfigContent(binary, e)).content,
       });
       // The server may have started before OpenCode was updated on disk and keeps its old version until its last session leaves.

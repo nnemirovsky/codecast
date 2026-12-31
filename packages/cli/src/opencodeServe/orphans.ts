@@ -41,9 +41,10 @@ async function working(api: OpencodeApi, active: Set<string>): Promise<string[]>
 }
 
 /** "stop": nothing that works is left, the runs were interrupted, the server may go. "wait": a run that works is left alone for now. */
-export async function settleOrphans(api: OpencodeApi, paths: ServePaths, active: Set<string>, opts: { now?: number; orphanMs?: number; log?: (line: string) => void } = {}): Promise<"stop" | "wait"> {
+export async function settleOrphans(api: OpencodeApi, paths: ServePaths, active: Set<string> | null, opts: { now?: number; orphanMs?: number; log?: (line: string) => void } = {}): Promise<"stop" | "wait"> {
   const now = opts.now ?? Date.now();
-  const works = active.size ? await working(api, active) : [];
+  // A list that could not be read is work of unknown kind: it waits under the bound, and past it nothing is known to interrupt.
+  const works = active === null ? ["unknown"] : active.size ? await working(api, active) : [];
   if (works.length) {
     const since = seenAt(paths);
     if (since === null) {
@@ -52,10 +53,10 @@ export async function settleOrphans(api: OpencodeApi, paths: ServePaths, active:
     }
     if (now - since <= (opts.orphanMs ?? ORPHAN_WORK_MS)) return "wait";
     opts.log?.(`[opencode-serve] ${paths.key}: ${works.length} run(s) worked ${Math.round((now - since) / 60_000)} min without a host: interrupted`);
-  } else if (active.size) {
+  } else if (active?.size) {
     opts.log?.(`[opencode-serve] ${paths.key}: ${active.size} run(s) only waited on a person and no host is left: interrupted`);
   }
-  for (const id of active) await api.interrupt(id).catch(() => false);
+  for (const id of active ?? []) await api.interrupt(id).catch(() => false);
   fs.rmSync(paths.orphaned, { force: true });
   return "stop";
 }

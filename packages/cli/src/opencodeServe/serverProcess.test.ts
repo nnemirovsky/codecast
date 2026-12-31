@@ -209,6 +209,19 @@ describe("adopting a server after a restart", () => {
     expect(isPidAlive(h.record.pid)).toBe(true);
   });
 
+  test("a look gives up on a server that does not answer after its own short wait, a start after its long one", async () => {
+    await ensure("machine");
+    const silent = (async () => { throw new Error("busy"); }) as unknown as typeof fetch;
+    const began = Date.now();
+    await expect(ensureServer({ ...opts("machine"), startTimeoutMs: 60_000, answerWaitMs: 600, proof: { fetch: silent } })).rejects.toThrow("does not answer");
+    expect(Date.now() - began).toBeLessThan(10_000);
+    // Without the short wait, the long one holds: it is still waiting after the look's bound has passed.
+    const long = ensureServer({ ...opts("machine"), startTimeoutMs: 60_000, proof: { fetch: silent } });
+    const outcome = await Promise.race([long.then(() => "returned", () => "gave up"), new Promise((r) => setTimeout(() => r("waiting"), 2_500))]);
+    expect(outcome).toBe("waiting");
+    long.catch(() => {});
+  });
+
   test("a record whose process is gone is dropped and a server starts again", async () => {
     const a = await ensure("machine");
     process.kill(a.record.pid, "SIGKILL");

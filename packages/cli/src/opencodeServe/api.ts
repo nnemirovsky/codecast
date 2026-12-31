@@ -19,12 +19,12 @@ export class OpencodeApiError extends Error {
   }
 }
 
-/** Nothing answered (a dropped connection, a timeout, a refused one): the call may or may not have happened. */
 /** Our own server process is alive and does not answer yet (starting, or a loaded machine). Nothing about the session is over. */
 export class OpencodeServerSlowError extends Error {
   readonly slow = true;
 }
 
+/** Nothing answered (a dropped connection, a timeout, a refused one): the call may or may not have happened. */
 export class OpencodeUnreachableError extends Error {
   constructor(readonly method: string, readonly path: string, cause: unknown) {
     super(`OpenCode ${method} ${path} got no answer (${cause instanceof Error ? cause.name : String(cause)})`);

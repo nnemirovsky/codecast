@@ -23,10 +23,18 @@ export function opencodeId(prefix: "msg_" | "ses_", now = Date.now()): string {
   return `${prefix}${time}${Array.from(randomBytes(14), (b) => CHARS[b % 62]).join("")}`;
 }
 
-/** When an id of `opencodeId` was minted (ms), or undefined for any other id. The 12 hex after the prefix are the time times 4096 plus a counter. */
-export function idTime(id: string): number | undefined {
+/**
+ * When an id of `opencodeId` was minted (ms), or undefined for any other id. An id keeps 48 bits of `now * 4096 + counter`, so
+ * 36 bits of the time: it repeats every 2.2 years. The time is the latest one not after `now` (and a little room for a clock
+ * that is ahead) that has those bits, which is right for any id minted in the last 2.2 years.
+ */
+export function idTime(id: string, now = Date.now()): number | undefined {
   const hex = /^(?:msg_|ses_)([0-9a-f]{12})/.exec(id)?.[1];
-  return hex ? Number(BigInt(`0x${hex}`) / 0x1000n) : undefined;
+  if (!hex) return undefined;
+  const low = Number((BigInt(`0x${hex}`) >> 12n) & 0xfffffffffn);
+  const span = 2 ** 36;
+  const ceiling = now + 60_000;
+  return Math.floor((ceiling - low) / span) * span + low;
 }
 
 export const opencodeMessageId = (now = Date.now()): string => opencodeId("msg_", now);

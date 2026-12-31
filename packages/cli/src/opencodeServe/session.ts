@@ -44,7 +44,7 @@ export interface ServerAccess {
 export interface OpencodeSessionOptions {
   log?: (line: string) => void;
   /** Brings the profile's server up (or adopts it) and says how to reach it. Production: serverProcess.ensureServer. */
-  server: () => Promise<ServerAccess>;
+  server: (o?: { look?: boolean }) => Promise<ServerAccess>;
   /** The session leaves its server (production: releases the lease, which stops the server when it was the last). */
   leave?: () => Promise<void>;
   /** The OpenCode store, asked when the server cannot say: whether it holds this message. null = cannot be read. */
@@ -61,6 +61,8 @@ export interface OpencodeSessionOptions {
   environment?: () => Promise<Record<string, string>>;
   /** How long a message the server took may go without any run starting before it is given up on. */
   expectMs?: number;
+  /** How long a server that is alive and answers nothing but slowly is waited for, across looks, before it counts as lost. */
+  slowMs?: number;
 }
 
 interface Prompt {
@@ -70,6 +72,8 @@ interface Prompt {
   at: number;
   /** A form shown as a question: what its answer becomes. */
   form?: Extract<FormPlan, { kind: "ask" }>;
+  /** What its card closes with once it is settled (the picks, the words): set when the answer goes out, read when the server says it settled. */
+  said?: string;
 }
 
 const formOf = (v: unknown): FormInfo | null => {
@@ -81,6 +85,7 @@ const errorKind = (status: number | undefined): string => (status === 401 || sta
 
 const SERVER_STOPPED = "The OpenCode server stopped while this session was working. Send a message to carry on.";
 const EXPECT_MS = 20_000;
+const SLOW_MS = 5 * 60_000;
 
 export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   readonly sessionId: string;
@@ -96,7 +101,9 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   private auto: boolean;
   private running = false;
   /** A message the server took, with no run seen for it yet: the session is working on it as far as anyone knows. */
-  private expecting: { since: number } | null = null;
+  private expecting: { since: number; busy: number } | null = null;
+  /** When looks began to meet a server that is alive and slow, with no answer between; 0 when the last look was answered. */
+  private slowSince = 0;
   /** A counter of what this host learned and when, so a look at the server is not read against what happened while it asked. */
   private clock = 0;
   private runAt = 0;
@@ -161,10 +168,10 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   }
 
   /** The server and a client for it: kept while it answers, asked for again after it stopped answering. */
-  private async live(): Promise<OpencodeApi> {
+  private async live(look = false): Promise<OpencodeApi> {
     if (this.leaving) throw new Error("the OpenCode session is leaving its server");
     if (this.api && this.server) return this.api;
-    const server = await this.opts.server();
+    const server = await this.opts.server(look ? { look: true } : undefined);
     // Another server than the one this host last spoke to (the old one died and a new one was started for every session
     // of the profile): a turn that ran on the old one is over, and the new one saying "nothing is running" must not read as a success.
     const identity = `${server.conn.baseUrl}|${server.conn.auth}`;
@@ -356,12 +363,16 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     const started = this.clock;
     let api: OpencodeApi;
     try {
-      api = await this.live();
+      api = await this.live(true);
     } catch (err) {
       // The server could not be brought up (or was replaced): that is the one thing that ends a turn by itself.
       if (this.ended || this.leaving) return;
-      // A server that is alive and slow to answer has ended nothing: say nothing, and look again.
-      if (err instanceof OpencodeServerSlowError) return this.log(`the server is slow to answer: ${err.message}`);
+      // A server that is alive and slow to answer has ended nothing: say nothing, and look again. Not for ever: one that has
+      // answered nothing for minutes is as lost as one that cannot be brought up. Any answer starts the count again.
+      if (err instanceof OpencodeServerSlowError) {
+        this.slowSince ||= Date.now();
+        if (Date.now() - this.slowSince <= (this.opts.slowMs ?? SLOW_MS)) return this.log(`the server is slow to answer: ${err.message}`);
+      }
       this.lose();
       this.unreachableSince ||= Date.now();
       this.log(`the server is not available: ${(err as Error).message}`);
@@ -370,6 +381,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     }
     try {
       const active = await api.active();
+      this.slowSince = 0;
       const runs = active.has(this.sessionId);
       if (this.runAt <= started) {
         if (runs && !this.running) this.turnStarted();
@@ -407,14 +419,16 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     if (!this.running && this.expecting) {
       // A message was taken and nothing runs. If a run began after it, that run is over. If none did, the server may not have started
       // it yet: it is waited for, and given up on without a result once it is clear nothing will run.
-      const ran = info?.busy !== undefined && info.busy >= this.expecting.since - 2000;
+      // A run began after the message if the session got busy again since it was sent (its own clock, not ours).
+      const ran = info?.busy !== undefined && info.busy > this.expecting.busy;
       if (!ran) {
         if (Date.now() - this.expecting.since > (this.opts.expectMs ?? EXPECT_MS)) this.idleAgain();
         return;
       }
     }
-    // The session's own two clocks: its last run is over once it went idle after it last got busy. Until then its outcome is the run before's.
-    const over = info?.busy !== undefined && info.idle !== undefined ? info.idle >= info.busy : undefined;
+    // The session's own two clocks, as OpenCode reads them: it runs while it got busy after it last went idle (no idle time yet is
+    // "running" too, the first run of a session). Until it has gone idle, its outcome is the run before's, or none.
+    const over = info?.busy === undefined ? undefined : info.idle !== undefined && info.idle >= info.busy;
     if (over === false) return;
     const outcome = over ? info?.outcome : undefined;
     if (outcome === "failed") this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: "OpenCode could not finish the turn.", at: Date.now() } });
@@ -494,8 +508,9 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   }
 
   private settled(id: string, by: "answer" | "abort"): void {
+    const said = this.prompts.get(id)?.said;
     if (!this.prompts.delete(id)) return;
-    this.emit("permission_settled", id, by);
+    this.emit("permission_settled", id, by, said);
     if (!this.prompts.size && this.running) this.report({ status: "working" });
     this.settleStatus();
   }
@@ -547,6 +562,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   /** The person's answer to a form: the answer in the form's own types, or a cancel that carries their words. Once. */
   private answerForm(id: string, prompt: Prompt, plan: NonNullable<Prompt["form"]>, answer: SdkPermissionAnswer): boolean {
     const outcome = plan.answer(answer);
+    // What the card closes with, known before the server's own word that the form settled can reach it.
+    prompt.said = outcome.said;
     void (async () => {
       try {
         const api = await this.live();
@@ -558,6 +575,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
         const r = await api.formReply(prompt.sessionID, id, outcome.answer);
         if (r.kind === "gone") return this.settled(id, "abort");
         if (r.kind === "invalid") {
+          prompt.said = "The question is closed: OpenCode did not accept the answer";
           await api.formCancel(prompt.sessionID, id, `The answer was not accepted: ${r.message}`).catch(() => {});
           this.tell(`OpenCode did not accept the answer to "${prompt.request.title ?? "its question"}" (${r.message}). The question was cancelled and OpenCode was told why.`);
         }
@@ -602,13 +620,15 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     } catch (err) {
       throw new Error(`the OpenCode server is not available, so the message was not sent: ${(err as Error).message}`);
     }
+    // What the session's last run began at, before anything is sent: a run after that is this message's.
+    const busy = (await api.getSession(this.sessionId).catch(() => null))?.busy ?? -1;
     const outcome = await api.prompt(this.sessionId, { id, text, files }, this.opts.sendTimeoutMs);
-    if (outcome.kind === "accepted") return this.taken(id);
+    if (outcome.kind === "accepted") return this.taken(id, busy);
     if (outcome.kind === "refused") throw new OpencodeRefusedError(`OpenCode refused the message: ${outcome.message}`);
     // No answer. The same id is the same message, so the one thing to do is ask whether it got there.
     this.lose();
     const settled = await this.lookup(id);
-    if (settled === "found") return this.taken(id);
+    if (settled === "found") return this.taken(id, busy);
     throw new OpencodeSendUnknownError(settled === "absent" ? "the server answered the lookup but the send's own answer was lost" : outcome.why);
   }
 
@@ -638,18 +658,18 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   private async foundEarlier(id: string): Promise<string> {
     const info = await (await this.live()).getSession(this.sessionId).catch(() => null);
     const at = idTime(id);
-    return info?.busy !== undefined && at !== undefined && info.busy >= at - 2000 ? id : this.taken(id);
+    return info?.busy !== undefined && at !== undefined && info.busy >= at ? id : this.taken(id, info?.busy ?? -1);
   }
 
-  private taken(id: string): string {
-    this.turnStartedByUs();
+  private taken(id: string, busy: number): string {
+    this.turnStartedByUs(busy);
     return id;
   }
 
   /** Our message is in: the session is working on it until the server's own events, or a later look, say otherwise. */
-  private turnStartedByUs(): void {
+  private turnStartedByUs(busy: number): void {
     if (!this.running) {
-      this.expecting ??= { since: Date.now() };
+      this.expecting ??= { since: Date.now(), busy };
       this.runAt = this.tick();
       this.report({ status: "thinking" });
     }

@@ -47,6 +47,8 @@ export interface EnsureOptions {
   noLaunchd?: boolean;
   proof?: ProofDeps;
   startTimeoutMs?: number;
+  /** How long a server that is alive and does not answer is waited for. A look asks for a few seconds, so it never holds the key's lock for a minute; a start keeps its long wait. */
+  answerWaitMs?: number;
   /** What the child's config gains (serveConfigContent), asked of the dialect module by default. */
   configContent?: (binary: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>;
 }
@@ -66,7 +68,7 @@ export async function ensureServer(opts: EnsureOptions): Promise<ServerHandle> {
   fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
   const release = await lockOf(paths);
   try {
-    const deadline = Date.now() + (opts.startTimeoutMs ?? START_TIMEOUT_MS);
+    const answerBy = Date.now() + (opts.answerWaitMs ?? opts.startTimeoutMs ?? START_TIMEOUT_MS);
     for (;;) {
       const recorded = readRecord(paths) !== null;
       const proof = await proveServer(paths, opts.proof);
@@ -75,7 +77,7 @@ export async function ensureServer(opts: EnsureOptions): Promise<ServerHandle> {
       if (recorded && (proof.kind === "none" || proof.kind === "reused")) noteDeath(paths);
       if (proof.kind === "unreachable") {
         // Our own process, not answering yet: wait for it. Starting a second one beside it would split the sessions.
-        if (Date.now() > deadline) throw new OpencodeServerSlowError(`the OpenCode server for ${opts.key} is running but does not answer: ${proof.why}`);
+        if (Date.now() > answerBy) throw new OpencodeServerSlowError(`the OpenCode server for ${opts.key} is running but does not answer: ${proof.why}`);
         await sleep(500);
         continue;
       }
@@ -283,7 +285,8 @@ export async function releaseLease(key: string, id: string, opts: StopOptions = 
     const proof = await proveServer(paths, opts);
     if (proof.kind === "ours") {
       const api = new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch });
-      const active = await api.active().catch(() => new Set<string>());
+      // A list that cannot be had is not an empty one: a turn may be running. It is judged as work nobody drives, under the same bound.
+      const active = await api.active().catch(() => null);
       if ((await (await import("./orphans.js")).settleOrphans(api, paths, active, { log: opts.log, now: opts.now, orphanMs: opts.orphanMs })) === "wait") {
         opts.log?.(`[opencode-serve] the ${key} server has no session left but a turn is still running: not stopped`);
         return false;

@@ -60,20 +60,26 @@ describe("a look never outranks what happened while it asked", () => {
     f.endTurn(SES, "succeeded");
     await pollUntil(() => events.results.length === 1, "that turn's end");
     events.results.length = 0;
-    // A message is taken and no run has begun: the session waits for one. The look finds nothing running, and asks the session how its last run ended.
+    // A message is taken and no run has begun: the session waits for one.
+    await session.sendMessage("m1", "hello");
+    // The look asks how the last run ended, and the answer is held. It was read before anything began.
     let release!: () => void;
     f.holdSession = new Promise<void>((r) => { release = r; });
-    await session.sendMessage("m1", "hello");
     const asked = f.requests.length;
     await pollUntil(() => f.requests.slice(asked).some((r) => r.method === "GET" && r.path === `/api/session/${SES}`), "the look asking for the session");
-    // The run begins while that is unanswered.
+    // The run begins while that is unanswered, and its start event comes later than the answer: the order is fixed here, not left to timing.
+    f.muted = true;
     f.startTurn(SES);
-    await pollUntil(() => session.status === "working", "working");
     f.holdSession = null;
     release();
     await wait(400);
     expect(events.results).toEqual([]);
-    expect(session.status).toBe("working");
+    f.muted = false;
+    f.publish("session.execution.started", { sessionID: SES });
+    await pollUntil(() => session.status === "working", "working");
+    expect(events.results).toEqual([]);
+    f.endTurn(SES);
+    await pollUntil(() => events.results.length === 1, "the run's own end");
   });
 
   test("a run the session itself says is still going is not over because a look found none active", async () => {

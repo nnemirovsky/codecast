@@ -65,6 +65,20 @@ describe("a run nobody drives", () => {
     expect(await dead(h.record.pid)).toBe(true);
   });
 
+  test("a list of running sessions that cannot be read counts as work: the server is kept for the bound, and goes after it", async () => {
+    const failActive = ((url: string | URL | Request, init?: RequestInit) => String(url).includes("/api/session/active") ? Promise.reject(new Error("no answer")) : fetch(url, init)) as typeof fetch;
+    // With the list readable this run, which waits on a form nobody can answer, would be interrupted and the server stopped at once.
+    const { h, api, session } = await orphaned("ask [form]");
+    for (let i = 0; i < 100 && !(await api.forms(session.id)).length; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(await releaseLease("machine", "host", { dir, fetch: failActive })).toBe(false);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    expect(fs.existsSync(servePaths("machine", dir).orphaned)).toBe(true);
+    expect(await sweepServers({ dir, fetch: failActive, now: Date.now() + ORPHAN_WORK_MS - 60_000 })).toEqual([]);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    expect(await sweepServers({ dir, fetch: failActive, now: Date.now() + ORPHAN_WORK_MS + 60_000 })).toEqual(["machine"]);
+    expect(await dead(h.record.pid)).toBe(true);
+  });
+
   test("the bound is two hours", () => {
     expect(ORPHAN_WORK_MS).toBe(2 * 60 * 60_000);
   });
