@@ -123,11 +123,11 @@ describe("print mode", () => {
 
 describe("fenced execution transports", () => {
   it("declares the exact implemented transport set for every agent family", () => {
-    expect(AGENT_CLIENTS.claude.executionTransports).toEqual(["tmux"]);
+    expect(AGENT_CLIENTS.claude.executionTransports).toEqual(["tmux", "sdk"]);
     expect(AGENT_CLIENTS.codex.executionTransports).toEqual(["tmux", "app-server"]);
     expect(AGENT_CLIENTS.cursor.executionTransports).toEqual(["tmux"]);
     expect(AGENT_CLIENTS.gemini.executionTransports).toEqual(["tmux"]);
-    expect(AGENT_CLIENTS.opencode.executionTransports).toEqual(["tmux"]);
+    expect(AGENT_CLIENTS.opencode.executionTransports).toEqual(["tmux", "server"]);
     expect(AGENT_CLIENTS.pi.executionTransports).toEqual(["tmux"]);
     expect(AGENT_CLIENTS.grok.executionTransports).toEqual(["tmux"]);
     expect(AGENT_CLIENTS.muse.executionTransports).toEqual(["tmux"]);

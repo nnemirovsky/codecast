@@ -24,7 +24,7 @@ import { enqueueStartSession, ownDevice } from "./lib/startQueue";
 import { DEVICE_ONLINE_MS } from "./deviceRouting";
 import { reissueStrandedCloudSpawns } from "./cloudPlacement";
 import { reissueWaitingMigrations, settleLateResume } from "./lib/migrationReissue";
-import { AGENT_MODEL_CONFIG, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
+import { AGENT_MODEL_CONFIG, asAgentBackends, noTerminalAgents, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
 import { applyModelPreferenceOp, validateClientModelPreference, validateModelPreferenceOp } from "@codecast/shared/contracts/modelPreferences";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { githubGrantedScopes } from "@codecast/shared/contracts/githubScopes";
@@ -740,6 +740,8 @@ export const daemonHeartbeat = mutation({
       agent_permission_modes: user?.agent_permission_modes ?? undefined,
       // The backend new Claude sessions start on; null = the shipped default.
       claude_backend: user?.claude_backend ?? null,
+      // The backend each other agent's new sessions start on, by agent id.
+      agent_backends: asAgentBackends(user?.agent_backends),
       agent_default_params: user?.agent_default_params ?? undefined,
       // The user's codecast default model per client. The daemon mirrors the
       // claude one into ~/.claude/settings.json every beat, so the file (and
@@ -3992,6 +3994,31 @@ export const setClaudeBackend = mutation({
     if (!userId) throw new Error("Not authenticated");
     await ctx.db.patch(userId, { claude_backend: args.backend });
     return { claude_backend: args.backend };
+  },
+});
+
+/**
+ * Settings → Agents "Sessions run in": one row per agent that can run without a terminal. Claude's value stays in
+ * `claude_backend` (set before there was a row for each agent), every other agent's lives in `agent_backends`.
+ * An agent with no row is refused, so the map never holds a name nothing reads.
+ */
+export const setAgentBackend = mutation({
+  args: {
+    agent: v.string(),
+    backend: v.union(v.literal("sdk"), v.literal("tmux")),
+    api_token: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const userId = args.api_token ? await getAuthenticatedUserId(ctx, args.api_token) : await getAuthUserId(ctx);
+    if (!userId) throw new Error("Not authenticated");
+    if (!noTerminalAgents().some((row) => row.agent === args.agent)) throw new Error(`${args.agent} cannot run without a terminal`);
+    if (args.agent === "claude") {
+      await ctx.db.patch(userId, { claude_backend: args.backend });
+      return { agent: args.agent, backend: args.backend };
+    }
+    const user = await ctx.db.get(userId);
+    await ctx.db.patch(userId, { agent_backends: { ...asAgentBackends(user?.agent_backends), [args.agent]: args.backend } as Record<string, "sdk" | "tmux"> });
+    return { agent: args.agent, backend: args.backend };
   },
 });
 

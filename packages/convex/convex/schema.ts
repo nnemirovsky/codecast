@@ -508,6 +508,9 @@ export default defineSchema({
     // sessions start on. Unset = DEFAULT_CLAUDE_BACKEND (shared/contracts).
     // Mirrored into the daemon's config.claude_backend by the heartbeat.
     claude_backend: v.optional(v.union(v.literal("sdk"), v.literal("tmux"))),
+    // The same choice for every other agent with a no-terminal row (Settings → Agents), by agent id. Claude's stays in
+    // claude_backend above, so there is one home for each agent's value. Mirrored into config.agent_backends by the heartbeat.
+    agent_backends: v.optional(v.record(v.string(), v.union(v.literal("sdk"), v.literal("tmux")))),
     agent_default_params: v.optional(v.object({
       claude: v.optional(v.record(v.string(), v.string())),
       codex: v.optional(v.record(v.string(), v.string())),

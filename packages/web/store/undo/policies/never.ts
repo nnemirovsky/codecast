@@ -249,6 +249,7 @@ export const NEVER_UNDO_POLICY: UndoPolicy = {
   setAgentDefaultParams: SETTINGS,
   setAgentPermissionModes: SETTINGS,
   setClaudeBackend: SETTINGS,
+  setAgentBackend: SETTINGS,
   setRepoIcon: SETTINGS,
   setProjectRepoLink: SETTINGS,
   removeProjectRepoLink: SETTINGS,

@@ -7912,6 +7912,7 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSlice
   setPriorityFocus: (workspace: string, top: number | null) => void;
   setAgentPermissionModes: (modes: { claude?: string; codex?: string; gemini?: string; muse?: string; antigravity?: string }) => void;
   setClaudeBackend: (backend: "sdk" | "tmux") => void;
+  setAgentBackend: (agent: string, backend: "sdk" | "tmux") => void;
   setAgentDefaultParams: (agent: string, params: Record<string, string>) => void;
   setPinnedAgents: (agents: string[]) => void;
   /** Resolves once the server holds the flag: switching transcription back on
@@ -16565,6 +16566,12 @@ const inboxStoreConfig = (set: any, get: any) => ({
   setClaudeBackend: action(function (this: Draft, backend: "sdk" | "tmux") {
     if (!this.currentUser) return;
     (this.currentUser as any).claude_backend = backend;
+  }),
+  // One row per agent that runs without a terminal: Claude's value keeps its own field, the others share one map.
+  setAgentBackend: action(function (this: Draft, agent: string, backend: "sdk" | "tmux") {
+    if (!this.currentUser) return;
+    if (agent === "claude") (this.currentUser as any).claude_backend = backend;
+    else (this.currentUser as any).agent_backends = { ...((this.currentUser as any).agent_backends ?? {}), [agent]: backend };
   }),
   setAgentDefaultParams: action(function (this: Draft, agent: string, params: Record<string, string>) {
     if (!this.currentUser) return;

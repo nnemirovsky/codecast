@@ -60,7 +60,11 @@ export type LocalAgentClientId = Exclude<AgentClientId, "codecast">;
 
 /** Runtime transports that may create/deliver for a fenced execution binding.
  *  `hosted` is codecast's own backend: no device, no binding, no daemon. */
-export type AgentExecutionTransport = "tmux" | "app-server" | "external" | "hosted";
+export type AgentExecutionTransport = "tmux" | "app-server" | "external" | "hosted" | AgentNoTerminalTransport;
+
+/** How an agent runs with no terminal when the person chooses it (claudeBackend.ts builds the Settings rows from
+ *  these). Never a fenced runtime transport: executionBinding.ts leaves them out of `RuntimeTransport`. */
+export type AgentNoTerminalTransport = "sdk" | "server";
 
 /**
  * How a client runs non-interactively — the `cast exec` / `claude -p` analog.
@@ -646,7 +650,7 @@ export const LOCAL_AGENT_CLIENTS: Record<LocalAgentClientId, AgentClientDescript
     id: "claude",
     displayName: "Claude",
     convexId: "claude_code",
-    executionTransports: ["tmux"],
+    executionTransports: ["tmux", "sdk"],
     binary: "claude",
     launchArgs: [],
     printMode: { kind: "flag", token: "-p" },
@@ -801,7 +805,7 @@ export const LOCAL_AGENT_CLIENTS: Record<LocalAgentClientId, AgentClientDescript
     id: "opencode",
     displayName: "OpenCode",
     convexId: "opencode",
-    executionTransports: ["tmux"],
+    executionTransports: ["tmux", "server"],
     binary: "opencode",
     launchArgs: [],
     printMode: { kind: "subcommand", token: "run" },

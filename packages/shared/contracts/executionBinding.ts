@@ -1,4 +1,4 @@
-import type { AgentClientId, AgentExecutionTransport } from "./agentClients";
+import type { AgentClientId, AgentExecutionTransport, AgentNoTerminalTransport } from "./agentClients";
 
 /** The first protocol version whose delivery side effects require a server permit. */
 export const FENCED_EXECUTION_PROTOCOL_VERSION = 1 as const;
@@ -11,7 +11,7 @@ export const FENCED_RUNTIME_CAPABILITIES = [
 ] as const;
 
 export type RuntimeCapability = (typeof FENCED_RUNTIME_CAPABILITIES)[number];
-export type RuntimeTransport = AgentExecutionTransport;
+export type RuntimeTransport = Exclude<AgentExecutionTransport, AgentNoTerminalTransport>;
 
 export interface IsolationSpec {
   sandbox?: "read-only" | "workspace-write" | "danger-full-access";

@@ -107,6 +107,9 @@ export interface Config extends CloudSessionSyncSettings {
   /** How the daemon runs Claude Code sessions: in a tmux pane (default) or
    *  through the Agent SDK in a host process (claudeSdk/backend.ts). */
   claude_backend?: "tmux" | "sdk";
+  /** The same choice for every other agent that can run without a terminal, by agent id (the account's
+   *  `agent_backends`, mirrored by the heartbeat). Claude's stays in `claude_backend`. */
+  agent_backends?: Partial<Record<AgentClientId, "tmux" | "sdk">>;
 
   // Managed provider API keys (pl-207) live in their OWN 0600 file
   // (~/.codecast/provider-keys.json, see providerKeyStore.ts) — NOT here — because
