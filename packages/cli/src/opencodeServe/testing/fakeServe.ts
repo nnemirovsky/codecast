@@ -31,7 +31,7 @@ export interface FakeServe {
   stop(): void;
   /** Every request, in order: method, path, whether it was authorized, and a copy of its body. */
   requests: { method: string; path: string; authorized: boolean; body?: any }[];
-  sessions: Map<string, { id: string; directory: string; agent?: string; model?: unknown; permissions?: unknown }>;
+  sessions: Map<string, { id: string; directory: string; parentID?: string; agent?: string; model?: unknown; permissions?: unknown }>;
   messages: FakeMessage[];
   permissions: Map<string, FakePermission>;
   replies: { sessionID: string; requestID: string; decision: string }[];
@@ -109,7 +109,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       }
       if (p === "/api/session" && method === "POST") {
         const id = body?.id ?? nextId("ses");
-        state.sessions.set(id, { id, directory: body?.location?.directory ?? "/server/cwd", agent: body?.agent ?? undefined, model: body?.model ?? undefined, permissions: body?.permissions ?? undefined });
+        state.sessions.set(id, { id, directory: body?.location?.directory ?? "/server/cwd", parentID: body?.parentID ?? undefined, agent: body?.agent ?? undefined, model: body?.model ?? undefined, permissions: body?.permissions ?? undefined });
         return json({ data: { id, title: "t", projectID: "prj", location: { directory: state.sessions.get(id)!.directory } } });
       }
       if (p === "/api/session/active") return json({ data: Object.fromEntries([...state.running].map((id) => [id, { type: "running" }])) });
@@ -119,7 +119,8 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       const [, sid, rest = ""] = m;
       const session = state.sessions.get(sid);
       if (!session) return err("SessionNotFoundError", 404, { sessionID: sid });
-      if (rest === "" && method === "GET") return json({ data: { id: sid, title: "t", projectID: "prj", location: { directory: session.directory } } });
+      if (rest === "" && method === "GET") return json({ data: { id: sid, title: "t", projectID: "prj", ...(session.parentID ? { parentID: session.parentID } : {}), location: { directory: session.directory } } });
+      if (rest === "" && method === "DELETE") { state.sessions.delete(sid); return new Response(null, { status: 204 }); }
       if (rest === "prompt" && method === "POST") {
         const early = opts.onPrompt?.(body, state);
         if (early) return early;
