@@ -1,0 +1,225 @@
+// A question of OpenCode's reaches the person, and their answer reaches the server: the whole way, with the real backend,
+// real host processes and a real (fake) `opencode serve` process. The form is the one OpenCode's question tool makes
+// (cli-rs/crates/acp/tests/acp/elicitation.rs: "Questions", kind "question", fields q0 and q1 with `custom`), and the answers
+// are what the web sends (a __cc_poll message that names the card's tool_use_id). Nothing here ran a real OpenCode.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { SdkQuestionOpenError } from "../claudeSdk/backend.js";
+import { readHostState } from "../claudeSdk/client.js";
+import type { SdkLaunchSpec } from "../claudeSdk/options.js";
+import { until, fakeWorld } from "../claudeSdk/testing/harness.js";
+import { LateAnswerError } from "../lateAnswer.js";
+import { backends, makeBackend, worlds, useBackends } from "../test-helpers/sdkBackendWorld.js";
+import { OpencodeApi } from "./api.js";
+import { FormCards, type CardLine } from "./formCard.js";
+import { sentAs } from "./ledger.js";
+import { servePaths } from "./paths.js";
+import { ensureServer, releaseLease } from "./serverProcess.js";
+import { readRecord } from "./serverRecord.js";
+import { fakeOpencode } from "./testing/shim.js";
+
+useBackends();
+const T = 120_000;
+let serveDir: string;
+let fake: ReturnType<typeof fakeOpencode>;
+const saved = process.env.CODECAST_OPENCODE_SERVE_DIR;
+
+beforeEach(() => {
+  serveDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-card-"));
+  process.env.CODECAST_OPENCODE_SERVE_DIR = serveDir;
+  fake = fakeOpencode();
+});
+afterEach(async () => {
+  await new Promise((r) => setTimeout(r, 200));
+  const rec = readRecord(servePaths("machine", serveDir));
+  if (rec) try { process.kill(rec.pid, "SIGKILL"); } catch {}
+  fake.cleanup();
+  fs.rmSync(serveDir, { recursive: true, force: true });
+  if (saved === undefined) delete process.env.CODECAST_OPENCODE_SERVE_DIR; else process.env.CODECAST_OPENCODE_SERVE_DIR = saved;
+});
+
+/** Every line the backend wrote into the conversation, as the daemon's addOwnMessages would have taken it. */
+const wrote = () => {
+  const lines: CardLine[] = [];
+  return { lines, post: async (_conv: string, more: CardLine[]) => { lines.push(...more); } };
+};
+const cardsOf = (lines: CardLine[]) => lines.filter((l) => l.toolCalls?.some((c) => c.name === "AskUserQuestion"));
+const resultsOf = (lines: CardLine[]) => lines.flatMap((l) => l.toolResults ?? []);
+
+async function world(post = wrote()) {
+  const w = fakeWorld([], {}, "oc");
+  worlds.push(w);
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+  const server = await ensureServer({ key: "machine", binary: fake.binary, cwd: w.dir, env, dir: serveDir, noLaunchd: true, lease: { id: "start" } });
+  const api = new OpencodeApi({ baseUrl: server.baseUrl, auth: server.auth });
+  const session = await api.createSession({ directory: w.dir });
+  const spec: SdkLaunchSpec = { agent: "opencode", conversationId: "conv1", sessionId: session.id, resume: true, cwd: w.dir, executable: fake.binary, args: ["--auto"], env: {} };
+  const b = makeBackend(w, () => null, { post: post.post });
+  await b.backend.start("conv1", spec);
+  await releaseLease("machine", "start", { dir: serveDir });
+  /** What the server was told, from the fake (it runs in its own process). */
+  const told = async (): Promise<{ formReplies: Array<{ sessionID: string; formID: string; answer: Record<string, unknown> }>; formCancels: Array<{ sessionID: string; formID: string; message: string | null }> }> =>
+    (await fetch(`${server.baseUrl}/test/state`, { headers: { authorization: server.auth } })).json() as never;
+  const poll = (formId: string, extra: Record<string, unknown>) => JSON.stringify({ __cc_poll: true, tool_use_id: formId, ...extra });
+  return { ...b, world: w, api, post, sessionId: session.id, told, poll };
+}
+
+const open = async (w: Awaited<ReturnType<typeof world>>, text: string) => {
+  await w.backend.deliver("conv1", "m1", text);
+  const card = await until(() => cardsOf(w.post.lines)[0] ?? null, 60_000, "the question card");
+  return { card, formId: card.toolCalls![0]!.id };
+};
+
+describe("a question of OpenCode's, on the card", () => {
+  test("it is a card in the conversation, and the person's picks reach the server in the form's own types, once", async () => {
+    const w = await world();
+    const { card, formId } = await open(w, "ask me [form]");
+    expect(card.messageUuid).toBe(`opencode-form-${formId}`);
+    expect(card.toolCalls![0]).toMatchObject({ name: "AskUserQuestion", input: { questions: [
+      { question: "Which runtime?", header: "Runtime", multiSelect: false, options: [{ label: "Bun", description: "Fast" }, { label: "Node", description: "Stable" }] },
+      { question: "What matters?", header: "Goals", multiSelect: true, options: [{ label: "Fast", description: "Speed" }] },
+    ] } });
+    // The host's request is the card's own: no permission card is opened for it as well.
+    expect(w.permissions).toEqual([]);
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, { keys: ["2", "1", "Right"] }))).toBe("answered");
+    await until(async () => (await w.told()).formReplies.length || null, 30_000, "the answer at the server");
+    expect((await w.told()).formReplies).toEqual([{ sessionID: w.sessionId, formID: formId, answer: { q0: "Node", q1: ["Fast"] } }]);
+    expect((await w.told()).formCancels).toEqual([]);
+    // The card is closed with its result, once.
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: "Answered" }]);
+    expect(cardsOf(w.post.lines)).toHaveLength(1);
+  }, T);
+
+  test("a daemon that restarts finds the open question without writing a second card, and a closed one never comes back", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    w.backend.detachAll();
+    backends.splice(backends.indexOf(w.backend), 1);
+    const second = wrote();
+    const again = makeBackend(w.world, () => null, { post: second.post });
+    await again.backend.reattachAll();
+    await until(() => again.backend.owns("conv1") || null, 30_000, "the host again");
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(second.lines).toEqual([]);
+    // Answered by the new daemon: its card closes, and a third daemon writes nothing more for it.
+    expect(await again.backend.deliver("conv1", "a1", w.poll(formId, { keys: ["1", "Right"] }))).toBe("answered");
+    await until(() => resultsOf(second.lines).length || null, 30_000, "the card closed");
+    again.backend.detachAll();
+    backends.splice(backends.indexOf(again.backend), 1);
+    const third = wrote();
+    const last = makeBackend(w.world, () => null, { post: third.post });
+    await last.backend.reattachAll();
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(third.lines).toEqual([]);
+  }, T);
+
+  test("a question settled while no daemon was reading closes its card when the host's list is read", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    w.backend.detachAll();
+    backends.splice(backends.indexOf(w.backend), 1);
+    await w.api.formCancel(w.sessionId, formId, "gone");
+    const second = wrote();
+    const again = makeBackend(w.world, () => null, { post: second.post });
+    await again.backend.reattachAll();
+    await until(() => resultsOf(second.lines).length || null, 60_000, "the card closed");
+    expect(resultsOf(second.lines)).toEqual([{ toolUseId: formId, content: "Closed: OpenCode no longer waits for an answer" }]);
+  }, T);
+
+  test("an answer to a question that is gone is told to the person and is not sent, as for Claude", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, { keys: ["1", "Right"] }))).toBe("answered");
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    await expect(w.backend.deliver("conv1", "a2", w.poll(formId, { keys: ["2", "Right"] }))).rejects.toBeInstanceOf(LateAnswerError);
+    expect((await w.told()).formReplies).toHaveLength(1);
+  }, T);
+
+  test("a host that dies with a question open has its card closed", async () => {
+    const w = await world();
+    const { formId } = await open(w, "ask me [form]");
+    process.kill(readHostState(w.sessionId, w.world.hostDir)!.pid, "SIGKILL");
+    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: "Closed: the session stopped" }]);
+  }, T);
+});
+
+describe("the cards themselves", () => {
+  const request = { requestId: "frm_1", toolName: "AskUserQuestion", toolUseId: "frm_1", input: { questions: [] }, createdAt: 1_000 };
+
+  test("a card is written once, closed once, and never written again after it was closed, whatever a late list says", async () => {
+    const w = wrote();
+    const file = path.join(serveDir, "cards.json");
+    const cards = new FormCards(w.post, () => {}, file);
+    await cards.open("conv1", request);
+    await cards.open("conv1", request);
+    expect(cardsOf(w.lines)).toHaveLength(1);
+    expect(w.lines[0]).toMatchObject({ messageUuid: "opencode-form-frm_1", timestamp: 1_000 });
+    await cards.close("conv1", "frm_1", "Answered");
+    await cards.close("conv1", "frm_1", "Answered");
+    await cards.open("conv1", request);
+    // A daemon that restarts knows the same.
+    await new FormCards(w.post, () => {}, file).open("conv1", request);
+    expect(cardsOf(w.lines)).toHaveLength(1);
+    expect(resultsOf(w.lines)).toEqual([{ toolUseId: "frm_1", content: "Answered" }]);
+  });
+
+  test("a card that could not be written is tried again, and one that could not be closed stays open for the next look", async () => {
+    let down = true;
+    const lines: CardLine[] = [];
+    const cards = new FormCards(async (_c, more) => { if (down) throw new Error("offline"); lines.push(...more); }, () => {}, path.join(serveDir, "cards2.json"));
+    await cards.open("conv1", request);
+    expect(lines).toEqual([]);
+    down = false;
+    await cards.open("conv1", request);
+    expect(cardsOf(lines)).toHaveLength(1);
+    down = true;
+    await cards.close("conv1", "frm_1", "Answered");
+    expect(resultsOf(lines)).toEqual([]);
+    down = false;
+    await cards.retire("conv1", new Set(), "Closed");
+    expect(resultsOf(lines)).toEqual([{ toolUseId: "frm_1", content: "Closed" }]);
+  });
+});
+
+describe("a reply typed in chat while a question is open", () => {
+  test("a free-text question takes the words as its answer, and they are not sent as a message as well", async () => {
+    const w = await world();
+    await open(w, "name it [form-words]");
+    expect(await w.backend.deliver("conv1", "m2", "Ada")).toBe("answered");
+    await until(async () => (await w.told()).formReplies.length || null, 30_000, "the answer");
+    expect((await w.told()).formReplies[0]!.answer).toEqual({ q0: "Ada" });
+    expect(sentAs(w.sessionId, "m2")).toBeUndefined();
+  }, T);
+
+  test("a choice with words of its own takes them too", async () => {
+    const w = await world();
+    await open(w, "which [form-custom]");
+    expect(await w.backend.deliver("conv1", "m2", "Deno")).toBe("answered");
+    await until(async () => (await w.told()).formReplies.length || null, 30_000, "the answer");
+    expect((await w.told()).formReplies[0]!.answer).toEqual({ q0: "Deno" });
+    expect(sentAs(w.sessionId, "m2")).toBeUndefined();
+  }, T);
+
+  test("words at a form of several questions cancel it with the reason, and then go in as the person's message", async () => {
+    const w = await world();
+    await open(w, "ask me [form]");
+    expect(await w.backend.deliver("conv1", "m2", "never mind, do it differently")).toBe("sent");
+    await until(async () => (await w.told()).formCancels.length || null, 30_000, "the cancel");
+    expect((await w.told()).formCancels[0]!.message).toContain("replied in chat");
+    expect(await w.api.message(w.sessionId, sentAs(w.sessionId, "m2")!)).toBe("found");
+  }, T);
+
+  test("a machine's message is held, and neither answers nor cancels the question", async () => {
+    const w = await world();
+    const { formId } = await open(w, "name it [form-words]");
+    await expect(w.backend.deliver("conv1", "m2", "a note from a script", undefined, { machine: true })).rejects.toBeInstanceOf(SdkQuestionOpenError);
+    expect(await w.api.forms(w.sessionId)).toHaveLength(1);
+    expect((await w.told()).formReplies).toEqual([]);
+    expect((await w.told()).formCancels).toEqual([]);
+    expect(formId).toBeTruthy();
+  }, T);
+});

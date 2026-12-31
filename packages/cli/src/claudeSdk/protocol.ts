@@ -34,6 +34,8 @@ export interface SdkPermissionRequest {
   createdAt: number;
   /** For an ExitPlanMode: the permission mode the session had before it entered plan mode. */
   modeBeforePlan?: string | null;
+  /** For a question: the person's typed message answers it (one free-text field, or a choice with words of its own). */
+  words?: boolean;
   /** The web card the daemon opened for it, so a daemon that reattaches binds to that card instead of opening another. */
   cardId?: string;
 }

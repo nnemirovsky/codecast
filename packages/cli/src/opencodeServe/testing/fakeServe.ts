@@ -69,6 +69,8 @@ export interface FakeServe {
   noTurn: boolean;
   /** While true no event reaches any stream: what a slow or dropped reader misses. */
   muted: boolean;
+  /** While set, `GET /api/session/:id` answers only once it settles (what a look asks for in the middle of a start). */
+  holdSession: Promise<void> | null;
   askForm(sessionID: string, f: { title?: string; fields: Array<Record<string, unknown>>; metadata?: Record<string, unknown> }): FakeForm;
   /** Answer the next prompts by admitting them and then dropping the connection (the answer is lost). */
   loseNextAnswers: number;
@@ -80,6 +82,15 @@ export interface FakeServe {
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const err = (tag: string, status: number, extra: Record<string, unknown> = {}) => json({ _tag: tag, message: tag, ...extra }, status);
+
+export const QUESTIONS = {
+  title: "Questions",
+  metadata: { kind: "question", tool: { messageID: "msg_tools", id: "call_question" } },
+  fields: [
+    { key: "q0", title: "Runtime", description: "Which runtime?", type: "string", options: [{ value: "Bun", label: "Bun", description: "Fast" }, { value: "Node", label: "Node", description: "Stable" }], custom: true },
+    { key: "q1", title: "Goals", description: "What matters?", type: "multiselect", options: [{ value: "Fast", label: "Fast", description: "Speed" }], custom: true },
+  ] as Array<Record<string, unknown>>,
+};
 
 let counter = 0;
 const nextId = (prefix: string) => `${prefix}_${Date.now().toString(36)}${(counter++).toString(36).padStart(4, "0")}`;
@@ -93,9 +104,9 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
     port: 0, url: "", password: opts.password, pid: opts.pid ?? process.pid,
     stop: () => { state.dropStreams(); server.stop(true); },
     requests: [], sessions: new Map(), messages: [], permissions: new Map(), replies: [], running: new Set(),
-    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, holdForms: null,
+    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, holdForms: null, holdSession: null,
     askForm(sessionID, f) {
-      const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, ...(f.metadata ? { metadata: f.metadata } : {}) };
+      const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, metadata: f.metadata ?? { kind: "question" } };
       state.forms.set(form.id, form);
       state.publish("form.created", { form });
       return form;
@@ -152,6 +163,8 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         if (body?.parentID) state.publish("session.created", { sessionID: id, parentID: body.parentID });
         return json({ data: { id, title: "t", projectID: "prj", location: { directory: state.sessions.get(id)!.directory } } });
       }
+      // Not OpenCode's: what a test running the server in another process reads of what it was asked.
+      if (p === "/test/state") return json({ formReplies: state.formReplies, formCancels: state.formCancels, replies: state.replies, prompts: state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/prompt")).length });
       if (p === "/api/command") return json({ location: { directory: "/" }, data: state.commands.map((name) => ({ name })) });
       if (p === "/api/form") return json({ location: { directory: "/" }, data: [...state.forms.values()] });
       if (p === "/api/session/active" && state.failActive > 0) { state.failActive--; return err("ServiceUnavailable", 503); }
@@ -167,7 +180,11 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       const [, sid, rest = ""] = m;
       const session = state.sessions.get(sid);
       if (!session) return err("SessionNotFoundError", 404, { sessionID: sid });
-      if (rest === "" && method === "GET") return json({ data: { id: sid, title: "t", projectID: "prj", ...(state.outcomes.has(sid) ? { outcome: state.outcomes.get(sid) } : {}), time: { created: 1, updated: 1, ...(busy.has(sid) ? { busy: busy.get(sid) } : {}), ...(idle.has(sid) ? { idle: idle.get(sid) } : {}) }, ...(session.parentID ? { parentID: session.parentID } : {}), location: { directory: session.directory } } });
+      if (rest === "" && method === "GET") {
+        const answer = json({ data: { id: sid, title: "t", projectID: "prj", ...(state.outcomes.has(sid) ? { outcome: state.outcomes.get(sid) } : {}), time: { created: 1, updated: 1, ...(busy.has(sid) ? { busy: busy.get(sid) } : {}), ...(idle.has(sid) ? { idle: idle.get(sid) } : {}) }, ...(session.parentID ? { parentID: session.parentID } : {}), location: { directory: session.directory } } });
+        if (state.holdSession) await state.holdSession;
+        return answer;
+      }
       if (rest === "" && method === "DELETE") { state.sessions.delete(sid); return new Response(null, { status: 204 }); }
       if (rest === "prompt" && method === "POST") {
         const early = opts.onPrompt?.(body, state);
@@ -185,6 +202,11 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         // the turn, "[fail]" fails it, "[required]" asks for one a person must answer. Any other turn runs until interrupted.
         if (body.text.includes("[ask]")) setTimeout(() => state.askPermission(sid, { action: "bash", resources: ["rm -rf build"] }), 5);
         if (body.text.includes("[required]")) setTimeout(() => state.askPermission(sid, { action: "external_directory", resources: ["/etc"], metadata: { required: true } }), 5);
+        // The question tool's own form, as OpenCode's ACP client tests lay it out (cli-rs/crates/acp/tests/acp/elicitation.rs).
+        if (body.text.includes("[form]")) setTimeout(() => state.askForm(sid, QUESTIONS), 5);
+        // One free-text question, and one choice that takes words (custom).
+        if (body.text.includes("[form-words]")) setTimeout(() => state.askForm(sid, { ...QUESTIONS, fields: [{ key: "q0", title: "Name", description: "What should it be called?", type: "string" }] }), 5);
+        if (body.text.includes("[form-custom]")) setTimeout(() => state.askForm(sid, { ...QUESTIONS, fields: [QUESTIONS.fields[0]!] }), 5);
         if (body.text.includes("[end]")) setTimeout(() => state.endTurn(sid), 20);
         if (body.text.includes("[fail]")) setTimeout(() => { state.running.delete(sid); state.publish("session.execution.failed", { sessionID: sid, error: { type: "provider.auth", message: "bad key", status: 401 } }); }, 20);
         const answer = json({ data: { id, sessionID: sid, type: "user", time: { created: item.at }, payload: { text: item.text } } });

@@ -15,6 +15,7 @@ import { OpencodeApi } from "./api.js";
 import { servePaths } from "./paths.js";
 import { ensureServer, liveLeases, releaseLease } from "./serverProcess.js";
 import { readRecord } from "./serverRecord.js";
+import { opencodeDbPath } from "../opencodeStorage.js";
 import { sentAs } from "./ledger.js";
 import { fakeOpencode } from "./testing/shim.js";
 
@@ -49,7 +50,8 @@ async function opencodeWorld(over: Parameters<typeof makeBackend>[2] = {}) {
   const b = makeBackend(world, () => null, over);
   await b.backend.start("conv1", spec);
   await releaseLease("machine", "start", { dir: serveDir });
-  return { ...b, world, api, spec, sessionId: session.id };
+  const sends = async (): Promise<number> => ((await (await fetch(`${server.baseUrl}/test/state`, { headers: { authorization: server.auth } })).json()) as { prompts: number }).prompts;
+  return { ...b, world, api, spec, sessionId: session.id, sends };
 }
 
 const hostPid = (w: { world: { hostDir: string }; sessionId: string }) => readHostState(w.sessionId, w.world.hostDir)!.pid;
@@ -89,15 +91,35 @@ describe("OpenCode through the SDK backend", () => {
     expect(await w.api.message(w.sessionId, ledgerId)).toBe("found");
   }, T);
 
-  test("a message the daemon retries after the host died is not sent again when OpenCode already holds it", async () => {
-    const asked: Array<[string, string]> = [];
-    const w = await opencodeWorld({ transcriptHas: async (s, id) => { asked.push([s, id]); return true; } });
+  test("a message the daemon retries after the host died is not sent again when OpenCode's store already holds it", async () => {
+    const w = await opencodeWorld();
     await w.backend.deliver("conv1", "m1", "hello [end]");
     const id = sentAs(w.sessionId, "m1")!;
     process.kill(hostPid(w), "SIGKILL");
     await until(() => w.stopped.length || null, 60_000, "the host gone");
-    expect(await w.backend.deliver("conv1", "m1", "hello [end]", "ignored-uuid")).toBe("sent");
-    expect(asked).toEqual([[w.sessionId, id]]);
+    // OpenCode's own store (read only, by its path under HOME) holds the message: this is what the daemon asks, not a transcript.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "oc-home-"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const file = opencodeDbPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(file);
+      db.run("CREATE TABLE session_message (session_id TEXT, id TEXT)");
+      db.run("INSERT INTO session_message VALUES (?, ?)", [w.sessionId, id]);
+      db.close();
+      expect(await w.sends()).toBe(1);
+      expect(await w.backend.deliver("conv1", "m1", "hello [end]", "ignored-uuid")).toBe("sent");
+      // The server was not asked for it a second time.
+      expect(await w.sends()).toBe(1);
+      // And the daemon's own note of the send is cleared: it found the message already there, not a send still to prove.
+      const kept = JSON.parse(fs.readFileSync(path.join(w.world.hostDir, "conversations.json"), "utf-8")).conv1.sentAt ?? {};
+      expect(Object.keys(kept)).not.toContain("m1");
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   }, T);
 
   test("a restarted daemon finds the host with its permission request still open, and a person's answer reaches the server once", async () => {
@@ -112,6 +134,15 @@ describe("OpenCode through the SDK backend", () => {
     await until(() => second.permissions.length || null, 60_000, "the request again");
     expect(second.permissions[0]!.requestId).toBe(w.permissions[0]!.requestId);
     await until(async () => (await w.api.permissions(w.sessionId)).length === 0 || null, 60_000, "answered");
+  }, T);
+
+  test("a session that is forgotten leaves no ledger file behind", async () => {
+    const w = await opencodeWorld();
+    await w.backend.deliver("conv1", "m1", "hello");
+    const file = path.join(serveDir, "ledgers", `${w.sessionId}.json`);
+    expect(fs.existsSync(file)).toBe(true);
+    await w.backend.stop("conv1", { forget: true });
+    await until(() => !fs.existsSync(file) || null, 30_000, "the ledger to go");
   }, T);
 
   test("the last session to leave stops the server", async () => {

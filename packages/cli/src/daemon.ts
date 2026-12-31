@@ -33287,7 +33287,6 @@ async function main(): Promise<void> {
     placeTranscript: async (convId, sessionId, cwd, profile) => { placeTranscriptForResume(sessionId, cwd, profile ? await claudeProfileProjectsDir(syncService, convId) : undefined); },
     // Grok records no delivery uuid, so a resend after a host death is decided by the host's own message-id dedupe alone.
     transcriptHas: async (sessionId, uuid) => {
-      if (uuid.startsWith("msg_")) return (await (await import("./opencodeServe/hostSession.js")).hasOpencodeMessage(claudeSdkBackend?.specFor(claudeSdkBackend.conversationForSession(sessionId) ?? "")?.opencodeProfile?.id, sessionId, uuid)) === true;
       const file = claudeTranscriptFor(sessionId);
       if (!file) return false;
       try {
@@ -33320,6 +33319,7 @@ async function main(): Promise<void> {
     },
     stopped: (convId, sessionId, reason, abandonedCards) => sdkHostStopped(syncService, convId, sessionId, reason, abandonedCards),
     questionClosed: (convId) => void releasePromptHold(convId),
+    post: (convId, lines) => addOwnMessages(syncService, { conversationId: convId, messages: lines }),
     tooOld: (convId, sessionId, version, minimum) => {
       void showSdkStartRefusal(convId, claudeTooOld(version, minimum));
       sendAgentStatus(syncService, convId, sessionId, "stopped");

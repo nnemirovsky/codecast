@@ -17,7 +17,9 @@ import type { SdkLaunchSpec } from "./options.js";
 import { sdkHostDir, sdkHostPaths, writeFileAtomic } from "./paths.js";
 import { resumePin, type AccountPinBy } from "./resumePin.js";
 import { keepRecordText, keepSecondNames, keptDir, namesOnce } from "../workspace/recordHold.js";
-import { askAnswerFromPoll, AUTO_ALLOW_TOOLS, planAnswerFromPoll, QUESTION_TOOLS } from "./pollAnswer.js";
+import { resumeLeavesSdkFolder } from "./resumeFolder.js";
+import { askAnswerFromPoll, AUTO_ALLOW_TOOLS, OWN_WORDS_PREFIX, planAnswerFromPoll, QUESTION_TOOLS } from "./pollAnswer.js";
+import type { CardLine, FormCards } from "../opencodeServe/formCard.js";
 import type { SdkActivity, SdkImage, SdkPermissionAnswer, SdkPermissionRequest, SdkTurnError } from "./protocol.js";
 import { MINIMUM_CLAUDE_VERSION, versionAtLeast } from "./session.js";
 import { claudeTooOld, plainStartTrouble, SdkStartError } from "./startFailure.js";
@@ -28,17 +30,7 @@ import { snapshotProcessTableAsync } from "../processTable.js";
 import type { LivenessVerdict } from "@codecast/shared/contracts";
 import { SDK_QUESTION_HOLD_REASON } from "@codecast/shared/contracts/deliveryHold";
 
-/**
- * A rebuild ordered into a folder other than the one this SDK session runs in
- * (a folder move, ct-103570). Its transcript can't be resumed there, so the
- * daemon drops the binding and reconstitutes the session in the new folder.
- * The same folder by another spelling (a symlink) is not a move.
- */
-export function resumeLeavesSdkFolder(bindingCwd: string | undefined, projectPath: unknown, forceReconstitute: boolean): boolean {
-  if (!forceReconstitute || !bindingCwd || typeof projectPath !== "string" || !projectPath) return false;
-  const real = (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-  return real(bindingCwd) !== real(projectPath);
-}
+export { resumeLeavesSdkFolder } from "./resumeFolder.js";
 
 /** The longest a machine waits between tries at a session that keeps failing to start, so one whose cause was fixed is soon back. */
 export const START_PAUSE_MAX_MS = 10 * 60_000;
@@ -110,6 +102,8 @@ export interface ClaudeSdkBackendDeps {
   resumed: (conversationId: string, sessionId: string) => void;
   /** A start the person asked for failed, or starts keep failing and machines now wait between tries: show them `told`. */
   unableToStart?: (conversationId: string, told: string) => void;
+  /** Writes lines into a conversation: the card of an OpenCode form, which no transcript holds (opencodeServe/formCard.ts). */
+  post?: (conversationId: string, lines: CardLine[]) => Promise<void>;
   /** The session has no question open any more (answered, interrupted, or the host is gone): a message held for it can go. */
   questionClosed?: (conversationId: string) => void;
   /** Claude Code is older than the backend needs; the daemon falls back to tmux. */
@@ -174,6 +168,7 @@ export class ClaudeSdkBackend {
   private readonly starting = new Set<string>();
   private readonly tooOldHosts = new WeakSet<SdkHostClient>();
   private readonly registry: string;
+  private cardsOf: Promise<FormCards | null> | null = null;
 
   constructor(private readonly deps: ClaudeSdkBackendDeps, private readonly dir: string = sdkHostDir(), private readonly launchOpts: { noLaunchd?: boolean; startTimeoutMs?: number; initTimeoutMs?: number; attachTimeoutMs?: number } = {}) {
     this.registry = path.join(dir, "conversations.json");
@@ -189,6 +184,11 @@ export class ClaudeSdkBackend {
   private save(): void {
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     writeFileAtomic(this.registry, JSON.stringify(Object.fromEntries(this.bindings)));
+  }
+
+  /** The cards of OpenCode's forms, loaded with the first one; none without a way to write them. */
+  private cards(): Promise<FormCards | null> {
+    return this.cardsOf ??= this.deps.post ? import("../opencodeServe/formCard.js").then((m) => new m.FormCards(this.deps.post!, this.deps.log)) : Promise.resolve(null);
   }
 
   /** Does this conversation run on the SDK backend? */
@@ -352,7 +352,10 @@ export class ClaudeSdkBackend {
     if (previous && previous.client !== client) previous.client.close();
     const live: Live = { client, prompts, heard: false };
     this.live.set(conversationId, live);
+    const opencode = () => this.bindings.get(conversationId)?.spec.agent === "opencode";
+    const card = (act: (c: FormCards) => Promise<void>) => void this.cards().then((c) => c && act(c)).catch((err) => this.deps.log(`[claude-sdk] question card failed: ${(err as Error).message}`));
     const openPrompt = (request: SdkPermissionRequest) => {
+      if (request.toolName === "AskUserQuestion" && opencode()) return card((c) => c.open(conversationId, request));
       if (QUESTION_TOOLS.has(request.toolName) || prompts.has(request.requestId)) return;
       if (AUTO_ALLOW_TOOLS.has(request.toolName)) {
         prompts.set(request.requestId, new AbortController());
@@ -379,6 +382,7 @@ export class ClaudeSdkBackend {
     client.on("permission_settled", (requestId, by) => {
       if (by === "abort") prompts.get(requestId)?.abort();
       prompts.delete(requestId);
+      if (opencode()) card((c) => c.close(conversationId, requestId, by === "answer" ? "Answered" : "Closed: OpenCode no longer waits for an answer"));
       if (!client.state?.pending.some((p) => QUESTION_TOOLS.has(p.toolName))) this.deps.questionClosed?.(conversationId);
     });
     client.on("result", (r) => {
@@ -388,13 +392,17 @@ export class ClaudeSdkBackend {
     client.on("gone", (reason) => {
       for (const c of prompts.values()) c.abort();
       prompts.clear();
+      if (opencode()) card((c) => c.retire(conversationId, new Set(), "Closed: the session stopped"));
       this.deps.questionClosed?.(conversationId);
       if (this.live.get(conversationId)?.client === client) this.live.delete(conversationId);
       this.deps.log(`[claude-sdk] host for ${conversationId.slice(0, 12)} (${current().slice(0, 8)}) gone: ${reason}`);
       this.deps.stopped(conversationId, current(), reason);
     });
     // A reattached host may hold prompts a previous daemon opened cards for; its state lists them.
-    const replay = () => { for (const request of client.state?.pending ?? []) openPrompt(request); };
+    const replay = () => {
+      for (const request of client.state?.pending ?? []) openPrompt(request);
+      if (opencode() && client.state) card((c) => c.retire(conversationId, new Set(client.state!.pending.map((p) => p.requestId)), "Closed: OpenCode no longer waits for an answer"));
+    };
     replay();
     client.on("state", replay);
   }
@@ -516,9 +524,11 @@ export class ClaudeSdkBackend {
     if (question) {
       // Prose instead of an answer closes the question, as typing at the terminal does, and then goes
       // in as the person's own message, so the transcript holds it and the pending row is acknowledged.
+      // A question that takes words (one free-text field, or a choice with its own words) is answered by the message: they go in once, as the answer.
+      const words = !poll && question.words && text.trim() ? text.trim() : null;
       const answer = poll
         ? question.toolName === "AskUserQuestion" ? askAnswerFromPoll(question.input, poll) : planAnswerFromPoll(poll, question.modeBeforePlan)
-        : { behavior: "deny" as const, message: "The user replied in chat instead of answering; their message follows." };
+        : { behavior: "deny" as const, message: words ? `${OWN_WORDS_PREFIX}${words}` : "The user replied in chat instead of answering; their message follows." };
       // A pick that names nothing on this question (a stray Enter, the menu's own "type something"
       // row) dismisses it: left open, Claude would wait on it forever.
       const typed = (poll?.text ?? "").trim();
@@ -529,7 +539,7 @@ export class ClaudeSdkBackend {
         : null);
       if (final) {
         const r = await client.answer(question.requestId, final);
-        if (r.ok && poll) return "answered";
+        if (r.ok && (poll || words)) return "answered";
         if (!r.ok) this.deps.log(`[claude-sdk] ${question.toolName} answer not taken: ${r.error}`);
       }
     }
@@ -545,7 +555,7 @@ export class ClaudeSdkBackend {
     const sessionNow = this.bindings.get(conversationId)?.sessionId ?? client.sessionId;
     // What shows the send already arrived: the uuid Claude records the user line under, or the id OpenCode was sent it under.
     const proof = this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await import("../opencodeServe/ledger.js")).sentAs(sessionNow, messageId) : uuid;
-    if (triedAt !== undefined && proof && await this.deps.transcriptHas(sessionNow, proof)) {
+    if (triedAt !== undefined && proof && await this.hasSent(conversationId, sessionNow, proof)) {
       this.setSentAt(conversationId, messageId, undefined);
       this.deps.log(`[claude-sdk] msg ${messageId.slice(0, 8)} already reached Claude; not sending it again`);
       return "sent";
@@ -558,6 +568,12 @@ export class ClaudeSdkBackend {
       throw new Error(`${agentName(this.bindings.get(conversationId)?.spec.agent)} host refused the message: ${r.error}`);
     }
     return "sent";
+  }
+
+  /** Does the agent's record of the session hold the message sent under `proof`? OpenCode's is its server's store. */
+  private async hasSent(conversationId: string, sessionId: string, proof: string): Promise<boolean> {
+    const spec = this.bindings.get(conversationId)?.spec;
+    return spec?.agent === "opencode" ? (await (await import("../opencodeServe/hostSession.js")).hasOpencodeMessage(spec.opencodeProfile?.id, sessionId, proof)) === true : this.deps.transcriptHas(sessionId, proof);
   }
 
   private setSentAt(conversationId: string, messageId: string, at: number | undefined): void {
@@ -686,6 +702,7 @@ export class ClaudeSdkBackend {
       const state = readHostState(b.hostId, this.dir);
       if (state && await hostProcessAlive(state.pid, b.hostId, this.dir)) return false;
       cleanupDeadHost(b.hostId, this.dir, true);
+      if (b.spec.agent === "opencode") void import("../opencodeServe/ledger.js").then((l) => l.dropLedger(b.sessionId)).catch(() => {});
       return true;
     };
     void sweep().then((done) => { if (!done) setTimeout(() => void sweep(), 5_000).unref?.(); });

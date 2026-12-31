@@ -4,7 +4,7 @@ import { askAnswerFromPoll, OWN_WORDS_PREFIX } from "../claudeSdk/pollAnswer.js"
 import type { FormInfo } from "./api.js";
 import { planForm, type FormPlan } from "./forms.js";
 
-const form = (fields: Array<Record<string, unknown>>, title = "Ask"): FormInfo => ({ id: "frm_1", sessionID: "ses_1", title, fields });
+const form = (fields: Array<Record<string, unknown>>, title = "Ask", metadata: Record<string, unknown> = { kind: "question" }): FormInfo => ({ id: "frm_1", sessionID: "ses_1", title, metadata, fields });
 const ask = (plan: FormPlan) => { if (plan.kind !== "ask") throw new Error(`cancelled: ${plan.why}`); return plan; };
 const why = (plan: FormPlan) => { if (plan.kind !== "cancel") throw new Error("shown"); return plan.why; };
 
@@ -102,5 +102,58 @@ describe("what the person's answer becomes", () => {
   test("a question left unanswered that need not be answered is left out of the answer", () => {
     const plan = planForm(form([{ key: "a", type: "string", title: "A?", options: opts }, { key: "b", type: "boolean", title: "B?" }]));
     expect(answerOf(plan, { behavior: "allow", updatedInput: { answers: { "B?": "No" } } })).toEqual({ kind: "reply", answer: { b: false } });
+  });
+});
+
+describe("the form OpenCode's question tool makes (cli-rs/crates/acp/tests/acp/elicitation.rs)", () => {
+  const real = form([
+    { key: "q0", title: "Runtime", description: "Which runtime?", type: "string", options: [{ value: "Bun", label: "Bun", description: "Fast" }, { value: "Node", label: "Node", description: "Stable" }], custom: true },
+    { key: "q1", title: "Goals", description: "What matters?", type: "multiselect", options: [{ value: "Fast", label: "Fast", description: "Speed" }], custom: true },
+  ], "Questions");
+
+  test("its description is the question and its title the header", () => {
+    expect(ask(planForm(real)).input.questions).toEqual([
+      { question: "Which runtime?", header: "Runtime", multiSelect: false, options: [{ label: "Bun", description: "Fast" }, { label: "Node", description: "Stable" }] },
+      { question: "What matters?", header: "Goals", multiSelect: true, options: [{ label: "Fast", description: "Speed" }] },
+    ]);
+  });
+
+  test("picks go back in its own types, and the card's own words answer replaces what was picked", () => {
+    const plan = ask(planForm(real));
+    expect(plan.answer(askAnswerFromPoll(plan.input as unknown as Record<string, unknown>, { keys: ["2", "1", "Right"] })!)).toEqual({ kind: "reply", answer: { q0: "Node", q1: ["Fast"] } });
+    expect(plan.answer({ behavior: "allow", updatedInput: { answers: { "Which runtime?": "Deno", "What matters?": "Fast, Small" } } })).toEqual({ kind: "reply", answer: { q0: "Deno", q1: ["Fast", "Small"] } });
+    expect(plan.words).toBe(false); // two questions: words are not split among them
+  });
+
+  test("a form of one question that takes words is answered by words, a list's words as one more pick", () => {
+    const one = ask(planForm(form([real.fields[1]!], "Questions")));
+    expect(one.words).toBe(true);
+    expect(one.answer({ behavior: "deny", message: `${OWN_WORDS_PREFIX}Small` })).toEqual({ kind: "reply", answer: { q1: ["Small"] } });
+    expect(ask(planForm(form([{ key: "q0", title: "Name", description: "What name?", type: "string" }]))).words).toBe(true);
+    expect(ask(planForm(form([{ key: "q0", title: "Pick", type: "string", options: opts }]))).words).toBe(false);
+  });
+});
+
+describe("what OpenCode's own client shows, and refuses to", () => {
+  test("only a question, or a web search provider's pick, is a question; a sign-in step, or a form that says nothing, is cancelled", () => {
+    const fields = [{ key: "q0", title: "Which?", type: "string", options: opts }];
+    expect(planForm(form(fields, "Ask", { kind: "question" })).kind).toBe("ask");
+    expect(planForm(form(fields, "Ask", { kind: "websearch.provider" })).kind).toBe("ask");
+    expect(why(planForm(form(fields, "Ask", { kind: "mcp-elicitation" })))).toContain('"mcp-elicitation" step of OpenCode\'s own');
+    expect(why(planForm(form(fields, "Ask", {})))).toContain("not a question");
+  });
+
+  test("a field that would collect a secret is never asked, and a choice worded like one is asked without its typed answer", () => {
+    for (const field of [
+      { key: "api_key", type: "string" },
+      { key: "q0", title: "GitHub token", type: "string" },
+      { key: "q0", title: "Setup", description: "Paste your API key", type: "string" },
+      { key: "q0", title: "Token count", type: "integer" },
+    ]) expect(why(planForm(form([field])))).toContain("looks like a secret");
+    const choice = ask(planForm(form([{ key: "q0", title: "Token", description: "Which API token should I use?", type: "string", options: opts, custom: true }, { key: "q1", title: "Rotate secrets?", type: "boolean" }])));
+    expect(choice.input.questions[0]!.question).toBe("Which API token should I use?");
+    expect(choice.answer({ behavior: "allow", updatedInput: { answers: { "Which API token should I use?": "Gamma" } } })).toMatchObject({ kind: "cancel" });
+    const single = ask(planForm(form([{ key: "q0", title: "Token", type: "string", options: opts, custom: true }])));
+    expect(single.words).toBe(false);
   });
 });

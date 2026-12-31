@@ -15,9 +15,9 @@ import * as crypto from "node:crypto";
 import type { SdkActivity, SdkHostStatus, SdkImage, SdkInitInfo, SdkPermissionAnswer, SdkPermissionRequest, SdkTurnError } from "../claudeSdk/protocol.js";
 import type { ClaudeSdkSessionEvents } from "../claudeSdk/session.js";
 import type { SdkLaunchSpec } from "../claudeSdk/options.js";
-import { OpencodeApi, OpencodeApiError, OpencodeUnreachableError, type FormInfo, type PermissionRequest, type ServeConn, type SessionInfo } from "./api.js";
+import { OpencodeApi, OpencodeApiError, OpencodeServerSlowError, OpencodeUnreachableError, type FormInfo, type PermissionRequest, type ServeConn, type SessionInfo } from "./api.js";
 import { FORM_TOOL, planForm, type FormPlan } from "./forms.js";
-import { messageIdFor } from "./ledger.js";
+import { idTime, messageIdFor } from "./ledger.js";
 import { autoForMode, isRequired, parseModelKey, parseOpencodeArgs, permissionModeFor, unsupportedCommand } from "./selectors.js";
 
 /** The server did not say whether it took the message, and no other source does: the message was not sent again. */
@@ -74,7 +74,7 @@ interface Prompt {
 
 const formOf = (v: unknown): FormInfo | null => {
   const r = v as Partial<FormInfo> | null;
-  return r && typeof r.id === "string" && typeof r.sessionID === "string" && Array.isArray(r.fields) ? { id: r.id, sessionID: r.sessionID, title: typeof r.title === "string" ? r.title : "", fields: r.fields } : null;
+  return r && typeof r.id === "string" && typeof r.sessionID === "string" && Array.isArray(r.fields) ? { id: r.id, sessionID: r.sessionID, title: typeof r.title === "string" ? r.title : "", ...(r.metadata && typeof r.metadata === "object" ? { metadata: r.metadata } : {}), fields: r.fields } : null;
 };
 
 const errorKind = (status: number | undefined): string => (status === 401 || status === 403 ? "authentication_failed" : status === 429 ? "rate_limit" : status === 402 ? "billing_error" : "error");
@@ -142,6 +142,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     const found = await api.getSession(this.sessionId);
     if (!found) throw new Error(`the OpenCode server does not hold session ${this.sessionId}`);
     const info = await api.info();
+    // The boundary goes out before anything the look finds: a host restarted mid-turn then says "thinking" after it, not idle.
+    this.report({ status: "idle", sessionBoundary: true });
     await this.reconcile();
     const init: SdkInitInfo = {
       version: info.version ?? null,
@@ -152,8 +154,6 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       slashCommands: [],
     };
     this._init = init;
-    // The boundary goes out before the status: the status's snapshot is what ends a start's wait for init.
-    this.report({ status: "idle", sessionBoundary: true });
     if (this._status === "starting") this.setStatus(this.running ? "working" : "idle");
     this.emit("init", init);
     void this.watch();
@@ -307,7 +307,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       case "form.replied":
       case "form.cancelled": {
         const id = typeof e.data.id === "string" ? e.data.id : undefined;
-        if (id) this.settled(id, "abort");
+        if (id) this.settled(id, e.type === "form.replied" ? "answer" : "abort");
         break;
       }
     }
@@ -360,6 +360,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     } catch (err) {
       // The server could not be brought up (or was replaced): that is the one thing that ends a turn by itself.
       if (this.ended || this.leaving) return;
+      // A server that is alive and slow to answer has ended nothing: say nothing, and look again.
+      if (err instanceof OpencodeServerSlowError) return this.log(`the server is slow to answer: ${err.message}`);
       this.lose();
       this.unreachableSince ||= Date.now();
       this.log(`the server is not available: ${(err as Error).message}`);
@@ -371,7 +373,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       const runs = active.has(this.sessionId);
       if (this.runAt <= started) {
         if (runs && !this.running) this.turnStarted();
-        else if (!runs && (this.running || this.expecting)) await this.missedEnd(api);
+        else if (!runs && (this.running || this.expecting)) await this.missedEnd(api, started);
       }
       const asking = new Map<string, PermissionRequest>();
       for (const p of await api.permissions(this.sessionId)) asking.set(p.id, p);
@@ -397,26 +399,35 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   }
 
   /** A turn the events never ended, found by a look: how it ended, when the server can say. */
-  private async missedEnd(api: OpencodeApi): Promise<void> {
+  private async missedEnd(api: OpencodeApi, started: number): Promise<void> {
     let info: SessionInfo | null = null;
     try { info = await api.getSession(this.sessionId); } catch {}
+    // A run that began, or ended, while this asked is newer than what it was told.
+    if (this.runAt > started) return;
     if (!this.running && this.expecting) {
       // A message was taken and nothing runs. If a run began after it, that run is over. If none did, the server may not have started
       // it yet: it is waited for, and given up on without a result once it is clear nothing will run.
       const ran = info?.busy !== undefined && info.busy >= this.expecting.since - 2000;
       if (!ran) {
-        if (Date.now() - this.expecting.since > (this.opts.expectMs ?? EXPECT_MS)) {
-          this.expecting = null;
-          this.runAt = this.tick();
-          this.report({ status: "idle", turnCompletedAt: Math.floor(Date.now() / 1000) });
-          this.settleStatus();
-        }
+        if (Date.now() - this.expecting.since > (this.opts.expectMs ?? EXPECT_MS)) this.idleAgain();
         return;
       }
     }
-    if (info?.outcome === "failed") this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: "OpenCode could not finish the turn.", at: Date.now() } });
-    else if (info?.outcome === "interrupted") this.turnEnded({ subtype: "interrupted", isError: false, error: null });
+    // The session's own two clocks: its last run is over once it went idle after it last got busy. Until then its outcome is the run before's.
+    const over = info?.busy !== undefined && info.idle !== undefined ? info.idle >= info.busy : undefined;
+    if (over === false) return;
+    const outcome = over ? info?.outcome : undefined;
+    if (outcome === "failed") this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: "OpenCode could not finish the turn.", at: Date.now() } });
+    else if (outcome === "interrupted") this.turnEnded({ subtype: "interrupted", isError: false, error: null });
     else this.turnEnded({ subtype: "success", isError: false, error: null });
+  }
+
+  /** A message was taken and no run came of it: the session is idle again, and says so. */
+  private idleAgain(): void {
+    this.expecting = null;
+    this.runAt = this.tick();
+    this.report({ status: "idle", turnCompletedAt: Math.floor(Date.now() / 1000) });
+    this.settleStatus();
   }
 
   // ── Permission requests ────────────────────────────────────────────────────
@@ -467,7 +478,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       this.answering.add(f.id);
       void (async () => {
         try {
-          await (await this.live()).formCancel(f.sessionID, f.id, `${message} Ask the person to use OpenCode's terminal for this.`);
+          await (await this.live()).formCancel(f.sessionID, f.id, `${message} Only a new session started in Terminal can answer it.`);
           this.tell(`${message} It was cancelled and OpenCode was told why.`);
         } catch (err) {
           this.log(`could not cancel form ${f.id}: ${(err as Error).message}`);
@@ -478,7 +489,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       })();
       return;
     }
-    const request: SdkPermissionRequest = { requestId: f.id, toolName: FORM_TOOL, toolUseId: f.id, input: plan.input as unknown as Record<string, unknown>, title: f.title, createdAt: Date.now() };
+    const request: SdkPermissionRequest = { requestId: f.id, toolName: FORM_TOOL, toolUseId: f.id, input: plan.input as unknown as Record<string, unknown>, title: f.title, createdAt: Date.now(), ...(plan.words ? { words: true } : {}) };
     this.open({ request, sessionID: f.sessionID, at: this.tick(), form: plan }, plan.input.questions[0]?.question ?? f.title);
   }
 
@@ -580,7 +591,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     const id = messageIdFor(this.sessionId, messageId, this.opts.dir);
     // Settle first whether an earlier try already got it there.
     const earlier = await this.lookup(id);
-    if (earlier === "found") return this.taken(id);
+    if (earlier === "found") return this.foundEarlier(id);
     if (earlier === "unknown") throw new OpencodeSendUnknownError("the server and the store do not say whether it has it");
     this._lastError = null;
     const files = images.map((img, i) => ({ uri: `data:${img.mediaType};base64,${img.data}`, name: `image-${i + 1}` }));
@@ -620,6 +631,16 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     try { return await (await this.live()).commands(this.spec.cwd); } catch { return undefined; }
   }
 
+  /**
+   * A retry found its message already there. The session is waited on for it only when the server has not run anything
+   * since it was minted: a turn long over is not announced again, with a second finished notice.
+   */
+  private async foundEarlier(id: string): Promise<string> {
+    const info = await (await this.live()).getSession(this.sessionId).catch(() => null);
+    const at = idTime(id);
+    return info?.busy !== undefined && at !== undefined && info.busy >= at - 2000 ? id : this.taken(id);
+  }
+
   private taken(id: string): string {
     this.turnStartedByUs();
     return id;
@@ -656,7 +677,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     if (!this.running) {
       this.drainWaiters.length = 0;
       // Interrupted before any run began: the message waits on nothing now.
-      if (this.expecting) { this.expecting = null; this.settleStatus(); }
+      if (this.expecting) this.idleAgain();
       return;
     }
     await Promise.race([drained, new Promise((r) => setTimeout(r, 30_000))]);
