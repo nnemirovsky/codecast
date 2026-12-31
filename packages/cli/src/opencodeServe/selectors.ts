@@ -26,10 +26,10 @@ export const SERVE_MAJOR = 2;
  */
 export function dialectRefusal(binaryStdout: string | null, serverVersion: string | undefined): string | null {
   const binary = binaryStdout === null ? null : opencodeMajorVersion(binaryStdout);
-  if (binary !== null && binary !== SERVE_MAJOR) return `This Codecast runs OpenCode ${SERVE_MAJOR} without a terminal, and this OpenCode is version ${binary}, `;
+  if (binary !== null && binary !== SERVE_MAJOR) return `This Codecast runs OpenCode ${SERVE_MAJOR} without a terminal, and this OpenCode is version ${binary}.`;
   const server = serverVersion === undefined ? null : opencodeMajorVersion(serverVersion);
   if (server === null) return "The OpenCode server this machine runs did not say which version it is.";
-  if (server !== SERVE_MAJOR) return `The OpenCode server this machine runs is version ${server}, not ${SERVE_MAJOR}, `;
+  if (server !== SERVE_MAJOR) return `The OpenCode server this machine runs is version ${server}, not ${SERVE_MAJOR}.`;
   return null;
 }
 

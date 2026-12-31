@@ -21,7 +21,7 @@ import { parseListeningPort } from "../opencodeServer.js";
 import { spawnScoped } from "../memoryScope.js";
 import { readInfo, proveServer, readRecord, writeRecord, basicAuth, type Proof, type ProofDeps, type ServeRecord } from "./serverRecord.js";
 import { servePaths, type ServePaths } from "./paths.js";
-import { OpencodeApi } from "./api.js";
+import { OpencodeApi, OpencodeServerSlowError } from "./api.js";
 
 export interface ServerHandle {
   record: ServeRecord;
@@ -56,7 +56,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Remove what a server that is not running left behind. The password goes with it: the next start makes a new one. */
 function dropFiles(paths: ServePaths): void {
-  for (const f of [paths.record, paths.password, paths.plist]) fs.rmSync(f, { force: true });
+  for (const f of [paths.record, paths.password, paths.plist, paths.orphaned]) fs.rmSync(f, { force: true });
 }
 
 const lockOf = (paths: ServePaths) => acquireFileLock(paths.lock, { waitMs: 90_000, staleMs: 120_000 });
@@ -75,7 +75,7 @@ export async function ensureServer(opts: EnsureOptions): Promise<ServerHandle> {
       if (recorded && (proof.kind === "none" || proof.kind === "reused")) noteDeath(paths);
       if (proof.kind === "unreachable") {
         // Our own process, not answering yet: wait for it. Starting a second one beside it would split the sessions.
-        if (Date.now() > deadline) throw new Error(`the OpenCode server for ${opts.key} is running but does not answer: ${proof.why}`);
+        if (Date.now() > deadline) throw new OpencodeServerSlowError(`the OpenCode server for ${opts.key} is running but does not answer: ${proof.why}`);
         await sleep(500);
         continue;
       }
@@ -124,9 +124,10 @@ async function startServer(opts: EnsureOptions, paths: ServePaths): Promise<Serv
   if (!viaLaunchd) {
     const fd = fs.openSync(paths.log, "a", 0o600);
     try {
-      // In a memory scope of its own, as every host is: a server a host starts is not part of that host's scope, and is
-      // never taken down with it (backend.ts keeps servers out of the list of what a stuck host's stop kills).
-      const child = spawnScoped("agent", argv[0]!, argv.slice(1), { cwd: opts.cwd, detached: true, stdio: ["ignore", fd, fd], env: env as NodeJS.ProcessEnv }, (message) => opts.log?.(`[opencode-serve] ${message}`));
+      // A server outlives the host that started it and serves every session of its profile: "shared" leaves the caller's
+      // memory scope and puts none of its own around it (memoryScope.ts), so it is never taken down with that host
+      // (backend.ts keeps servers out of the list of what a stuck host's stop kills).
+      const child = spawnScoped("shared", argv[0]!, argv.slice(1), { cwd: opts.cwd, detached: true, stdio: ["ignore", fd, fd], env: env as NodeJS.ProcessEnv }, (message) => opts.log?.(`[opencode-serve] ${message}`));
       childPid = child.pid;
       child.unref();
       child.on("error", () => {});
@@ -236,6 +237,9 @@ export interface StopOptions extends ProofDeps {
   log?: (line: string) => void;
   /** How long a server gets to leave after SIGTERM before SIGKILL. */
   graceMs?: number;
+  /** Tests: the clock, and how long a run nobody drives may go on (orphans.ts). */
+  now?: number;
+  orphanMs?: number;
 }
 
 /** Stop the key's server if it is provably ours (its pid and start match the record), whatever answers on its port. */
@@ -270,12 +274,20 @@ export async function releaseLease(key: string, id: string, opts: StopOptions = 
   fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
   const release = await lockOf(paths);
   try {
-    if (liveLeases(key, opts).length) return false;
-    // No session is left, but a turn may still run (a host that died mid-turn): that turn is not ended by a sweep.
-    const proof = await proveServer(paths, opts);
-    if (proof.kind === "ours" && (await new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch }).active().catch(() => new Set<string>())).size > 0) {
-      opts.log?.(`[opencode-serve] the ${key} server has no session left but a turn is still running: not stopped`);
+    if (liveLeases(key, opts).length) {
+      fs.rmSync(paths.orphaned, { force: true }); // a host is back: a later run without one starts its own bound
       return false;
+    }
+    // No session is left. A turn may still run (a host that died mid-turn), and one that only waits on a person never ends:
+    // orphans.ts leaves a working one for a bounded time and interrupts the rest.
+    const proof = await proveServer(paths, opts);
+    if (proof.kind === "ours") {
+      const api = new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch });
+      const active = await api.active().catch(() => new Set<string>());
+      if ((await (await import("./orphans.js")).settleOrphans(api, paths, active, { log: opts.log, now: opts.now, orphanMs: opts.orphanMs })) === "wait") {
+        opts.log?.(`[opencode-serve] the ${key} server has no session left but a turn is still running: not stopped`);
+        return false;
+      }
     }
     await stopServer(key, opts);
     return true;

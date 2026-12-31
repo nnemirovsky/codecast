@@ -280,6 +280,14 @@ describe("a server with a turn still running", () => {
   });
 });
 
+describe("where the server runs", () => {
+  test("in the shared memory kind: it outlives the host that started it and serves every session of its profile", () => {
+    const source = fs.readFileSync(path.join(import.meta.dir, "serverProcess.ts"), "utf-8");
+    expect(source).toContain('spawnScoped("shared",');
+    expect(source).not.toContain('spawnScoped("agent",');
+  });
+});
+
 describe("sessions of one profile starting and leaving at once", () => {
   const settled = (p: Promise<unknown>) => Promise.race([p.then(() => true, () => true), new Promise<boolean>((r) => setTimeout(() => r(false), 400))]);
 

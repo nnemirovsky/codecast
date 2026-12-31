@@ -30,6 +30,8 @@ export interface ServePaths {
   leases: string;
   /** When this key's server died, newest last: how soon a host may start another. */
   deaths: string;
+  /** When a run was first seen on this server with no host to read its end (orphans.ts). */
+  orphaned: string;
   /** Held while one process starts or stops this key's server. */
   lock: string;
   label: string;
@@ -48,6 +50,7 @@ export function servePaths(key: string, dir: string = serveDir()): ServePaths {
     plist: path.join(dir, `${key}.plist`),
     leases: path.join(dir, `${key}.leases`),
     deaths: path.join(dir, `${key}.deaths`),
+    orphaned: path.join(dir, `${key}.orphaned`),
     lock: path.join(dir, `${key}.lock`),
     label: `sh.codecast.opencode-serve.${key}`,
   };

@@ -23,6 +23,12 @@ export function opencodeId(prefix: "msg_" | "ses_", now = Date.now()): string {
   return `${prefix}${time}${Array.from(randomBytes(14), (b) => CHARS[b % 62]).join("")}`;
 }
 
+/** When an id of `opencodeId` was minted (ms), or undefined for any other id. The 12 hex after the prefix are the time times 4096 plus a counter. */
+export function idTime(id: string): number | undefined {
+  const hex = /^(?:msg_|ses_)([0-9a-f]{12})/.exec(id)?.[1];
+  return hex ? Number(BigInt(`0x${hex}`) / 0x1000n) : undefined;
+}
+
 export const opencodeMessageId = (now = Date.now()): string => opencodeId("msg_", now);
 export const opencodeSessionId = (now = Date.now()): string => opencodeId("ses_", now);
 

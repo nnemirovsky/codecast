@@ -27,6 +27,8 @@ describe("2.x only", () => {
     expect(dialectRefusal("2.6.6", "nonsense")).toContain("did not say which version");
     // The binary on disk moved past what this client speaks: the server (still 2.x) is not mixed with its calls.
     expect(dialectRefusal("3.0.0", "2.5.1")).toContain("OpenCode is version 3");
+    // Each reads as a whole sentence, so the caller's own sentence can follow it.
+    for (const text of [dialectRefusal("3.0.0", "2.5.1"), dialectRefusal("2.6.6", "1.18.3"), dialectRefusal("2.6.6", undefined)]) expect(text).toMatch(/[a-z0-9]\.$/);
   });
 });
 
