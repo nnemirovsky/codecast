@@ -21,10 +21,11 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { getAllDeviceRoots, getDeviceLocalRoots } from "./lib/deviceRoots";
 import { enqueueStartSession, ownDevice } from "./lib/startQueue";
+import { saveAgentBackend } from "./lib/agentBackend";
 import { DEVICE_ONLINE_MS } from "./deviceRouting";
 import { reissueStrandedCloudSpawns } from "./cloudPlacement";
 import { reissueWaitingMigrations, settleLateResume } from "./lib/migrationReissue";
-import { AGENT_MODEL_CONFIG, asAgentBackends, noTerminalAgents, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
+import { AGENT_MODEL_CONFIG, asAgentBackends, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
 import { applyModelPreferenceOp, validateClientModelPreference, validateModelPreferenceOp } from "@codecast/shared/contracts/modelPreferences";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { githubGrantedScopes } from "@codecast/shared/contracts/githubScopes";
@@ -3997,11 +3998,7 @@ export const setClaudeBackend = mutation({
   },
 });
 
-/**
- * Settings → Agents "Sessions run in": one row per agent that can run without a terminal. Claude's value stays in
- * `claude_backend` (set before there was a row for each agent), every other agent's lives in `agent_backends`.
- * An agent with no row is refused, so the map never holds a name nothing reads.
- */
+// Settings → Agents "Sessions run in": one row per agent that can run without a terminal (lib/agentBackend.ts).
 export const setAgentBackend = mutation({
   args: {
     agent: v.string(),
@@ -4011,14 +4008,7 @@ export const setAgentBackend = mutation({
   handler: async (ctx, args) => {
     const userId = args.api_token ? await getAuthenticatedUserId(ctx, args.api_token) : await getAuthUserId(ctx);
     if (!userId) throw new Error("Not authenticated");
-    if (!noTerminalAgents().some((row) => row.agent === args.agent)) throw new Error(`${args.agent} cannot run without a terminal`);
-    if (args.agent === "claude") {
-      await ctx.db.patch(userId, { claude_backend: args.backend });
-      return { agent: args.agent, backend: args.backend };
-    }
-    const user = await ctx.db.get(userId);
-    await ctx.db.patch(userId, { agent_backends: { ...asAgentBackends(user?.agent_backends), [args.agent]: args.backend } as Record<string, "sdk" | "tmux"> });
-    return { agent: args.agent, backend: args.backend };
+    return await saveAgentBackend(ctx, userId, args.agent, args.backend);
   },
 });
 
