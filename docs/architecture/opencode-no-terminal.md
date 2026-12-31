@@ -121,7 +121,7 @@ A card is answered once. A second or late answer finds nothing pending and is dr
 
 Slash commands that do not work without a terminal are refused by name before anything is sent, and the person is told so, and that a new session started in Terminal has them. The list is `TERMINAL_ONLY_COMMANDS` in `selectors.ts`. A command of the person's own is found from `GET /api/command` and refused the same way, because its run route takes no message id and a lost answer could run it twice. A list that cannot be had never blocks a message.
 
-A message that was not sent is not a refusal: a stopped session, a missing server and an environment that could not be set are plain errors, which the daemon retries. Only the server's own no, and a command that does not work here, are refusals. A start that names an agent definition runs in the terminal and says why, because the server applies none of it.
+A message that was not sent is not a refusal: a stopped session, a missing server and an environment that could not be set are plain errors, which the daemon retries. Only the server's own no, and a command that does not work here, are refusals. A start that names an agent definition runs in the terminal and says why, because the server applies none of it. So does a session without memory (`docs/architecture/no-memory.md`): the start block comes from a plugin inside the server that all sessions share, which cannot see one session's flag. A session on the server that gets the flag later, from a parent it is linked to, has it in its shell from the next start of its host, and its start block stays as it was.
 
 ## Setting
 

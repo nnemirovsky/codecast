@@ -11,6 +11,7 @@
 // Nothing here starts a process.
 
 import { STABLE_ENV_CONVERSATION_ID, STABLE_ENV_EXCLUDE, STABLE_ENV_MODE } from "@codecast/shared/contracts";
+import { NO_MEMORY_VARS } from "@codecast/shared/contracts/noMemoryLaunch";
 
 /** The two names OpenCode 2.x reads its server password from. They never reach a session's shell: an agent holding it could answer its own permission requests. */
 export const PASSWORD_VARS = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"] as const;
@@ -18,7 +19,7 @@ export const PASSWORD_VARS = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"] a
 /** The variables that belong to one session: what its launch line would set. */
 async function sessionVarNames(): Promise<(name: string) => boolean> {
   const [{ isWorktreeEnvName }, { LAUNCH_TOKEN_VAR, CLOUD_ENV_VAR }] = await Promise.all([import("../worktreeEnv.js"), import("../agentEnv.js")]);
-  const fixed = new Set<string>([LAUNCH_TOKEN_VAR, CLOUD_ENV_VAR, "AGENT_RESOURCE_INDEX", STABLE_ENV_CONVERSATION_ID, STABLE_ENV_EXCLUDE, STABLE_ENV_MODE]);
+  const fixed = new Set<string>([LAUNCH_TOKEN_VAR, CLOUD_ENV_VAR, "AGENT_RESOURCE_INDEX", STABLE_ENV_CONVERSATION_ID, STABLE_ENV_EXCLUDE, STABLE_ENV_MODE, ...NO_MEMORY_VARS]);
   return (name) => fixed.has(name) || isWorktreeEnvName(name);
 }
 

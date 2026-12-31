@@ -35,7 +35,7 @@ afterEach(() => {
 const hostEnv = (): NodeJS.ProcessEnv => ({
   PATH: process.env.PATH, HOME: process.env.HOME,
   CODECAST_LAUNCH_TOKEN: "0123456789abcdef01234567", CODECAST_CONVERSATION_ID: "conv-of-another-session", CODECAST_CLOUD: "1",
-  AGENT_RESOURCE_INDEX: "7", PORT_WEB: "4107", CODECAST_PORT_WEB: "4107", CODECAST_WORKTREE_PATH: "/wt/other", CODECAST_STABLE_MODE: "solo",
+  AGENT_RESOURCE_INDEX: "7", PORT_WEB: "4107", CODECAST_PORT_WEB: "4107", CODECAST_WORKTREE_PATH: "/wt/other", CODECAST_STABLE_MODE: "solo", CODECAST_NO_MEMORY: "1",
   OPENCODE_PASSWORD: "login-shell-password", OPENCODE_SERVER_PASSWORD: "legacy-password", ALPHA_ONLY: "alpha-only-value",
 });
 
@@ -65,7 +65,7 @@ describe("the machine's server", () => {
 
   test("starts with none of another session's variables, though the host that restarts it holds them, and keeps the machine's own", async () => {
     const { seen } = await startWith("machine", undefined, "machine");
-    for (const name of ["CODECAST_LAUNCH_TOKEN", "CODECAST_CONVERSATION_ID", "CODECAST_CLOUD", "AGENT_RESOURCE_INDEX", "PORT_WEB", "CODECAST_PORT_WEB", "CODECAST_WORKTREE_PATH", "CODECAST_STABLE_MODE"]) expect(seen[name]).toBeUndefined();
+    for (const name of ["CODECAST_LAUNCH_TOKEN", "CODECAST_CONVERSATION_ID", "CODECAST_CLOUD", "AGENT_RESOURCE_INDEX", "PORT_WEB", "CODECAST_PORT_WEB", "CODECAST_WORKTREE_PATH", "CODECAST_STABLE_MODE", "CODECAST_NO_MEMORY"]) expect(seen[name]).toBeUndefined();
     expect(seen.HOME).toBe(process.env.HOME as string);
     expect(seen.ALPHA_ONLY).toBe("alpha-only-value");
     // The password it was given is its own, not the login shell's.
@@ -87,6 +87,7 @@ describe("a provider profile's server", () => {
       expect(seen.ALPHA_ONLY).toBeUndefined();
       expect(seen.CODECAST_LAUNCH_TOKEN).toBeUndefined();
       expect(seen.PORT_WEB).toBeUndefined();
+      expect(seen.CODECAST_NO_MEMORY).toBeUndefined();
     }
     expect(a.seen.OPENCODE_PASSWORD).not.toBe(b.seen.OPENCODE_PASSWORD);
     expect(a.h.auth).not.toBe(b.h.auth);

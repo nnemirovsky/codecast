@@ -7,6 +7,7 @@
 // host through the same backend Claude and Grok use. Loaded by dynamic import; the daemon holds one call.
 
 import { asClaudeBackend, DEFAULT_CLAUDE_BACKEND, type ClaudeBackend } from "@codecast/shared/contracts";
+import { NO_MEMORY_ENV } from "@codecast/shared/contracts/noMemoryLaunch";
 import type { Config } from "../config/types.js";
 import type { ClaudeSdkBackend } from "../claudeSdk/backend.js";
 import type { SdkLaunchSpec } from "../claudeSdk/options.js";
@@ -57,6 +58,9 @@ export async function tryStartOpencode(o: StartOpencodeInput): Promise<Record<st
     return null;
   };
   if (o.definition) return tmux(`This session starts from the agent definition "${o.definition.name}", which OpenCode's server does not apply, so it runs in the terminal.`);
+  // The start block comes from a plugin inside the server all sessions share, which cannot see one session's flag and would list other sessions to it.
+  const noMemory = o.env[NO_MEMORY_ENV] === "1";
+  if (noMemory) return tmux("This session runs without memory, which OpenCode's shared server cannot do for one session, so it runs in the terminal.");
   const [{ serveEnvFor }, dialect, { ensureServer, releaseLease }] = await Promise.all([import("./hostSession.js"), import("../opencodeServerDialect.js"), import("./serverProcess.js")]);
   const env = await serveEnvFor(o.profile?.id, processEnv);
   const refusal = serveRefusal(await dialect.readOpencodeVersion(o.binary, env));

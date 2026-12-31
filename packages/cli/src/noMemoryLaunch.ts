@@ -349,6 +349,7 @@ export interface LaunchPath { file: string; fn: string; decision: LaunchDecision
 export const LAUNCH_PATHS: readonly LaunchPath[] = [
   { file: "daemon.ts", fn: "executeRemoteCommand", decision: "applies", launches: 3, why: "start_session: tmux for every client, the Claude SDK host, the Codex thread, and the Codex fork; cloud and remote machines run this same command" },
   { file: "daemon.ts", fn: "startClaudeSdkSession", decision: "exempt", launches: 1, why: "the SDK host's env arrives in stableEnvVars from executeRemoteCommand and startSdkResumed, both listed here; a host revived from its saved spec asks again through the backend's launchEnv dep" },
+  { file: "opencodeServe/start.ts", fn: "tryStartOpencode", decision: "applies", launches: 1, why: "a session without memory goes to the terminal launch of executeRemoteCommand: OpenCode's server is shared, and its context plugin cannot see one session's flag" },
   { file: "daemon.ts", fn: "startGrokDirectSession", decision: "applies", launches: 1, why: "Grok's direct host" },
   { file: "daemon.ts", fn: "switchConversationBackend", decision: "exempt", launches: 0, why: "a backend switch starts the other backend through startSdkResumed (the SDK host) or autoResumeSessionInner (a pane), and each asks again" },
   { file: "daemon.ts", fn: "startSdkResumed", decision: "applies", launches: 0, why: "a resume, a fork or a backend switch in an SDK host (claudeSdk/forkHost.ts through sdkResumeDeps) asks the row and hands the switches to the host" },

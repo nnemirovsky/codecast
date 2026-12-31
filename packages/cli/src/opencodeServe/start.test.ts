@@ -180,6 +180,15 @@ describe("falling back to the terminal before anything was sent", () => {
     expect(fs.existsSync(servePaths("machine", dir).record)).toBe(false);
   });
 
+  test("a session without memory runs in the terminal, and says why", async () => {
+    const h = harness();
+    h.input.env = { ...h.input.env, CODECAST_NO_MEMORY: "1" };
+    expect(await tryStartOpencode(h.input)).toBeNull();
+    expect(h.told).toEqual(["This session runs without memory, which OpenCode's shared server cannot do for one session, so it runs in the terminal."]);
+    expect(h.specs).toEqual([]);
+    expect(fs.existsSync(servePaths("machine", dir).record)).toBe(false);
+  });
+
   test("a start stopped before it opened is not started in the terminal either", async () => {
     const h = harness();
     const hold = await import("../accountStartHold.js");

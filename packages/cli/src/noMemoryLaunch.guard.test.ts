@@ -18,6 +18,7 @@ const PRIMITIVES: RegExp[] = [
   /\.threadFork\(/,
   /\bclaudeSdkBackend\.start\(/,
   /\bspawnAgentTmux\(/,
+  /\bapi\.createSession\(/, // a session on OpenCode's own server
   /\bspawn(?:Sync)?\(\s*"(?:claude|codex|opencode|grok|cursor-agent)"(?!, \["(?:auth|login)")/, // `claude auth login` and `codex login` start no agent
   /\bspawn(?:Sync)?\(\s*claudeBinary\(\)/,
   /\blaunchBinary\("claude"\)/,
