@@ -23,5 +23,5 @@ export async function saveAgentBackend(ctx: MutationCtx, args: { agent: string; 
   return { agent, backend };
 }
 
-/** What the daemon's heartbeat tells it about where new sessions start: Claude's own value, and every other agent's by id. */
+/** What the daemon's heartbeat tells it about where new sessions start: Claude's own value (null = the shipped default), and every other agent's by id. */
 export const backendSettings = (user: Doc<"users"> | null) => ({ claude_backend: user?.claude_backend ?? null, agent_backends: asAgentBackends(user?.agent_backends) });

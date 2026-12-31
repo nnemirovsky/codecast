@@ -355,6 +355,7 @@ export class ClaudeSdkBackend {
     this.live.set(conversationId, live);
     const opencode = () => this.bindings.get(conversationId)?.spec.agent === "opencode";
     const card = (act: (c: FormCards) => Promise<void>) => void this.cards().then((c) => c && act(c)).catch((err) => this.deps.log(`[claude-sdk] question card failed: ${(err as Error).message}`));
+    const retireBut = (open: ReadonlySet<string>) => card((c) => c.retire(conversationId, open));
     const openPrompt = (request: SdkPermissionRequest) => {
       if (request.toolName === "AskUserQuestion" && opencode()) return card((c) => c.open(conversationId, request));
       if (QUESTION_TOOLS.has(request.toolName) || prompts.has(request.requestId)) return;
@@ -401,11 +402,8 @@ export class ClaudeSdkBackend {
     // A reattached host may hold prompts a previous daemon opened cards for; its state lists them.
     const replay = () => {
       for (const request of client.state?.pending ?? []) openPrompt(request);
-      // The list as this state holds it, taken now: the card's own work runs a tick later, and a settle that follows in the same read is not this list's to act on.
-      if (opencode() && client.state?.listed) {
-        const open = new Set(client.state.pending.map((p) => p.requestId));
-        card((c) => c.retire(conversationId, open));
-      }
+      // The list as this state holds it, taken now: a settle that follows in the same read is not this list's to act on.
+      if (opencode() && client.state?.listed) retireBut(new Set(client.state.pending.map((p) => p.requestId)));
     };
     replay();
     client.on("state", replay);
@@ -518,8 +516,7 @@ export class ClaudeSdkBackend {
     const client = await this.ensure(conversationId, { person: !from.machine || from.forced });
     if (!client) throw new Error(`no Claude SDK session for ${conversationId}`);
     const asked = parsePollMessage(text);
-    // An answer on the card an OpenCode form got a second time names that card's call: it answers the form.
-    const formId = asked?.tool_use_id && this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await this.cards())?.formOfCall(asked.tool_use_id) : undefined;
+    const formId = asked?.tool_use_id && this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await this.cards())?.formOfCall(asked.tool_use_id) : undefined; // a form's second card
     const poll = asked && formId ? { ...asked, tool_use_id: formId } : asked;
     const questions = (client.state?.pending ?? []).filter((p) => QUESTION_TOOLS.has(p.toolName));
     // Two can be open at once: the one the answer names, else the first.
@@ -560,9 +557,8 @@ export class ClaudeSdkBackend {
     const sentAt = { ...(this.bindings.get(conversationId)?.sentAt ?? {}) };
     const triedAt = sentAt[messageId];
     const sessionNow = this.bindings.get(conversationId)?.sessionId ?? client.sessionId;
-    // What shows the send already arrived: the uuid Claude records the user line under, or the id OpenCode was sent it under.
     const agent = this.bindings.get(conversationId)?.spec.agent;
-    const proof = agent === "opencode" ? await sentUnder(sessionNow, messageId) : uuid;
+    const proof = agent === "opencode" ? await sentUnder(sessionNow, messageId) : uuid; // what shows the send arrived: the user line's uuid, or the id OpenCode got it under
     if (triedAt !== undefined && proof && await this.hasSent(conversationId, sessionNow, proof)) {
       this.setSentAt(conversationId, messageId, undefined);
       this.deps.log(`[claude-sdk] msg ${messageId.slice(0, 8)} already reached ${agentName(agent)}; not sending it again`);
@@ -633,9 +629,8 @@ export class ClaudeSdkBackend {
   /** Stop the conversation's host. `forget` also drops the binding (a kill, an agent switch). */
   stop(conversationId: string, opts: { forget: boolean }): Promise<boolean> {
     return this.withLock(conversationId, async () => {
-      // A real end: its questions are closed first (the host's own stop settles them as "nobody waits") and its ledger goes. A host that only died leaves both, as a Claude session's open question stays.
-      const ends = opts.forget && this.bindings.get(conversationId)?.spec.agent === "opencode";
-      if (ends) await this.cards().then((c) => c?.retire(conversationId, new Set(), "ended")).catch(() => {});
+      // A real end closes its questions first (the host's own stop would say "nobody waits") and drops its ledger. A host that only died leaves both.
+      if (opts.forget && this.bindings.get(conversationId)?.spec.agent === "opencode") await this.cards().then((c) => c?.retire(conversationId, new Set(), "ended")).catch(() => {});
       const stopped = await this.stopHost(conversationId);
       if (opts.forget) this.forget(conversationId, true);
       return stopped;

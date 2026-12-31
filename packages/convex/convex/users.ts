@@ -743,7 +743,6 @@ export const daemonHeartbeat = mutation({
       // The global floor raised by the user's teams' floors (systemConfig.effectiveMinCliVersion).
       min_cli_version: highestFloor([minVersionConfig?.value, ...teams.map((t) => t?.min_cli_version)]) ?? undefined,
       agent_permission_modes: user?.agent_permission_modes ?? undefined,
-      // The backend new sessions start on: Claude's (null = the shipped default) and, by agent id, each other agent's.
       ...backendSettings(user),
       agent_default_params: user?.agent_default_params ?? undefined,
       // The user's codecast default model per client. The daemon mirrors the
