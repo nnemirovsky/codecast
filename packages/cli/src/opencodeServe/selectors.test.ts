@@ -67,7 +67,7 @@ describe("the terminal's launch read for a server session", () => {
 
 describe("what the server cannot do", () => {
   test("every terminal-only command is refused by name with the way out", () => {
-    for (const name of TERMINAL_ONLY_COMMANDS) expect(unsupportedCommand(`/${name} now`)).toContain(`/${name} runs only in OpenCode's terminal`);
+    for (const name of TERMINAL_ONLY_COMMANDS) expect(unsupportedCommand(`/${name} now`)).toContain(`/${name} does not work in a session without a terminal yet`);
   });
 
   test("a message that is not a command, or a command the server runs, is sent", () => {

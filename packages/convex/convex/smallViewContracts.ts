@@ -92,6 +92,8 @@ const CURRENT_USER_METADATA_FIELDS = [
   "agent_permission_modes",
   "agent_default_params",
   "claude_backend",
+  // Each other no-terminal agent's own value (OpenCode): Settings › Agents draws its row, and dropped in projection it reads as the default.
+  "agent_backends",
 ] as const;
 
 /** Canonical v2 current-user projection shared by the endpoint and interceptor. */

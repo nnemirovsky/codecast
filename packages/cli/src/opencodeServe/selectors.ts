@@ -5,13 +5,13 @@ import { opencodeMajorVersion } from "../opencodeProfileCli.js";
 
 // ── 2.x only ─────────────────────────────────────────────────────────────────
 
-export const OPENCODE_1X_WHY = "No terminal needs OpenCode 2 or newer. This OpenCode is version 1, so the session runs in the terminal.";
+export const OPENCODE_1X_WHY = "No terminal needs OpenCode 2 or newer, and this OpenCode is version 1.";
 
-/** Why this OpenCode cannot run a session without a terminal, or null when it can. `stdout` is `opencode --version`, null when it could not be run. */
+/** Why this OpenCode cannot run a session without a terminal, or null when it can. What follows from it (a start in the terminal, a session that cannot go on) is the caller's to say. `stdout` is `opencode --version`, null when it could not be run. */
 export function serveRefusal(stdout: string | null): string | null {
-  if (stdout === null) return "OpenCode did not say which version it is, so the session runs in the terminal.";
+  if (stdout === null) return "OpenCode did not say which version it is.";
   const major = opencodeMajorVersion(stdout);
-  if (major === null) return "OpenCode did not say which version it is, so the session runs in the terminal.";
+  if (major === null) return "OpenCode did not say which version it is.";
   return major < 2 ? OPENCODE_1X_WHY : null;
 }
 
@@ -21,15 +21,15 @@ export const SERVE_MAJOR = 2;
 /**
  * A server we adopted keeps the version it started with until its last session leaves, while the OpenCode on disk may
  * have been updated since. A call made for one major version is never sent to a server of another: same major means the
- * same routes, anything else (or a server that did not say) leaves the session in the terminal, with the reason.
+ * same routes, anything else (or a server that did not say) is refused, with the reason.
  * `binaryStdout` is `opencode --version` and `serverVersion` is what the server itself reported at start.
  */
 export function dialectRefusal(binaryStdout: string | null, serverVersion: string | undefined): string | null {
   const binary = binaryStdout === null ? null : opencodeMajorVersion(binaryStdout);
-  if (binary !== null && binary !== SERVE_MAJOR) return `This Codecast runs OpenCode ${SERVE_MAJOR} without a terminal, and this OpenCode is version ${binary}, so the session runs in the terminal.`;
+  if (binary !== null && binary !== SERVE_MAJOR) return `This Codecast runs OpenCode ${SERVE_MAJOR} without a terminal, and this OpenCode is version ${binary}, `;
   const server = serverVersion === undefined ? null : opencodeMajorVersion(serverVersion);
-  if (server === null) return "The OpenCode server this machine runs did not say which version it is, so the session runs in the terminal.";
-  if (server !== SERVE_MAJOR) return `The OpenCode server this machine runs is version ${server}, not ${SERVE_MAJOR}, so the session runs in the terminal.`;
+  if (server === null) return "The OpenCode server this machine runs did not say which version it is.";
+  if (server !== SERVE_MAJOR) return `The OpenCode server this machine runs is version ${server}, not ${SERVE_MAJOR}, `;
   return null;
 }
 
@@ -111,9 +111,9 @@ export const isRequired = (metadata: Record<string, unknown> | undefined): boole
 // ── What the server cannot do ────────────────────────────────────────────────
 
 /**
- * Slash commands of OpenCode's terminal UI that a message sent through the server cannot run: the server has no route
- * that does what they do for a person (they open the TUI's own dialogs, change its screen, or leave it), and sent as
- * text they would reach the model as prose. Read from the TUI's command list in OpenCode 2.5.1 and 1.x; a command
+ * Slash commands of OpenCode's terminal UI that a message sent through the server does not run: most open the TUI's own
+ * dialogs, change its screen or leave it, and some (compact, a custom command's run route, which takes no id and so cannot
+ * be sent safely once) have a server route this client does not use yet. Sent as text they would reach the model as prose. Read from the TUI's command list in OpenCode 2.5.1 and 1.x; a command
  * missing here is sent as the text it is, and a custom command a person defined is looked up on the server (see
  * unsupportedCommand).
  */
@@ -135,7 +135,7 @@ export function slashCommandOf(text: string): string | null {
 export function unsupportedCommand(text: string, custom: ReadonlySet<string> = new Set()): string | null {
   const name = slashCommandOf(text);
   if (!name) return null;
-  if (TERMINAL_ONLY_COMMANDS.has(name)) return `/${name} runs only in OpenCode's terminal: the server has no way to do it. Switch this session to Terminal to use it.`;
-  if (custom.has(name)) return `/${name} is a command of yours that OpenCode runs only in its terminal from here. Switch this session to Terminal to use it.`;
+  if (TERMINAL_ONLY_COMMANDS.has(name)) return `/${name} does not work in a session without a terminal yet. A new session started in Terminal has it.`;
+  if (custom.has(name)) return `/${name} is a command of yours, and it does not work in a session without a terminal yet. A new session started in Terminal has it.`;
   return null;
 }

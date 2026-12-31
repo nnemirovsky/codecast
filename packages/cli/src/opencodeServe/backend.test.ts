@@ -69,7 +69,7 @@ describe("OpenCode through the SDK backend", () => {
   test("a command the server cannot run is not delivered, and is not retried", async () => {
     const w = await opencodeWorld();
     await expect(w.backend.deliver("conv1", "m1", "/undo")).rejects.toBeInstanceOf(UndeliverableMessageError);
-    await expect(w.backend.deliver("conv1", "m2", "/undo")).rejects.toThrow("/undo runs only in OpenCode's terminal");
+    await expect(w.backend.deliver("conv1", "m2", "/undo")).rejects.toThrow("/undo does not work in a session without a terminal yet");
   }, T);
 
   test("a host that dies in a turn is resumed on the same server and the same session by the next delivery", async () => {

@@ -24,6 +24,24 @@ A profile's server runs in that profile's environment (`opencodeProfileEnv`) and
 
 The server listens on 127.0.0.1 only. Its password is made by codecast, kept in a 0600 file in a 0700 directory, handed to the child through its environment, and never on an argv, in a log or in the record.
 
+### What the server runs in
+
+The profile's server is started with that profile's own environment (`opencodeProfileEnv`: its roots, an allowlist of the machine's, none of its login or keys). The machine's server is started with the machine's environment, which a host that restarts it supplies from its own process, so every variable that belongs to one session is taken out first (the launch token, the conversation id, the cloud flag, the resource index, the worktree's ports and identity, the stable-context choice). It also gets the machine's managed provider keys, read from the 0600 key store the terminal launch sources, because a terminal session without a profile has them and a turn on the server would otherwise fail to sign in. A profile never meets those keys. The keys are in the child's environment and nowhere else: not in an argument, a log, the record or a spec.
+
+A key changed while a server runs does not reach it: the environment of a process is fixed when it starts. The next server picks it up, which is when the last session has left and a session starts again. To apply a change at once, end the sessions on the machine's server.
+
+### Where the tools run
+
+OpenCode runs the tools of every session of a profile under that one server. A terminal session gets its own worktree ports, ssh agent, conversation id, launch token and cloud flag from the line that launches its pane, so none of them can sit in the server's environment. Each session is given its own instead, through `PUT /api/session/:id/environment`, which replaces the environment its local shell commands run in. That is what OpenCode's own terminal does with its environment before a prompt (`cli-rs/crates/store/src/environment.rs`), without both password variables, and so does codecast: the server's environment, minus `OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD`, plus the session's variables.
+
+- Uploaded before every message the first time a session meets a server, and again whenever it meets a new one. The server keeps it in memory only (`core/src/session/environment.ts`), so a restarted server has none. A message is not sent when the upload failed, and that is an error the daemon retries.
+- A subagent's session is a session of its own and starts without one. It gets the same environment as soon as it is known (`session.created` with a parent that is ours, or found through a permission or form listing).
+- Not read from the source tree available here: how the shell tool reads the uploaded environment, and which other tools do. Assume that anything other than local shell commands (a local MCP server, an LSP, a formatter, a plugin) starts from the server's own environment, which holds the server's password and, on the machine's server, the managed provider keys. The password is the exposure that remains: an agent that can run such a process and read its environment can answer its own permission requests. Keeping it out of the shell commands closes the common path, not that one.
+
+### Memory scope and stopping a host
+
+A host is placed in a memory scope of its own. A server that a host starts again is placed in one of its own too (`spawnScoped`), so one session's limit does not cover a server every other session shares. A stuck host's last-resort stop kills its whole tree, and the server and what runs under it are taken off that list (`killList.ts`), because they belong to the other sessions.
+
 ### What the daemon adopts
 
 After a restart the daemon (or a host) reuses a server only when it can prove it started it:
@@ -33,7 +51,7 @@ After a restart the daemon (or a host) reuses a server only when it can prove it
 3. the password it holds opens `GET /api/info` (a server that is not ours answers 401),
 4. `/api/info` reports the recorded pid.
 
-A server that fails 2 to 4 is never signalled. A new one is started beside it. A server that is ours but does not answer yet is waited for, never replaced.
+A server whose pid and start time match but whose password is lost or refused, or that does not answer as itself, is the process codecast started and cannot drive: it is stopped before a new one starts, so two never run side by side. A server where the start time does not match (a reused pid) is never signalled. A live pid whose start time cannot be read keeps its record and is left alone. A server that is ours but does not answer yet is waited for, never replaced. Whatever else holds the recorded port is never touched.
 
 ### Races on one profile's server
 
@@ -41,7 +59,13 @@ A host starts per session, so several can ask for the same profile's server at o
 
 ### Leases and stopping
 
-Each session holds a lease file (its pid and start time). When the last live lease leaves, the server stops, unless `GET /api/session/active` shows a running turn, which a stop must not end. At daemon boot a sweep stops servers nobody holds a lease on and drops records of servers that are gone.
+Each session holds a lease file (its pid and start time). When the last live lease leaves, the server stops, unless `GET /api/session/active` shows a running turn, which a stop must not end. A session leaves the server before its host is told to exit: the lock, the check for running turns and the stop take up to a few seconds, and the host exits a fraction of a second after it is told. A host that failed to start leaves too.
+
+A sweep stops servers nobody holds a lease on and drops records of servers that are gone. It runs at daemon boot and then every minute (`watchServers`), so a host that crashed or was killed, and a server kept up by a turn that has since ended, are found without anyone calling. With no server it reads one directory.
+
+### A server that keeps dying
+
+Every host that finds the server dead starts a new one, so one that dies at once would be started again every few seconds by all of them. Deaths are written down under the profile's lock. The first is followed by a start at once, then a start is refused for 2 s after the second death, 4 s after the third and so on up to a minute (deaths older than ten minutes are forgotten). A refused start is an error to the session, which the daemon retries, and it ends a running turn with the usual failure.
 
 ### A server that dies in a turn
 
@@ -49,13 +73,34 @@ Each session on it shows the failure once ("The OpenCode server stopped while th
 
 ### OpenCode updated on disk while the server runs
 
-An adopted server keeps the version it started with until its last session leaves. A session whose binary and server are the same major version (2) goes on. A session whose server or binary is another major version, or whose server did not say, stays in the terminal with the reason, and its lease is released. Codecast's calls are never sent to a server of a dialect it has not read.
+An adopted server keeps the version it started with until its last session leaves. A session whose binary and server are the same major version (2) goes on. A session whose server or binary is another major version, or whose server did not say, does not run: a new start falls back to the terminal with the reason, and a session that already ran says that it cannot run until that changes. Its lease is released. Codecast's calls are never sent to a server of a dialect it has not read.
+
+## What a look at the server may conclude
+
+The event stream is volatile, so the session also looks: whether a turn runs, and what waits on a person.
+
+- looks never overlap, and one that fails (a timeout, a 5xx, a 404 on a list) concludes nothing. Only a server that was replaced, or one that cannot be brought up, ends a running turn by itself.
+- what the stream said while a look was asking outranks what the look was told: a turn that started meanwhile is not ended by the older answer, and a card shown meanwhile is not settled by it.
+- a message the server took makes the session work, even when every event is missed, until a run starts and ends, a look finds the run over, or the server shows that no run started for it (20 s). A turn found over by a look is reported as the server says it ended (`outcome`: succeeded, failed or interrupted).
 
 ## Sending a message exactly once
 
 Each codecast message gets one OpenCode message id (`msg_` plus the shape OpenCode mints), written to a per-session ledger before anything is sent. OpenCode's `Session.prompt` treats the same id as the same message, so a retry, a host restart and a lost answer all name one message. The first step of every send is to ask whether OpenCode already has that id (the server, then the store). Only a definite answer counts: "found" settles the send, "refused" (a 4xx) is shown and never retried, and anything else is unknown and the same id is tried again later without a guess.
 
 The terminal is a fallback only until the first message is accepted. After that a failure is shown to the person and the message is never sent to a second driver.
+
+## Questions
+
+OpenCode asks a person through forms (`form.created`, `GET /api/session/:id/form`, `POST .../form/:formID/reply`, `DELETE .../form/:formID?message=`). A form that can be put on the card codecast already has for a question is shown there (`AskUserQuestion`), and the answer goes back in the form's own types:
+
+- each field is one question. A string with options, and a boolean (Yes or No), are questions to pick one from. A multiselect is a question to pick several from. A string, number or integer without options is a question answered in words, which the card takes as the whole answer to a form that has that one question. A field marked `custom` takes words too.
+- a hidden field with a default is answered with its default and not shown.
+- a form with a field that cannot be shown honestly is cancelled with a message that says why, and the session shows the person the same: an external step (a browser sign-in), a field that depends on earlier answers (`when`), a hidden field with no default, a list with no options, two options with one label, an option label that holds a comma, a kind of field codecast does not know, or words mixed with picks (the card has one place for words, which belongs to the whole form).
+- a dismissed card, words that are no answer, a required question left empty, a pick that is not an option, or an answer the server does not accept cancels the form with the person's words or the server's, so its asker is told.
+- auto mode never answers a question.
+- forms are reconciled like permission requests, because their events are ephemeral: the session's list, and the directory's list for a subagent's.
+- a form whose owner is `global` (MCP's elicitations, which are not attributed to a session) is not shown and not touched. Its asker waits, and nobody is told: codecast cannot tie it to a session.
+- not read from the source tree available here: how OpenCode's question tool lays out its fields (the tool code is not in it), so nothing depends on it.
 
 ## Permissions
 
@@ -72,9 +117,13 @@ A card is answered once. A second or late answer finds nothing pending and is dr
 
 ## What the server cannot do
 
-Slash commands that only OpenCode's terminal can run are refused by name before anything is sent, with the way out (switch the session to Terminal): help, new, clear, sessions, resume, continue, models, agents, themes, editor, init, connect, share, unshare, undo, redo, compact, summarize, export, thinking, details, timeline, fork, copy, rename, mcps, status, skills, variants, timestamps, exit, quit, q, tools, sidebar. The list is `TERMINAL_ONLY_COMMANDS` in `selectors.ts`. Custom commands are not yet looked up on the server.
+Slash commands that do not work in a session without a terminal yet are refused by name before anything is sent, and the person is told so, and that a new session started in Terminal has them: help, new, clear, sessions, resume, continue, models, agents, themes, editor, init, connect, share, unshare, undo, redo, compact, summarize, export, thinking, details, timeline, fork, copy, rename, mcps, status, skills, variants, timestamps, exit, quit, q, tools, sidebar. The list is `TERMINAL_ONLY_COMMANDS` in `selectors.ts`. Most of them open the terminal UI's own dialogs. A few, compact among them, have a server route that this client does not use yet.
 
-Tools OpenCode runs for a session see the shared server's environment, not a per-session worktree environment.
+A command of the person's own is found from `GET /api/command?location[directory]=` and refused the same way. Its run route takes no message id, so a lost answer could run it twice, and codecast does not send it. A list that cannot be had never blocks a message.
+
+A message that was not sent is not a refusal: a session that has stopped, a server that is not there and an environment that could not be set are plain errors, which the daemon retries. Only the server's own no, and a command that does not work here, are refusals.
+
+A start that names an agent definition (a prompt and tool rules) runs in the terminal and says why, because the server applies none of it.
 
 ## Setting
 
@@ -82,4 +131,6 @@ Tools OpenCode runs for a session see the shared server's environment, not a per
 
 ## Not yet verified
 
-No real OpenCode was run for this. Behavior read from OpenCode 2.5.1's source: the routes, the idempotent message id, the permission shape, `--auto` being the TUI's. Assumed: `opencode serve --hostname 127.0.0.1 --port 0` announces `listening on http://...:PORT`, that sessions the server creates reach the store watcher, and the macOS launchd path. First live run: start with and without a profile, send, answer a card once/always/reject, a required card in auto, Stop in a turn, restart the daemon in a turn and with a card open, kill the server in a turn, a 1.x message, a slash command, two profiles, the last session leaving.
+A permission mode kept over a host restart is lost, as it is for direct Claude sessions: a restarted host starts from the launch arguments.
+
+No real OpenCode was run for this. Behavior read from OpenCode 2.5.1's source: the routes, the idempotent message id, the permission shape, `--auto` being the TUI's. Assumed: `opencode serve --hostname 127.0.0.1 --port 0` announces `listening on http://...:PORT`, that sessions the server creates reach the store watcher, and the macOS launchd path. First live run: start with and without a profile, send, a question with options, one with several choices, one with free text and one with a field it cannot show, a saved provider key reaching a turn on the machine's server (and not on a profile's), `echo $CODECAST_CONVERSATION_ID` and a worktree's `$PORT_WEB` in the agent's shell, `env | grep OPENCODE_` in it (nothing), a subagent's shell, the last session leaving (the server gone within seconds of the host), a host killed (the server gone within a minute), answer a card once/always/reject, a required card in auto, Stop in a turn, restart the daemon in a turn and with a card open, kill the server in a turn, a 1.x message, a slash command, two profiles, the last session leaving.

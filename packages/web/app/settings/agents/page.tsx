@@ -217,10 +217,10 @@ const backendDescriptions: Record<string, Record<ClaudeBackend, string>> = {
   opencode: { sdk: "No terminal to watch; OpenCode 2 runs it through its own server", tmux: "A terminal you can watch and attach to" },
 };
 
-/** Where new sessions run, one row for each agent that can run without a terminal. A running session switches from its ⋮ menu. */
+/** Where new sessions run, one row for each agent that can run without a terminal. Only a running Claude session switches from its ⋮ menu. */
 export function SessionBackendSection({ rows }: { rows: { agent: string; label: string; value: ClaudeBackend }[] }) {
   return (
-    <SettingsSection title="Sessions run in" icon={SquareTerminal} description="For new sessions. A running session switches from its ⋮ menu.">
+    <SettingsSection title="Sessions run in" icon={SquareTerminal} description="For new sessions.">
       {rows.map((row) => (
         <div key={row.agent} className="px-4 py-3.5 sm:px-5" data-backend-setting={row.agent}>
           <SettingsOptionGroup
@@ -229,6 +229,7 @@ export function SessionBackendSection({ rows }: { rows: { agent: string; label: 
             onChange={(v) => useInboxStore.getState().setAgentBackend(row.agent, v as ClaudeBackend)}
             options={(["sdk", "tmux"] as const).map((value) => ({ value, label: CLAUDE_BACKEND_LABELS[value], description: backendDescriptions[row.agent]?.[value] ?? "" }))}
           />
+          {row.agent === "claude" && <p className="mt-2 text-xs text-sol-text-muted">A running session switches from its ⋮ menu.</p>}
         </div>
       ))}
     </SettingsSection>
