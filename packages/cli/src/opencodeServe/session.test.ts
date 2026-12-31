@@ -36,7 +36,7 @@ const specOf = (args: string[] = []): SdkLaunchSpec => ({ agent: "opencode", con
 
 function open(f: FakeServe | (() => FakeServe), args: string[] = [], extra: Partial<OpencodeSessionOptions> = {}) {
   const left: string[] = [];
-  const events = { permissions: [] as SdkPermissionRequest[], settled: [] as Array<[string, string]>, results: [] as Array<{ subtype: string; isError: boolean; error: SdkTurnError | null }>, statuses: [] as string[] };
+  const events = { permissions: [] as SdkPermissionRequest[], settled: [] as Array<[string, string]>, results: [] as Array<{ subtype: string; isError: boolean; text: string | null; error: SdkTurnError | null }>, statuses: [] as string[] };
   const session = new OpencodeServeSession(specOf(args), {
     server: async () => { const s = typeof f === "function" ? f() : f; return { conn: { baseUrl: s.url, auth: basicAuth(PW) }, key: "machine" }; },
     leave: async () => { left.push("left"); },
@@ -351,6 +351,23 @@ describe("the server going away", () => {
     f = serve();
     const id = await session.sendMessage("m2", "again");
     expect(f.messages.map((m) => m.id)).toEqual([id]);
+  });
+
+  test("a server replaced under a running turn is a failure, never a success, and is reported once", async () => {
+    let f = serve();
+    const { session, events } = open(() => f);
+    await session.ready;
+    await session.sendMessage("m1", "go");
+    await pollUntil(() => session.status === "working", "working");
+    // The profile's other sessions got a new server up before this one looked: it knows nothing of the turn.
+    f.stop();
+    (session as unknown as { lose(): void }).lose();
+    f = serve();
+    await pollUntil(() => events.results.length >= 1, "the turn's end", { ms: 10_000 });
+    expect(events.results[0]).toMatchObject({ isError: true, error: { message: expect.stringContaining("OpenCode server stopped") } });
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(events.results).toHaveLength(1);
+    expect(session.status).toBe("idle");
   });
 
   test("a dropped event stream is picked up again", async () => {

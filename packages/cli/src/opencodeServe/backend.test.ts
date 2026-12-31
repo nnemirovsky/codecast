@@ -1,0 +1,124 @@
+// The daemon's backend with OpenCode hosts: real host processes (`cast _claude-sdk-host`) driving a real fake
+// `opencode serve` process (testing/fakeOpencodeBin.ts). What the daemon's restart, a host's death and a person's answer do
+// to a session on the server. Nothing here ran a real OpenCode.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { UndeliverableMessageError } from "../terminalHold.js";
+import { readHostState } from "../claudeSdk/client.js";
+import type { SdkLaunchSpec } from "../claudeSdk/options.js";
+import { until, fakeWorld } from "../claudeSdk/testing/harness.js";
+import { backends, makeBackend, worlds, useBackends } from "../test-helpers/sdkBackendWorld.js";
+import { isPidAlive } from "../pidAlive.js";
+import { OpencodeApi } from "./api.js";
+import { servePaths } from "./paths.js";
+import { ensureServer, liveLeases, releaseLease } from "./serverProcess.js";
+import { readRecord } from "./serverRecord.js";
+import { sentAs } from "./ledger.js";
+import { fakeOpencode } from "./testing/shim.js";
+
+useBackends();
+const T = 120_000;
+let serveDir: string;
+let fake: ReturnType<typeof fakeOpencode>;
+const saved = process.env.CODECAST_OPENCODE_SERVE_DIR;
+
+beforeEach(() => {
+  serveDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-backend-"));
+  process.env.CODECAST_OPENCODE_SERVE_DIR = serveDir;
+  fake = fakeOpencode();
+});
+afterEach(async () => {
+  await new Promise((r) => setTimeout(r, 200));
+  const rec = readRecord(servePaths("machine", serveDir));
+  if (rec) try { process.kill(rec.pid, "SIGKILL"); } catch {}
+  fake.cleanup();
+  fs.rmSync(serveDir, { recursive: true, force: true });
+  if (saved === undefined) delete process.env.CODECAST_OPENCODE_SERVE_DIR; else process.env.CODECAST_OPENCODE_SERVE_DIR = saved;
+});
+
+async function opencodeWorld(over: Parameters<typeof makeBackend>[2] = {}) {
+  const world = fakeWorld([], {}, "oc");
+  worlds.push(world);
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+  const server = await ensureServer({ key: "machine", binary: fake.binary, cwd: world.dir, env, dir: serveDir, noLaunchd: true, lease: { id: "start" } });
+  const api = new OpencodeApi({ baseUrl: server.baseUrl, auth: server.auth });
+  const session = await api.createSession({ directory: world.dir });
+  const spec: SdkLaunchSpec = { agent: "opencode", conversationId: "conv1", sessionId: session.id, resume: true, cwd: world.dir, executable: fake.binary, args: ["--auto"], env: {} };
+  const b = makeBackend(world, () => null, over);
+  await b.backend.start("conv1", spec);
+  await releaseLease("machine", "start", { dir: serveDir });
+  return { ...b, world, api, spec, sessionId: session.id };
+}
+
+const hostPid = (w: { world: { hostDir: string }; sessionId: string }) => readHostState(w.sessionId, w.world.hostDir)!.pid;
+
+describe("OpenCode through the SDK backend", () => {
+  test("a message is delivered once, even when the daemon delivers it again", async () => {
+    const w = await opencodeWorld();
+    expect(w.backend.owns("conv1")).toBe(true);
+    expect(w.backend.conversationForSession(w.sessionId)).toBe("conv1");
+    expect(await w.backend.deliver("conv1", "m1", "hello")).toBe("sent");
+    const id = sentAs(w.sessionId, "m1")!;
+    expect(await w.api.message(w.sessionId, id)).toBe("found");
+    expect(await w.backend.deliver("conv1", "m1", "hello")).toBe("sent");
+    await until(() => w.activity.some((a) => a.status === "working" || a.status === "thinking"), 60_000, "the turn");
+  }, T);
+
+  test("a command the server cannot run is not delivered, and is not retried", async () => {
+    const w = await opencodeWorld();
+    await expect(w.backend.deliver("conv1", "m1", "/undo")).rejects.toBeInstanceOf(UndeliverableMessageError);
+    await expect(w.backend.deliver("conv1", "m2", "/undo")).rejects.toThrow("/undo runs only in OpenCode's terminal");
+  }, T);
+
+  test("a host that dies in a turn is resumed on the same server and the same session by the next delivery", async () => {
+    const w = await opencodeWorld();
+    await w.backend.deliver("conv1", "m1", "a long job");
+    await until(() => w.activity.some((a) => a.status === "working" || a.status === "thinking"), 60_000, "the turn");
+    const serverPid = readRecord(servePaths("machine", serveDir))!.pid;
+    process.kill(hostPid(w), "SIGKILL");
+    await until(() => w.stopped.length || null, 60_000, "the host gone");
+    // The server went on running the turn; a second server is never started beside it.
+    expect(isPidAlive(serverPid)).toBe(true);
+    expect([...await w.api.active()]).toEqual([w.sessionId]);
+    expect(await w.backend.deliver("conv1", "m2", "and then this")).toBe("sent");
+    expect(readRecord(servePaths("machine", serveDir))!.pid).toBe(serverPid);
+    expect(w.backend.sessionFor("conv1")).toBe(w.sessionId);
+    const ledgerId = sentAs(w.sessionId, "m2")!;
+    expect(await w.api.message(w.sessionId, ledgerId)).toBe("found");
+  }, T);
+
+  test("a message the daemon retries after the host died is not sent again when OpenCode already holds it", async () => {
+    const asked: Array<[string, string]> = [];
+    const w = await opencodeWorld({ transcriptHas: async (s, id) => { asked.push([s, id]); return true; } });
+    await w.backend.deliver("conv1", "m1", "hello [end]");
+    const id = sentAs(w.sessionId, "m1")!;
+    process.kill(hostPid(w), "SIGKILL");
+    await until(() => w.stopped.length || null, 60_000, "the host gone");
+    expect(await w.backend.deliver("conv1", "m1", "hello [end]", "ignored-uuid")).toBe("sent");
+    expect(asked).toEqual([[w.sessionId, id]]);
+  }, T);
+
+  test("a restarted daemon finds the host with its permission request still open, and a person's answer reaches the server once", async () => {
+    const w = await opencodeWorld();
+    await w.backend.deliver("conv1", "m1", "run it [required]");
+    await until(() => w.permissions.length || null, 60_000, "the request");
+    expect(w.permissions[0]).toMatchObject({ toolName: "external_directory" });
+    w.backend.detachAll();
+    backends.splice(backends.indexOf(w.backend), 1);
+    const second = makeBackend(w.world, () => ({ behavior: "allow" }));
+    await second.backend.reattachAll();
+    await until(() => second.permissions.length || null, 60_000, "the request again");
+    expect(second.permissions[0]!.requestId).toBe(w.permissions[0]!.requestId);
+    await until(async () => (await w.api.permissions(w.sessionId)).length === 0 || null, 60_000, "answered");
+  }, T);
+
+  test("the last session to leave stops the server", async () => {
+    const w = await opencodeWorld();
+    const pid = readRecord(servePaths("machine", serveDir))!.pid;
+    expect(liveLeases("machine", { dir: serveDir })).toEqual([w.sessionId]);
+    await w.backend.stop("conv1", { forget: true });
+    await until(() => !isPidAlive(pid) || null, 30_000, "the server to stop");
+  }, T);
+});

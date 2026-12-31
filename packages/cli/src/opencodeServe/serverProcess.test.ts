@@ -6,10 +6,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
+import { acquireFileLock } from "../lockFile.js";
 import { isPidAlive } from "../pidAlive.js";
 import { processStartOf } from "../processStart.js";
 import { acquireLease, ensureServer, liveLeases, releaseLease, stopServer, sweepServers } from "./serverProcess.js";
 import { servePaths, serveKey } from "./paths.js";
+import { OpencodeApi } from "./api.js";
 import { basicAuth, proveServer, readInfo, readPassword, readRecord, writeRecord } from "./serverRecord.js";
 import { startFakeServe, type FakeServe } from "./testing/fakeServe.js";
 import { fakeOpencode } from "./testing/shim.js";
@@ -211,5 +213,87 @@ describe("leases and the last session leaving", () => {
     await releaseLease(serveKey("alpha"), "a1", { dir });
     expect(await dead(a.record.pid)).toBe(true);
     expect(isPidAlive(b.record.pid)).toBe(true);
+  });
+});
+
+describe("a server with a turn still running", () => {
+  test("is not stopped by the sweep, and is once the turn is over", async () => {
+    const h = await ensure("machine");
+    const api = new OpencodeApi({ baseUrl: h.baseUrl, auth: h.auth });
+    const session = await api.createSession({ directory: dir });
+    expect((await api.prompt(session.id, { id: "msg_t1", text: "go" })).kind).toBe("accepted");
+    expect([...await api.active()]).toEqual([session.id]);
+    // The host that held the session died: its lease names a dead pid.
+    const gone = spawn("true", [], { stdio: "ignore" });
+    await new Promise((r) => gone.on("exit", r));
+    acquireLease("machine", "ghost", { dir, pid: gone.pid });
+    expect(await sweepServers({ dir })).toEqual([]);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    await api.interrupt(session.id);
+    expect(await sweepServers({ dir })).toEqual(["machine"]);
+    expect(await dead(h.record.pid)).toBe(true);
+  });
+});
+
+describe("sessions of one profile starting and leaving at once", () => {
+  const settled = (p: Promise<unknown>) => Promise.race([p.then(() => true, () => true), new Promise<boolean>((r) => setTimeout(() => r(false), 400))]);
+
+  test("the last session leaving waits for a session that is joining, and the server stays for it", async () => {
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "s1" } });
+    started.add(h.record.pid);
+    const paths = servePaths("machine", dir);
+    // A joiner is inside the profile's lock (read the record, adopt, write its lease) while the last session leaves.
+    const unlock = await acquireFileLock(paths.lock);
+    const leaving = releaseLease("machine", "s1", { dir });
+    expect(await settled(leaving)).toBe(false);
+    acquireLease("machine", "s2", { dir });
+    unlock();
+    expect(await leaving).toBe(false);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    expect(liveLeases("machine", { dir })).toEqual(["s2"]);
+  });
+
+  test("a session starting waits for a stop in progress, and then starts a server of its own instead of adopting the one being stopped", async () => {
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "s1" } });
+    started.add(h.record.pid);
+    const paths = servePaths("machine", dir);
+    const unlock = await acquireFileLock(paths.lock);
+    const joining = ensureServer({ ...opts("machine"), lease: { id: "s2" } });
+    expect(await settled(joining)).toBe(false);
+    // The stop finishes inside the lock, as releaseLease's does.
+    await stopServer("machine", { dir });
+    unlock();
+    const next = await joining;
+    started.add(next.record.pid);
+    expect(next.record.pid).not.toBe(h.record.pid);
+    expect(isPidAlive(next.record.pid)).toBe(true);
+    expect(liveLeases("machine", { dir })).toContain("s2");
+  });
+
+  test("a lock its holder died holding does not block the next session", async () => {
+    const gone = spawn("true", [], { stdio: "ignore" });
+    await new Promise((r) => gone.on("exit", r));
+    const paths = servePaths("machine", dir);
+    fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(paths.lock, JSON.stringify({ pid: gone.pid, at: Date.now(), token: "dead" }));
+    const t0 = Date.now();
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "s1" } });
+    started.add(h.record.pid);
+    expect(Date.now() - t0).toBeLessThan(20_000);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+  });
+
+  test("a server that died with several sessions on it is replaced by one server for all of them", async () => {
+    const first = await ensureServer({ ...opts("machine"), lease: { id: "s1" } });
+    await ensureServer({ ...opts("machine"), lease: { id: "s2" } });
+    process.kill(first.record.pid, "SIGKILL");
+    expect(await dead(first.record.pid)).toBe(true);
+    const [a, b, c] = await Promise.all(["s1", "s2", "s3"].map((id) => ensureServer({ ...opts("machine"), lease: { id } })));
+    started.add(a!.record.pid);
+    expect(a!.record.pid).not.toBe(first.record.pid);
+    expect(b!.record.pid).toBe(a!.record.pid);
+    expect(c!.record.pid).toBe(a!.record.pid);
+    expect(b!.auth).toBe(a!.auth);
+    expect(isPidAlive(a!.record.pid)).toBe(true);
   });
 });
