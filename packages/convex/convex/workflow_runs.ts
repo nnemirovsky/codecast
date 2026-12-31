@@ -18,7 +18,7 @@ import { LIVE_RUN_STATUSES } from "./lib/parkedWake";
 import { createStackCore } from "./decisionStacks";
 import { projectLeadRole } from "./lib/orgAccess";
 import { CARD_GATE_NODE_ID, costParts, lineRunOutcome, type ChangeCard } from "@codecast/shared/contracts/changeCard";
-import { STRANDED_PENDING_MS, tookPastStart } from "@codecast/shared/contracts/runStart";
+import { strandedPending, tookPastStart } from "@codecast/shared/contracts/runStart";
 import { sourceTakesSessionChange } from "@codecast/shared/contracts/flowPool";
 import { owedBy } from "@codecast/shared/changeLifecycle";
 import { landingSince, type ShippingRun, type ShippingRuns, type ShippingShipper } from "@codecast/shared/contracts/deployTargets";
@@ -56,7 +56,7 @@ import { navPromptField } from "./userMessagesFilter";
 import { retainSessionCreator } from "./sessionLaunch";
 import { isSessionOwner } from "./sessionOwners";
 import { withAgentSessions } from "./lib/runAgentSessions";
-import { changeSessionOf } from "./lib/taskOwner";
+import { boundSessionsOf, changeSessionOf, handoffSessionsOf } from "./lib/taskOwner";
 import { closeRunningStations, endRunFields } from "./lib/runEnd";
 import { closeRequestsOfEndedRun } from "./lib/ciClosing";
 import { landAgainRefusal } from "./lib/landAgain";
@@ -71,7 +71,7 @@ import { changeOpen, requireChange } from "./lib/codeChangeRead";
 import { GATE_PRESENT_AGAIN, runLive } from "./lib/runLive";
 import { taskStillOf } from "./lib/changeTasks";
 import { landedSince } from "./lib/unlandedChange";
-import { changeWordsOf, graphForRunner, knowsChanges, reportRefusal, runStarted, startOfRun, type RunChangeArgs } from "./lib/runChange";
+import { changeWordsOf, graphForRunner, knowsChanges, moveRunBranch, reportRefusal, runStarted, startOfRun, type RunChangeArgs } from "./lib/runChange";
 import { runEndStatus, settleRunTask, settleRunWork } from "./lib/runTaskEnd";
 import { changeSourceValidator, resolveChangeArgs } from "./codeChangesSchema";
 import { isPriorityCard } from "./lib/priorityCardAccess";
@@ -576,6 +576,18 @@ async function pinFor(ctx: Ctx, workflowId: Id<"workflows"> | undefined, named: 
   return ver ? { graph_version_id: ver._id } : {};
 }
 
+/**
+ * Whether a run comes out of private work: its starter's session is private (startedPrivately), or one of its task's own
+ * sessions is (bound to it, or having handed it off: workedPrivately). The log made for the run is then locked private as
+ * it is made, and every session the run starts copies the log (privacy.ts inheritedChildPrivacy), so none is the team's to
+ * read for even a moment. No folder rule opens a locked session again; a person may. A run logging into a person's own
+ * session (opts.log) leaves it as they have it, and its stations copy that.
+ */
+const hidden = (c: any) => !!c && computeWorkspaceKey({ user_id: c.user_id }, c).startsWith("user:");
+const startedPrivately = async (ctx: Ctx, starter: Id<"conversations"> | undefined): Promise<boolean> => !!starter && hidden(await ctx.db.get(starter));
+const workedPrivately = async (ctx: Ctx, task: any): Promise<boolean> =>
+  !!task && ((await boundSessionsOf(ctx, task)).some(hidden) || (await handoffSessionsOf(ctx, task, await taskCommentsOf(ctx, task._id))).some(hidden));
+
 export async function createRunCore(
   ctx: Ctx,
   userId: Id<"users">,
@@ -618,7 +630,8 @@ export async function createRunCore(
   const now = opts.now ?? Date.now();
   // the-line.md L8: stamp the workspace (access) and team (routing) at
   // create, from the bound work item or the primary session's privacy.
-  const privacy = await resolveCreationPrivacy(ctx, userId, opts.project_path, opts.fallback_team_id);
+  const folder = await resolveCreationPrivacy(ctx, userId, opts.project_path, opts.fallback_team_id);
+  const privacy = (await startedPrivately(ctx, opts.spawner_conversation_id)) ? { ...folder, ...PRIVATE_LOCK } : folder;
   const own = await runScope(ctx, userId, { task: opts.task, plan: opts.plan, conversation: opts.log ?? privacy });
   const pins = { workflow_id: opts.workflow_id, ...(await runFlowVersions(ctx, opts.workflow_id)), ...(await pinFor(ctx, opts.workflow_id, opts.graph_version_id)) };
   const at = await runRepository(ctx, userId, opts.project_path);
@@ -662,9 +675,6 @@ export async function createRunCore(
     await ctx.db.patch(opts.plan._id, { workflow_run_id: runId, updated_at: now });
   }
 
-  // The log tells of the change and of what started it, so it is private when either is (changes.md CH14).
-  const spawner = change && opts.spawner_conversation_id ? await ctx.db.get(opts.spawner_conversation_id) : null;
-  const startedPrivately = !!spawner && computeWorkspaceKey({ user_id: spawner.user_id }, spawner).startsWith("user:");
   // A person's session gets the run POINTER only, never is_workflow_primary or the workflow's name as its title: the flag
   // means "this session is the run's log" (isRunLog), and a run log leaves every list a person browses.
   if (opts.log) await ctx.db.patch(opts.log._id, { workflow_run_id: runId });
@@ -678,7 +688,9 @@ export async function createRunCore(
     started_at: now,
     updated_at: now,
     message_count: 0,
-    ...privacy, ...(change && (change.workspace.startsWith("user:") || startedPrivately) ? PRIVATE_LOCK : {}),
+    // The log tells of the change, its task's work and what started it, so it is private when any is (changes.md CH14).
+    // The task is the one the run ends up with: a start that names only its change, or its branch, has it from there.
+    ...privacy, ...(change?.workspace.startsWith("user:") || (await workedPrivately(ctx, task)) ? PRIVATE_LOCK : {}),
     status: "active",
     workflow_run_id: runId,
     is_workflow_primary: true,
@@ -1697,17 +1709,48 @@ export const liveRunsForDevice = mutation({
   },
 });
 
+// The machine that starts a run must keep a worktree holding the change's branch, so the run goes on from another (lib/runChange).
+export const moveBranch = mutation({
+  args: { api_token: v.string(), run_id: v.id("workflow_runs"), runner_device: v.optional(v.string()), branch: v.string() },
+  handler: async (ctx, args) => {
+    const auth = await verifyApiToken(ctx, args.api_token, false);
+    if (!auth) return { error: "Unauthorized" };
+    const run = await ctx.db.get(args.run_id);
+    if (!run || run.user_id !== auth.userId) return { error: "Not found" };
+    if (movedOff(run, args.runner_device)) return { error: "the run moved to another machine" };
+    const refused = await moveRunBranch(ctx, run, args.branch, Date.now());
+    return refused ? { error: refused } : { ok: true };
+  },
+});
+
+// The machine that took a pending run is still making its worktree. It leaves the row's updated_at alone, which says when
+// the machine took the run. Asked by the run's owner, like every report of its machine; one the run moved off keeps it no longer.
+export const reportPreparing = mutation({
+  args: { api_token: v.string(), run_id: v.id("workflow_runs"), runner_device: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const auth = await verifyApiToken(ctx, args.api_token, false);
+    if (!auth) return { error: "Unauthorized" };
+    const run = await ctx.db.get(args.run_id);
+    if (!run || run.user_id !== auth.userId) return { error: "Not found" };
+    const moved = movedOff(run, args.runner_device);
+    if (moved) return moved;
+    if (run.status === "pending") await ctx.db.patch(run._id, { preparing_at: Date.now() });
+    return { ok: true };
+  },
+});
+
 // A pending run is waiting for a machine to start it. Once a daemon has taken
 // its run_workflow command, a runner claims it once the run's worktree stands,
-// which may wait its turn there; one still pending past that wait
-// (STRANDED_PENDING_MS, counted from when the daemon took the command) has no
-// runner and never will (its pane died before the runner claimed it, or a
-// second launch of the same command killed the first). Left alone it sat
-// pending for hours: off the Failed list, holding a live-run slot. It fails here, named, as its machine's death, which resumes it
-// (machineDeaths.ts). A run no machine has taken yet (offline) stays pending.
+// which may wait its turn there and says so meanwhile (reportPreparing). One
+// whose machine fell silent (strandedPending) has no runner and never will
+// (its pane died before the runner claimed it, or a second launch of the same
+// command killed the first). Left alone it sat pending for hours: off the
+// Failed list, holding a live-run slot. It fails here, named, as its machine's
+// death, which resumes it (machineDeaths.ts). A run no machine has taken yet
+// (offline) stays pending.
 export async function failStrandedPendingRuns(ctx: Ctx & WithScheduler, userId: Id<"users">, now: number): Promise<string[]> {
   const stale = (await ctx.db.query("workflow_runs").withIndex("by_user_status", (q: any) => q.eq("user_id", userId).eq("status", "pending")).take(200))
-    .filter((r: any) => now - r.updated_at > STRANDED_PENDING_MS);
+    .filter((r: any) => strandedPending(r, r.updated_at, now));
   const failed: string[] = [];
   for (const run of stale) {
     if (!(await runnerLeft(ctx, run)) && (await moveStart(ctx, run, now, { silent: true, queue: (device) => queueRunOnDaemon(ctx, run.user_id, run._id, { device, now }) }))) continue;
@@ -1717,8 +1760,10 @@ export async function failStrandedPendingRuns(ctx: Ctx & WithScheduler, userId: 
     if (!commands.length) continue;
     // A command can wait minutes for its daemon, and the machine's time starts when the daemon takes it.
     const since = Math.max(run.updated_at, ...commands.map((c) => c.executed_at));
-    if (now - since <= STRANDED_PENDING_MS) continue;
-    await cancelCore(ctx, run, now, `No runner started it: a machine took the run ${Math.round((now - since) / 60_000)} minutes ago and nothing claimed it. Rerun it.`);
+    if (!strandedPending(run, since, now)) continue;
+    const ago = (at: number) => `${Math.round((now - at) / 60_000)} minutes ago`;
+    const heard = run.preparing_at && run.preparing_at >= since ? `, was last heard from ${ago(run.preparing_at)}` : "";
+    await cancelCore(ctx, run, now, `No runner started it: a machine took the run ${ago(since)}${heard} and nothing claimed it. Rerun it.`);
     await ctx.scheduler.runAfter(0, internal.machineDeaths.noteMachineDeath, { run_id: run._id });
     await scheduleFailedTell(ctx, run._id, now);
     await ctx.scheduler.runAfter(0, internal.owedChanges.note, { run_id: run._id, at: now });

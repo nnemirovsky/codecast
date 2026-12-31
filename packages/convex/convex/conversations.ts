@@ -38,7 +38,7 @@ import { forkedFromDetails } from "./lib/forkedFromDetails";
 import { SHARE_LINK_CONVERSATION_FIELDS } from "./lib/shareLinkFields";
 import { codexProfileCarry, codexProfileForkTarget } from "./codexProfileLaunch";
 import { refuseOpencodeProfileFork, stampOpencodeStoreProfile } from "./opencodeProfileLaunch";
-import { claudeProfileCarry, claudeProfileForkTarget, claudeProfileModelPatch, orList, profileReconfigure, requireClaudeProfileRestart } from "./sessionLaunch";
+import { claudeAccountFork, claudeProfileCarry, claudeProfileForkTarget, claudeProfileModelPatch, orList, profileReconfigure, requireClaudeProfileRestart } from "./sessionLaunch";
 import { isConversationSafetyBlocked, safetyBlockPatch } from "./conversationSafety";
 import { onFreshApiErrorPark } from "./lib/apiErrorPark";
 import { callerFirst, findConversationBySessionReference, resolveConversationRefRanked, findConversationByAnyRefWhere, findConversationByAnyRef, otherShortIdMatches, distinctShortRef, withDistinctShortIds } from "./conversationSessionLookup";
@@ -109,7 +109,7 @@ import { isSessionOwner, ownerRowsForUser, ownPeerByItsSpawnersHuman, sessionOwn
 import { isTeamOwnedConversation, overlayViewerTriage, putAwayRowFields, recordViewerTriage, refuseHidingTeamSession } from "./lib/viewerTriage";
 import { liveAccountLabel, maskedSessionError, ownerPinOverlay, readsSessionAccount, sessionAccountNames, sessionErrorFor } from "./lib/poolLogins";
 import { beforeOrNamed, emailHidden, findMemberByName, inboxNamer, namerFor, personNameFor, personNamer, type MemoGet } from "./lib/personNaming";
-import { inboxMemoGet, inboxOwnersOf, makeMemoGet, ownersModelOnMemo, stampWorkItems, userMembershipsMemo, withInboxOwners } from "./lib/inboxOwners";
+import { inboxMemoGet, inboxOwnersOf, makeMemoGet, ownersModelOnMemo, stampWorkItems, userMembershipsMemo, withInboxOwners, ownPlainRows, recentEligible, recentPastCap } from "./lib/inboxOwners";
 export { makeMemoGet, type InboxEnrichSkip };
 import { handoffsByParent, listedHandoff, listingRule, nestedOnParentCard, newestChildren, parentOwnedChildFields, sentOnParentCard, spellAbsentAsNull, withAdoptedChildren, type InboxEnrichSkip } from "./lib/ownedChildRows";
 import { keepIdOffTemporaryList, releaseDeadParentChildrenLater } from "./lib/deadParentRelease";
@@ -6309,6 +6309,7 @@ export const forkFromMessage = mutation({
     // A fork is a new session: refused when it would itself run on a machine reserved for its records.
     await refuseNewWorkOn(ctx, userId, ownerTarget);
     const forkProjectPath = args.cloud_project_path ?? original.project_path;
+    const forkAccount = isPlainFork ? claudeAccountFork(original, userId, daemonAgentType, ownerTarget ?? undefined) : { fields: {}, command: {} };
     // Fast path applies when the fork's history is the parent's transcript
     // verbatim AND the same claude binary will resume it — the daemon copies
     // the parent's JSONL instead of waiting for the server copy + rebuild.
@@ -6348,6 +6349,7 @@ export const forkFromMessage = mutation({
       model_from_default: isAgentSwitch ? undefined : original.model_from_default,
       ...claudeProfileCarry(original, userId, daemonAgentType),
       ...codexProfileCarry(original, userId, daemonAgentType),
+      ...forkAccount.fields,
       ...cleanChatCarry(original, userId),
       started_at: now,
       updated_at: now,
@@ -6389,6 +6391,8 @@ export const forkFromMessage = mutation({
       // predates this reads parent_session_id as the copy-the-transcript hint and
       // attributes it to a server, and must see the command it always saw.
       ...(isPlainFork && daemonAgentType === "claude" && !fastPathEligible ? { fork_of_session_id: original.session_id } : {}),
+      // Whether the source's pinned account came along (carried on the row) or could not (another machine).
+      ...forkAccount.command,
       // Native fork (registry forkCmd): the daemon launches the client's own
       // fork of the parent; it needs the parent's session id.
       ...(isNativeFork ? { parent_session_id: original.session_id } : {}),
@@ -9396,18 +9400,9 @@ export async function scanInboxConversations(
     .query("conversations")
     .withIndex("by_user_plain_updated", (q: any) => plainRange(q, isSubagent))
     .order("desc")
-    .filter((q: any) => q.and(
-      q.or(
-        q.eq(q.field("status"), "active"),
-        q.eq(q.field("status"), "completed")
-      ),
-      // isStaleHistoryImport, as the replica's inWorkingSet reads it.
-      q.or(
-        q.neq(q.field("history_import"), true),
-        q.gte(q.field("updated_at"), now - HISTORY_IMPORT_INBOX_MS)
-      )
-    ))
+    .filter(recentEligible(now))
     .take(INBOX_WINDOW_CAP + 1), "updated_at", "recent");
+  const ownConversationsQ = topLevelWindow((isSubagent) => ownPlainRows(ctx, userId, isSubagent, { now, cutoff: sessionWindowCutoff, take: INBOX_WINDOW_CAP + 1 }), "updated_at", "recent");
 
   // Newest pins first, so overflow drops the oldest pin, never a fresh one.
   const pinnedConversationsQ = noWindows ? Promise.resolve([] as any[]) : ctx.db
@@ -9594,8 +9589,10 @@ export async function scanInboxConversations(
       if (escalated.length > INBOX_WINDOW_CAPS.escalated) truncated.add("escalated");
       return { nested: nested.slice(0, INBOX_WINDOW_CAPS.nested), escalated: noted(escalated).slice(0, INBOX_WINDOW_CAPS.escalated) };
     });
-  const [recentConversations, pinnedConversations, dismissedConversations, stashedConversations, snoozedConversations, ownerRows, recentSubagents, adoptedConversations, modelWindows] =
-    await Promise.all([recentConversationsQ, pinnedConversationsQ, dismissedConversationsQ, stashedConversationsQ, snoozedConversationsQ, ownerRowsQ, recentSubagentsQ, adoptedConversationsQ, modelWindowsQ]);
+  const [recentConversations, ownConversations, pinnedConversations, dismissedConversations, stashedConversations, snoozedConversations, ownerRows, recentSubagents, adoptedConversations, modelWindows, userMaps] =
+    await Promise.all([recentConversationsQ, ownConversationsQ, pinnedConversationsQ, dismissedConversationsQ, stashedConversationsQ, snoozedConversationsQ, ownerRowsQ, recentSubagentsQ, adoptedConversationsQ, modelWindowsQ,
+      // Needs nothing the windows find, and is the longest read here: 2.7 s for an account with 4,800 parked sessions.
+      opts.includeLiveness && !opts.namedOnly ? buildUserSessionMaps(ctx, userId, now) : EMPTY_INBOX_MAPS]);
   const ownedByMeIds = new Set<string>(
     ownerRows.map((r: any) => r.conversation_id.toString())
   );
@@ -9647,6 +9644,7 @@ export async function scanInboxConversations(
 
   const byId = new Map<string, any>();
   for (const c of recentConversations) byId.set(c._id.toString(), c);
+  for (const c of ownConversations) byId.set(c._id.toString(), c);
   for (const c of pinnedConversations) byId.set(c._id.toString(), c);
   const pinnedOverflowIds = new Set<string>(
     pinnedConversations.slice(INBOX_PINNED_CHILDREN_SCAN).map((c: any) => c._id.toString()),
@@ -9839,6 +9837,10 @@ export async function scanInboxConversations(
     }
   }
 
+  const pastCap = recentPastCap([...recentConversations, ...ownConversations], byId, INBOX_WINDOW_CAP, (id) => extraIds.has(id) || ownedByMeIds.has(id) || escalatedIds.has(id));
+  if (pastCap.length > 0) truncated.add("recent");
+  for (const id of pastCap) byId.delete(id);
+
   const conversations = Array.from(byId.values());
 
   const deliberateIds = new Set<string>(extraIds);
@@ -9853,15 +9855,11 @@ export async function scanInboxConversations(
   // scan's windows would have pooled, so a teammate's ask still surfaces on
   // its lead (groupPoolChildren) without the teammate becoming a row here.
   let poolChildren: any[] = [];
-  let maps: InboxSessionMaps;
-  if (!opts.includeLiveness) {
-    maps = EMPTY_INBOX_MAPS;
-  } else if (opts.namedOnly) {
+  let maps: InboxSessionMaps = userMaps;
+  if (opts.includeLiveness && opts.namedOnly) {
     const named = await buildNamedSessionMaps(ctx, userId, conversations, now);
     maps = named.maps;
     poolChildren = noted(named.children).filter((c: any) => !byId.has(c._id.toString()) && pooledByWindows(c, userId, now));
-  } else {
-    maps = await buildUserSessionMaps(ctx, userId, now);
   }
 
   // buildUserSessionMaps only covers managed_sessions belonging to THIS user;
@@ -10503,23 +10501,21 @@ function isOpenAskUserQuestion(msg: any): boolean {
 export async function loadPendingDecisionConvIds(ctx: any, userId: Id<"users">): Promise<Set<string>> {
   const ids = new Set<string>();
   const uid = userId.toString();
-  const inbox = await ctx.db
-    .query("decision_inbox")
+  const pendingIn = (table: string) => ctx.db
+    .query(table)
     .withIndex("by_user_status", (q: any) => q.eq("user_id", userId).eq("status", "pending"))
     .collect();
   const now = Date.now();
-  for (const r of inbox) {
+  const [asked, legacy] = await Promise.all([
     // A decision the person snoozed lifts nothing until it wakes.
-    if (parkedNow(r, now)) continue;
-    const d = await ctx.db.get(r.decision_id);
+    pendingIn("decision_inbox").then((rows: any[]) => Promise.all(rows.filter((r) => !parkedNow(r, now)).map((r) => ctx.db.get(r.decision_id)))),
+    pendingIn("session_decisions"),
+  ]);
+  for (const d of asked) {
     if (!d || !liftsAskingSession(d)) continue;
     if (d.asked_user_ids !== undefined && !d.asked_user_ids.some((id: any) => String(id) === uid)) continue;
     ids.add(d.conversation_id.toString());
   }
-  const legacy = await ctx.db
-    .query("session_decisions")
-    .withIndex("by_user_status", (q: any) => q.eq("user_id", userId).eq("status", "pending"))
-    .collect();
   for (const r of legacy) {
     if (r.asked_user_ids !== undefined || !liftsAskingSession(r)) continue;
     ids.add(r.conversation_id.toString());
@@ -11056,12 +11052,14 @@ export async function computeSessionsLiveness(
   // The epoch is the payload's ONLY clock: no raw Date.now() may reach the
   // result, so two executions inside one minute are byte identical (C2).
   const now = inboxEpoch(Date.now());
-  const scan = await scanInboxConversations(ctx, userId, now, { includeLiveness: true, teamScope, subagentWindow: true });
-  const { conversations, maps, truncated } = scan;
-  // Decisions FIRST: a parent already asking through a pending `cast decide`
+  // Decisions before the pool: a parent already asking through a pending `cast decide`
   // never spends child message probes (see buildAskingParents), and a child
   // holding one joins the pool so its parent is lifted.
-  const pendingDecisionIds = await loadPendingDecisionConvIds(ctx, userId);
+  const [scan, pendingDecisionIds] = await Promise.all([
+    scanInboxConversations(ctx, userId, now, { includeLiveness: true, teamScope, subagentWindow: true }),
+    loadPendingDecisionConvIds(ctx, userId),
+  ]);
+  const { conversations, maps, truncated } = scan;
   const pool = await hydrateLivePool(ctx, conversations, maps, pendingDecisionIds, truncated);
   const childrenByParent = groupPoolChildren(pool);
   const scannedIds = new Set(conversations.map((c: any) => c._id.toString()));

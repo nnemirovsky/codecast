@@ -129,8 +129,9 @@ import { execGitIn, getCheckoutLocation, getGitLocation, repoCheckoutRoot } from
 import { bundleToSend } from "./remote/recordsHost.js";
 import { takeCopies } from "./remote/recordsCounts.js";
 import { copyAgentAuthToRemoteAsync, currentBranch, listScalewayHosts, remoteHome, type RemoteHost } from "./remote/session-move.js";
+import { LoginReporter } from "./remote/loginReport.js";
 import { LoginRounds, readKeyStore } from "./remote/loginRounds.js";
-import { KEY_STORE, LoginWatch } from "./remote/loginsGone.js";
+import { KEY_STORE, LoginWatch, stillGoing, type Heard } from "./remote/loginsGone.js";
 import { AGENT_AUTH_WATCH_FILES, agentAuthHostKey, agentAuthPushGroups, agentAuthWatchDirs, assertNoLaptopPaths, bundleHash, collectAgentAuthBundle, describeBundle, laptopHome, planAgentAuthPush } from "./remote/agentAuth.js";
 import { primeGhToken } from "./remote/ghLogin.js";
 import { keptLoginNote } from "./remote/agentAuthOutcome.js";
@@ -229,7 +230,7 @@ import { shellWords } from "./bunIsolation.js";
 import { resolveCastInvocation } from "./castInvocation.js";
 import { runCastCommand } from "./runCastCommand.js";
 import { transcriptRebuild, type TranscriptRebuild } from "./transcriptRebuild.js";
-import { dropResumeInFlight, lookThenClaim, noteResumeCancelled, noteResumeStopped, noteSessionRenamed, RESUME_IN_FLIGHT_TIMEOUT_MS, resumeClaim, resumeInFlight, resumeInFlightStarted, resumeOrRepair, resumeReadinessPollMs, resumeStallsForTests, sessionIdsOf, SessionMap, stopWatch, type ResumeClaim } from "./resumeClaim.js";
+import { dropResumeInFlight, forgetResumeInFlight, lookThenClaim, noteResumeCancelled, noteResumeStopped, noteSessionRenamed, RESUME_IN_FLIGHT_TIMEOUT_MS, resumeClaim, resumeInFlight, resumeInFlightStarted, resumeOrRepair, resumeReadinessPollMs, resumeStallsForTests, sessionIdsOf, SessionMap, stopWatch, type ResumeClaim } from "./resumeClaim.js";
 export { MAX_RESUME_READINESS_POLL_MS, RESUME_IN_FLIGHT_TIMEOUT_MS, resumeOrRepair, resumeReadinessPollMs } from "./resumeClaim.js";
 import { parseAgentToolSetupArgs, runAgentToolSetup } from "./agentToolSetup.js";
 import { CursorTranscriptWatcher, cursorTranscriptSessionId, isCursorTranscriptPath, type CursorTranscriptEvent } from "./cursorTranscriptWatcher.js";
@@ -490,7 +491,7 @@ import { darwinExecStrings } from "./darwinProcess.js";
 import { createPsSnapshots, mayBeAgent, psOne, PS_AUX, PS_PARENTS, PS_PARENTS_ARGS } from "./psSnapshot.js";
 import { followsCredentialStore, onDefaultTmuxSocket, orcaPaneKeyOf, terminalProgramOf, terminalProgramOnTty, tmuxSessionEnvUpdates, tmuxSessionKeyOf, withoutSessionIds } from "./processEnv.js";
 import { lastPermissionMode, resumeEffortFlagFromFile, resumeModelFlagFromFile } from "./resumeCommand.js";
-import { dropGreySuggestion } from "./greySuggestion.js"; import { CLAUDE_ONBOARDING_HOLD_REASON, isClaudeOnboardingScreen, noteOnboardingRelaunch, ONBOARDING_PANE_ERROR, backgroundAgentPanelOnPane, CLAUDE_COMPOSER_SCROLLED_ABOVE, CLAUDE_COMPOSER_SCROLLED_BELOW, composerScrolledPastCaret, composerTextStart, extractTmuxLiveRegion, GLYPHLESS_PROMPT_CLIENTS, GROK_TRUST_PANE_CAPTURE_LINES, classifyGlyphlessClientPaneState, classifyLivePaneFor, classifyTmuxLiveState, claudeTurnRunningOnPane, glyphlessPromptPattern, CLAUDE_KEEP_BYPASS_OPTION, isClaudeAutoDefaultOffer, isClaudeBypassWarning, isClaudeIdleResumeDialog, isClaudeRewindDialog, isIdleResumeOptionRow, isAgentLoginScreen, isCodexTrustDialog, isCodexUpdateDialog, codexHoldsMessageForStartup, isCursorTrustDialog, isGrokTrustDialog, isResumeCwdPicker, livenessFromTmuxState, paneReconcileObservation, usesPaneStatusReconcile, type TmuxLiveState, agentAtLoginScreen } from "./tmuxPaneState.js";
+import { dropGreySuggestion } from "./greySuggestion.js"; import { claudeOfferKeepOption } from "./claudeOffers.js"; import { CLAUDE_ONBOARDING_HOLD_REASON, isClaudeOnboardingScreen, noteOnboardingRelaunch, ONBOARDING_PANE_ERROR, backgroundAgentPanelOnPane, CLAUDE_COMPOSER_SCROLLED_ABOVE, CLAUDE_COMPOSER_SCROLLED_BELOW, composerScrolledPastCaret, composerTextStart, extractTmuxLiveRegion, GLYPHLESS_PROMPT_CLIENTS, GROK_TRUST_PANE_CAPTURE_LINES, classifyGlyphlessClientPaneState, classifyLivePaneFor, classifyTmuxLiveState, claudeTurnRunningOnPane, glyphlessPromptPattern, isClaudeBypassWarning, isClaudeIdleResumeDialog, isClaudeRewindDialog, isIdleResumeOptionRow, isAgentLoginScreen, isCodexTrustDialog, isCodexUpdateDialog, codexHoldsMessageForStartup, isCursorTrustDialog, isGrokTrustDialog, isResumeCwdPicker, livenessFromTmuxState, paneReconcileObservation, usesPaneStatusReconcile, type TmuxLiveState, agentAtLoginScreen } from "./tmuxPaneState.js";
 import {
   fetchExport,
   hasResumableMessages,
@@ -4466,10 +4467,14 @@ async function reachableTransferHosts(): Promise<RemoteHost[]> {
   return reachableCredentialHosts(listScalewayHosts());
 }
 
+/** When the server was last asked for the person's answers about logins that are gone here. */
+const loginAnswersHeard: Heard = {};
 /** Since when a login is gone here, and whether for good. Its look runs each minute, before the agent logins ask which hosts are awake. */
-const loginWatch = new LoginWatch({ dir: CONFIG_DIR, home: laptopHome });
+const loginWatch = new LoginWatch({ dir: CONFIG_DIR, home: laptopHome, heard: loginAnswersHeard });
+/** What the machines page and the phone show about those logins (remote/loginReport.ts). */
+const loginReporter = new LoginReporter({ dir: CONFIG_DIR, deviceId, heard: loginAnswersHeard });
 /** The Claude login and provider key rounds (remote/loginRounds.ts); the agent logins below share its line on why a machine only gets renewals. */
-const loginRounds = new LoginRounds({ hosts: reachableTransferHosts, readKeys: () => readKeyStore(providerKeyStorePath(CONFIG_DIR)), keysGone: () => loginWatch.look().has(KEY_STORE), revive: async () => (await syncServiceRef?.reviveRemoteAuthBlocked()) ?? 0, log: (line) => log(line) });
+const loginRounds = new LoginRounds({ hosts: reachableTransferHosts, readKeys: () => readKeyStore(providerKeyStorePath(CONFIG_DIR)), keysGone: () => loginWatch.look().has(KEY_STORE), cleared: (host) => loginReporter.keysCleared(host), revive: async () => (await syncServiceRef?.reviveRemoteAuthBlocked()) ?? 0, log: (line) => log(line) });
 async function pushCredentialToRemoteHosts(reason: string, opts: { onlyIfChanged?: boolean } = {}): Promise<void> {
   if (!isRemoteDevice()) await loginRounds.claude(reason, opts);
 }
@@ -4573,7 +4578,9 @@ async function pushAgentAuthToRemoteHosts(reason: string, opts: { onlyIfChanged?
     for (const host of hosts) {
       const key = agentAuthHostKey(host);
       loginRounds.renewalsOnly(host);
-      const sent = await bundleToSend(host, bundle);
+      // Looked at again for each host: an answer can arrive while the round is under way.
+      const reserved = await bundleToSend(host, bundle);
+      const sent = stillGoing(reserved, loginWatch.look());
       const res = await copyAgentAuthToRemoteAsync(host, sent);
       const sentHash = bundleHash(sent);
       const changed = lastPushedAgentAuthHashByHost.get(key) !== sentHash;
@@ -4585,6 +4592,7 @@ async function pushAgentAuthToRemoteHosts(reason: string, opts: { onlyIfChanged?
         continue;
       }
       agentAuthRefusalLogged.delete(key);
+      loginReporter.pushed(host, sent, res);
       for (const k of res.kept) {
         const kk = `${key}:${k}`;
         if (!agentAuthKeptLogged.has(kk)) { agentAuthKeptLogged.add(kk); log(`[REMOTE-AUTH] ${key}: ${keptLoginNote(k)}`); }
@@ -5933,6 +5941,7 @@ async function sendHeartbeat(): Promise<void> {
 
   // Counts about machines kept for their records, gone from here once the server took them (remote/recordsCounts.ts).
   const copies = takeCopies(logSwitch?.logUploadsOff());
+  const logins = isRemoteDevice() ? undefined : loginReporter.next(), loginsAsked = Date.now();
   try {
     const deviceHostname = await stableHostnameAsync();
     // A slow tailscaled never holds the beat: past the wait this beat says
@@ -6051,6 +6060,8 @@ async function sendHeartbeat(): Promise<void> {
         tailnet,
         ...await syncHealthFields(),
         records_copies: copies?.counts,
+        // The logins about to go from this laptop's machines, and those another laptop is on record for: when it changed (remote/loginReport.ts).
+        login_report: logins?.report,
     }));
     // Bound the request: an untimed fetch here can hang indefinitely (observed
     // on a long-running daemon), starving device presence. Fail fast + retry.
@@ -6088,7 +6099,9 @@ async function sendHeartbeat(): Promise<void> {
     if (capabilityPayload) markCapabilityPayloadSent(capabilityPayload.hash);
     if (capabilityContents) markCapabilityContentsSent(capabilityContents.map((c) => c.hash));
     markHarnessChangesSent(harnessChanges);
+    logins?.sent();
     const data = await response.json();
+    for (const said of loginReporter.answer(data.login_answers, loginsAsked)) log(`[REMOTE-AUTH] answered on the machines page: ${said}`);
     if (logSwitch?.noteHeartbeat(data, LOG_QUEUE_FILE)) remoteLogQueue = [];
     // Live replies (replyStream.ts): on for any of the user's teams. Before
     // the beat's commands, so a session this beat starts gets the hook; saved
@@ -6483,7 +6496,7 @@ async function switchConversationBackend(conversationId: string, sessionIdHint: 
     log(`[backend-switch] ${conversationId.slice(0, 12)} stays put: ${outcome.message}`);
     return { error: outcome.message };
   }
-  if (outcome.fellBack) syncServiceRef?.setSessionError(conversationId, `Could not start the direct connection, so this session runs in the terminal: ${outcome.fellBack}`).catch(logConvexFailure);
+  if (outcome.fellBack) await (await import("./claudeSdk/forkNotice.js")).sayBackendFallback(syncServiceRef, conversationId, outcome.fellBack, log);
   log(`[backend-switch] ${conversationId.slice(0, 12)} (${shortId(sessionId)}) runs on ${outcome.backend}${outcome.already ? " (already)" : ""}`);
   return { result: JSON.stringify({ backend: outcome.backend, ...(outcome.already ? { already: true } : {}), ...(outcome.fellBack ? { fell_back: outcome.fellBack } : {}) }) };
 }
@@ -16311,10 +16324,11 @@ async function checkForInteractivePrompt(
       log(`Session ${sessionId.slice(0, 8)} is at the bypass-permissions warning; no card`);
       return "other";
     }
-    // Claude Code's offer to make auto mode the default: the standing answer is
-    // the row that keeps the mode the session runs in. Each read before a key
+    // Claude Code's offers to change its own settings: the standing answer is
+    // the row that keeps what the session runs with. Each read before a key
     // must still show the offer. A highlight that keeps refusing gets a card.
-    if (isClaudeAutoDefaultOffer(paneContent)) {
+    const keep = claudeOfferKeepOption(paneContent);
+    if (keep) {
       // A pane older than this daemon may carry a card the last one posted.
       const earlierCard = await tmuxSessionCreatedAtMs(tmuxTarget) < daemonStartedAt
         ? interactivePromptMessageUuid(sessionId, prompt, sessionPromptAnchor(sessionId)) : undefined;
@@ -16322,11 +16336,11 @@ async function checkForInteractivePrompt(
       // heartbeat and a held delivery can all be here at once.
       const answered = await withTmuxLock(tmuxTarget, async () => {
         const { stdout: now } = await tmuxExec(["capture-pane", "-p", "-J", "-t", tmuxTarget, "-S", "-30"]);
-        if (!isClaudeAutoDefaultOffer(now)) return null;
-        return selectHighlightedOption(tmuxTarget, (line) => selectRowHasLabel(line, CLAUDE_KEEP_BYPASS_OPTION),
-          "the auto mode offer", tmuxExec, (text) => (isClaudeAutoDefaultOffer(text) ? text.split("\n") : []));
+        if (claudeOfferKeepOption(now) !== keep) return null;
+        return selectHighlightedOption(tmuxTarget, (line) => selectRowHasLabel(line, keep),
+          "a Claude Code settings offer", tmuxExec, (text) => (claudeOfferKeepOption(text) === keep ? text.split("\n") : []));
       });
-      if (answered) await closeSyntheticPrompt(sessionId, conversationId, syncService, CLAUDE_KEEP_BYPASS_OPTION, earlierCard);
+      if (answered) await closeSyntheticPrompt(sessionId, conversationId, syncService, keep, earlierCard);
       if (answered !== false || highlightFailureCount(tmuxTarget) < HIGHLIGHT_HOLD_AFTER_FAILURES) return "other";
     }
     // Codex's update menu is the agent's own startup banner, not a question.
@@ -26114,8 +26128,7 @@ async function autoResumeSession(sessionId: string, content: string, titleCache:
       }
     }
     if (resumeInFlight.get(sessionId) === existing) {
-      resumeInFlight.delete(sessionId);
-      resumeInFlightStarted.delete(sessionId);
+      forgetResumeInFlight(sessionId);
     }
     return autoResumeSession(sessionId, content, titleCache, cwdOverride, conversationId, agentTypeHint, opts);
   }
@@ -26167,14 +26180,14 @@ async function autoResumeSession(sessionId: string, content: string, titleCache:
   resumeInFlight.set(sessionId, promise);
   resumeInFlightStarted.set(sessionId, Date.now());
   try {
-    return await promise;
+    const [resumed, notice] = await Promise.all([promise, import("./claudeSdk/forkNotice.js")]);
+    return notice.sayForkNotices(resumed, conversationId, { server: syncServiceRef, log });
   } finally {
     claim.release();
     rebuild.settle();
     if (resumeInFlight.get(sessionId) === promise) {
       lastResumeAt.set(resumedAs(sessionId, conversationId), Date.now());
-      resumeInFlight.delete(sessionId);
-      resumeInFlightStarted.delete(sessionId);
+      forgetResumeInFlight(sessionId);
     }
     releaseAccountResume?.();
   }
@@ -26272,7 +26285,7 @@ export const ensureReparentedCheckoutForTests = ensureReparentedCheckout;
 export const hibernationConcurrencyForTests = {
   sendAgentStatus, executeCommandBatch, serializeSessionStatus, sessionStatusQueues, sessionStatusWrites,
   pendingHibernationStamps, hibernationStampWrites, hibernationStampCleared,
-  pendingOpenTaskReports, resumeInFlight, resumeInFlightStarted, autoResumeSession, heartbeatHealthCheck, accountLifecycleGate,
+  pendingOpenTaskReports, resumeInFlight, resumeInFlightStarted, autoResumeSession, repairAndResumeSession, heartbeatHealthCheck, accountLifecycleGate,
   hibernationInFlight, hibernationEvidenceJobs, abandonedEvidenceJobs, subagentActivityByParent, tmuxTargetLocks,
   freshClaims: (pid: number, registryDir: string) => hookClaimsForPid(pid, { fresh: true, registryDir }),
   setResumeInner: (fn: typeof autoResumeSessionInner | null) => { resumeInnerForTests = fn; },

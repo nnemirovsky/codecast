@@ -50,8 +50,12 @@ export const agentTaskTables = {
     // `cast trigger add --account <name>`: the saved Claude account a SPAWNED run launches on. A pin the machine no
     // longer has fails the run; it never falls back to the fleet account or the active login. Absent = the fleet's.
     cc_account: v.optional(v.string()),
-    // `cast trigger add --profile <id>`: the Claude provider profile a SPAWNED run launches under (same rule).
+    // `cast trigger add --profile <id>`: the profile a SPAWNED run launches under (same rule). Which field holds it follows
+    // the agent the trigger runs: a Claude provider profile, or an OpenCode profile. A Codex profile cannot carry a run yet
+    // (a trigger's run is a pane, a Codex profile lives in its app-server): codex_profile is the field, and always refused.
     claude_profile: v.optional(v.string()),
+    codex_profile: v.optional(v.string()),
+    opencode_profile: v.optional(v.string()),
     // Device that created the task (CLI `cast trigger add`). When set, only
     // that device's scheduler may claim it. Absent on web-created/legacy tasks,
     // which fall back to checkout-existence eligibility.
@@ -201,6 +205,10 @@ export const agentTaskTables = {
     last_precheck_skip_errored: v.optional(v.boolean()),
     run_count: v.number(),
     created_at: v.number(),
+    // When anything a trigger surface shows last changed, on the server's clock:
+    // the web feed watches the rows past a cursor (triggerFeed.webListChanged).
+    // Absent on a row nothing has written since the field came in.
+    touched_at: v.optional(v.number()),
     // Haiku-generated presentation fields (agentTasks.generateDisplaySummary).
     // Most titles are just prompt.slice(0, 60) — unreadable in rows — so the
     // model distills a short name and a one-sentence gist of what each run
@@ -227,6 +235,7 @@ export const agentTaskTables = {
   })
     .index("by_share_token", ["share_token"])
     .index("by_user_status", ["user_id", "status"])
+    .index("by_user_touched", ["user_id", "touched_at"])
     // `cast trigger ls --stopped`: what closes stopped, by when.
     .index("by_user_canceled_on_kill", ["user_id", "canceled_on_kill_at"])
     .index("by_user_run_at", ["user_id", "run_at"])
@@ -252,6 +261,13 @@ export const agentTaskTables = {
     .index("by_origin_status", ["originating_conversation_id", "status"])
     .index("by_origin_role", ["originating_conversation_id", "role_id"])
     .index("by_project", ["project_id"]),
+
+  // Triggers deleted or handed to another account, so a window that watches only changes hears of them.
+  agent_task_departures: defineTable({
+    user_id: v.id("users"),
+    task_id: v.id("agent_tasks"),
+    departed_at: v.number(),
+  }).index("by_user_departed", ["user_id", "departed_at"]),
 
   // Version history + audit log for trigger edits. One row per edit — both
   // `cast trigger update` and the web edit dialog write through
@@ -283,6 +299,8 @@ export const agentTaskTables = {
       model: v.optional(v.string()),
       cc_account: v.optional(v.string()),
       claude_profile: v.optional(v.string()),
+      codex_profile: v.optional(v.string()),
+      opencode_profile: v.optional(v.string()),
       project_path: v.optional(v.string()),
       max_runtime_ms: v.optional(v.number()),
       watch: v.optional(v.boolean()),

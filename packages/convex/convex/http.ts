@@ -1432,6 +1432,12 @@ cliRoute("/cli/decide/pass-to", (ctx, body) =>
 cliRoute("/cli/decide/escalate", (ctx, body) =>
   ctx.runMutation(api.decisionHandoff.escalateForCli, { api_token: body.api_token, decision_id: body.decision_id, note: body.note }),
 );
+// `cast plan review <file>` asks for a round of review; with `check` it says whether the file is the approved text (lib/planReviewFlow.ts).
+cliRoute("/cli/plan/review", (ctx, body) => body.folders
+  ? ctx.runQuery(api.reviewNotes.planReviewFolders, { api_token: body.api_token, session_id: body.session_id })
+  : body.check
+  ? ctx.runQuery(api.reviewNotes.planReviewCheck, { api_token: body.api_token, session_id: body.session_id, path: body.path, text: body.text, root: body.root })
+  : ctx.runMutation(api.reviewNotes.planReviewAsk, { api_token: body.api_token, session_id: body.session_id, title: body.title, text: body.text, path: body.path, root: body.root, project_path: body.project_path }));
 cliRoute("/cli/team/focus", (ctx, body) =>
   ctx.runAction(api.decisionAreas.focusForCli, { api_token: body.api_token, team_id: body.team_id, words: body.words, dry_run: body.dry_run, ...(Array.isArray(body.days) ? { days: body.days.map(String) } : {}) }),
 );
@@ -2460,7 +2466,7 @@ http.route({
       }
 
       // Claude, Codex and OpenCode provider profiles, each in its own call for the same reason.
-      await recordProfileReports(ctx, { api_token, device_id, claude_profiles: body.claude_profiles, codex_profiles: body.codex_profiles, opencode_profiles: body.opencode_profiles });
+      await recordProfileReports(ctx, { api_token, device_id, claude_profiles: body.claude_profiles, codex_profiles: body.codex_profiles, opencode_profiles: body.opencode_profiles, login_report: body.login_report });
 
       // Capability inventory, when the daemon attached one. Deviation from
       // ct-42826's literal wording (an arg on daemonHeartbeat): forwarding to

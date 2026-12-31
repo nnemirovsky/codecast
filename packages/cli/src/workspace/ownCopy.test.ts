@@ -10,6 +10,8 @@ import { pollUntil } from "../test-helpers/pollUntil";
 import { madeTree } from "./madeTree";
 import { markOwnCopy, mayPassOver, removeOwnCopy } from "./ownCopy";
 import { withWorkspaceOperation } from "./portReservations";
+import { runSetup } from "./setup";
+import type { WorkspaceManifest } from "./types";
 
 // Each case runs many git commands, which take longer on a loaded machine.
 setDefaultTimeout(60_000);
@@ -76,10 +78,53 @@ const remove = (c: Copy, run = "run-1", machine: string | null = LISTED, nothing
   removeOwnCopy(c.record, run, [LISTED], { machine: () => machine, reservedFor: () => null, nothingOpen });
 const files = (dir: string): string[] => (fs.readdirSync(dir, { recursive: true }) as string[]).sort();
 
+/** The copy's own commit, then the same work put on a newer main as `text` and pushed. The first one's id. */
+function rebased(c: Copy, text: string, author = "t@t"): string {
+  const commit = (at: string, what: string, by: string) => git(at, "commit", "-q", "-m", what, `--author=t <${by}>`, "--date=2026-01-02T03:04:05Z");
+  c.write("mine.txt", "mine\n");
+  git(c.tree, "add", "mine.txt");
+  commit(c.tree, "mine", "t@t");
+  const own = git(c.tree, "rev-parse", "HEAD");
+  fs.writeFileSync(path.join(c.repo, "a.txt"), "newer\n");
+  git(c.repo, "commit", "-q", "-a", "-m", "newer");
+  git(c.repo, "push", "-q", "origin", "main");
+  git(c.tree, "reset", "-q", "--hard", "main");
+  c.write("mine.txt", text);
+  git(c.tree, "add", "mine.txt");
+  commit(c.tree, "mine", author);
+  git(c.tree, "push", "-q", "origin", c.branch);
+  return own;
+}
+
 /** Leaves files out of the copy as a project's own setup does: everything, but for these by name. */
 function leaveOut(c: Copy, ...names: string[]) {
   git(c.repo, "config", "extensions.worktreeConfig", "true");
   git(c.tree, "sparse-checkout", "set", "--no-cone", "/*", ...names.map((n) => `!/${n}`));
+}
+
+/** Cast sets the copy up once more; `writes` is what its install puts there, and `install` how that ends. */
+async function setUpAgain(c: Copy, writes: () => void, install = "true") {
+  Bun.sleepSync(30);
+  const step = () => { Bun.sleepSync(30); writes(); Bun.sleepSync(30); };
+  const manifest = { setup: { install: [install], generate: [], migrate: [] } } as unknown as WorkspaceManifest;
+  await runSetup(manifest, c.tree, { stream: null, onStep: step }).catch(() => {});
+  Bun.sleepSync(30);
+}
+
+/** Marks the copy as it is now, apart on the clock from what was written before and what comes after. */
+function markAgain(c: Copy) {
+  Bun.sleepSync(30);
+  markOwnCopy(c.record, { run: "run-1", tree: c.tree, made: madeTree(c.tree) });
+  Bun.sleepSync(30);
+}
+
+/** A folder of results older than the marker, moved among the packages: from the copy's own file system, so the move leaves the files' own times alone. */
+function moveOldIn(c: Copy, to = "node_modules/p/old") {
+  const old = path.join(c.repo, "notes-old");
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, "results.json"), "mine");
+  markAgain(c);
+  fs.renameSync(old, path.join(c.tree, to));
 }
 
 async function expectStays(c: Copy, why: string | RegExp, act: () => ReturnType<typeof remove> = () => remove(c)) {
@@ -111,6 +156,46 @@ describe("a run's own copy goes", () => {
     fs.linkSync(path.join(c.tree, "node_modules/p/index.js"), path.join(root, "cached.js"));
     expect(await remove(c)).toMatchObject({ removed: true });
     expect(fs.readFileSync(path.join(root, "cached.js"), "utf-8")).toBe("x");
+  });
+
+  test("what a second setup of cast's changed among the packages is the setup's", async () => {
+    const c = setup();
+    await setUpAgain(c, () => { c.write("node_modules/p/index.js", "patched"); c.write("node_modules/q/index.js"); });
+    await setUpAgain(c, () => c.write("node_modules/p/index.js", "patched twice"));
+    expect(await remove(c)).toMatchObject({ removed: true });
+  });
+
+  test("the repository's own package, linked from a source that changed since, is in a commit it stood on", async () => {
+    const c = setup();
+    fs.mkdirSync(path.join(c.tree, "node_modules/own"));
+    fs.linkSync(path.join(c.tree, "a.txt"), path.join(c.tree, "node_modules/own/a.txt"));
+    markAgain(c);
+    fs.rmSync(path.join(c.tree, "a.txt"));
+    c.write("a.txt", "newer\n");
+    git(c.tree, "commit", "-q", "-am", "two");
+    git(c.tree, "push", "-q", "origin", "HEAD");
+    expect(await remove(c)).toMatchObject({ removed: true });
+  });
+
+  test("one under another worktree goes, and that one stays as it is", async () => {
+    const c = setup();
+    const tree = path.join(c.tree, ".codecast/worktrees/inner");
+    git(c.repo, "worktree", "add", "-q", "-b", "codecast/inner", tree, "main");
+    const cast = path.join(c.tree, ".codecast/workspaces/inner");
+    fs.mkdirSync(cast, { recursive: true });
+    fs.writeFileSync(path.join(cast, "state.json"), "{}");
+    const record = path.join(path.dirname(c.record), "inner.json");
+    markOwnCopy(record, { run: "run-2", tree, made: madeTree(tree) });
+    expect(await removeOwnCopy(record, "run-2", [LISTED], { machine: () => LISTED, reservedFor: () => null, nothingOpen: () => {} })).toMatchObject({ removed: true });
+    expect([fs.existsSync(tree), fs.existsSync(cast), fs.readFileSync(path.join(c.tree, "a.txt"), "utf-8"), git(c.tree, "status", "--porcelain")]).toEqual([false, false, "a\n", ""]);
+  });
+
+  test("a commit from before a rebase goes when GitHub has the same change", async () => {
+    const c = setup();
+    const own = rebased(c, "mine\n");
+    expect(git(c.tree, "rev-parse", "HEAD")).not.toBe(own);
+    await remove(c);
+    expect(fs.existsSync(c.tree)).toBe(false);
   });
 
   test("one that leaves files out by name goes", async () => {
@@ -224,12 +309,37 @@ describe("a run's own copy stays", () => {
     ["a result among the packages", (c: Copy) => c.write("node_modules/.cache/experiments/results.json"), "it holds 1 ignored file not known to be rebuildable, the first is node_modules/.cache/experiments/results.json"],
     ["a package edited since", (c: Copy) => c.write("node_modules/p/index.js", "patched"), "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/index.js"],
     ["one with an old date", (c: Copy) => { c.write("node_modules/p/old.json"); fs.utimesSync(path.join(c.tree, "node_modules/p/old.json"), 1, 1); }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/old.json"],
+    ["a folder of old files moved among the packages", moveOldIn, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/old"],
+    ["the same, with a file in it that a commit has too", (c: Copy) => { moveOldIn(c); c.write("node_modules/p/old/a.txt", fs.readFileSync(path.join(c.tree, "a.txt"), "utf-8")); }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/old"],
+    ["the same, with a file in it that a second setup wrote", async (c: Copy) => { moveOldIn(c); await setUpAgain(c, () => fs.writeFileSync(path.join(c.tree, "node_modules/p/old/k.js"), "k")); }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p"],
+    ["old files moved in, where a second setup then wrote into the folder and beside it", async (c: Copy) => { moveOldIn(c); await setUpAgain(c, () => { c.write("node_modules/p/old/k.js"); c.write("node_modules/p/new.js"); }); }, "something was written among its packages before a setup ran there again, the first is node_modules/p/old"],
+    ["old files moved in beside the packages, where a second setup then wrote", async (c: Copy) => { moveOldIn(c, "node_modules/.cache"); await setUpAgain(c, () => c.write("node_modules/.cache/x.js")); }, "something was written among its packages before a setup ran there again, the first is node_modules/.cache"],
+    ["a result whose mode a second setup changed", async (c: Copy) => { c.write("node_modules/p/results.json"); await setUpAgain(c, () => {}, "chmod -R u+rwx node_modules"); }, "something was written among its packages before a setup ran there again, the first is node_modules/p/results.json"],
+    ["a result two setups went over", async (c: Copy) => { c.write("node_modules/p/results.json"); for (const _ of [1, 2]) await setUpAgain(c, () => {}, "chmod -R u+rwx node_modules"); }, "something was written among its packages before a setup ran there again, the first is node_modules/p/results.json"],
+    ["what a second setup changed, with no note of what stood there before", async (c: Copy) => {
+      await setUpAgain(c, () => c.write("node_modules/p/index.js", "patched"));
+      const { setups, ...marker } = JSON.parse(fs.readFileSync(c.record, "utf-8"));
+      expect(Object.values(setups)).toEqual([[]]);
+      fs.writeFileSync(c.record, JSON.stringify(marker));
+    }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/index.js"],
+    ["one written before a second setup", async (c: Copy) => { c.write("node_modules/p/results.json"); await setUpAgain(c, () => c.write("node_modules/p/index.js", "patched")); }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/results.json"],
+    ["one written after a second setup", async (c: Copy) => { await setUpAgain(c, () => c.write("node_modules/p/index.js", "patched")); c.write("node_modules/p/results.json"); }, "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/results.json"],
+    ["what a second setup changed that did not finish", (c: Copy) => setUpAgain(c, () => c.write("node_modules/p/index.js", "patched"), "false"), "it holds 1 ignored file not known to be rebuildable, the first is node_modules/p/index.js"],
     ["one under two names, both in it", (c: Copy) => { c.write("node_modules/p/a.json"); fs.mkdirSync(path.join(c.tree, "node_modules/q")); fs.linkSync(path.join(c.tree, "node_modules/p/a.json"), path.join(c.tree, "node_modules/q/a.json")); }, "it holds 2 ignored files not known to be rebuildable, the first is node_modules/p/a.json"],
     ["a result among packages in a build folder", (c: Copy) => c.write("dist/node_modules/p/results.json"), "it holds 1 ignored file not known to be rebuildable, the first is dist/node_modules/p/results.json"],
     ["an env file in a build folder", (c: Copy) => c.write("dist/server/.env", "KEY=1"), "it holds 1 ignored file not known to be rebuildable, the first is dist/server/.env"],
-  ] as Array<[string, (c: Copy) => void, string]>) {
-    test(what, async () => { const c = setup(); change(c); await expectStays(c, why); });
+  ] as Array<[string, (c: Copy) => void | Promise<void>, string]>) {
+    test(what, async () => { const c = setup(); await change(c); await expectStays(c, why); });
   }
+
+  test("one in a folder that is no checkout of this repository", async () => {
+    const c = setup();
+    const tree = path.join(c.repo, "notes/.codecast/worktrees/inner");
+    git(c.repo, "worktree", "add", "-q", "-b", "codecast/inner", tree, "main");
+    markOwnCopy(c.record, { run: "run-1", tree, made: madeTree(tree) });
+    await expectStays(c, "it is not where cast keeps its worktrees");
+    expect(fs.existsSync(path.join(tree, "a.txt"))).toBe(true);
+  });
 
   test("a commit that is not on GitHub, now or before", async () => {
     const c = setup();
@@ -240,9 +350,37 @@ describe("a run's own copy stays", () => {
     git(c.tree, "reset", "-q", "--hard", "main");
     await expectStays(c, `its commit ${own.slice(0, 12)} is not on GitHub`);
   });
+  test("a commit rebased with another change, by so little as a space, or saved by another author", async () => {
+    for (const [text, author] of [["mine\n", "o@o"], ["mine \n", "t@t"]]) {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.mkdirSync(root, { recursive: true });
+      const c = setup();
+      const own = rebased(c, text, author);
+      await expectStays(c, `its commit ${own.slice(0, 12)} is not on GitHub`);
+    }
+  });
+  test("a commit it stands on now, though GitHub has the same change under another one", async () => {
+    const c = setup();
+    const own = rebased(c, "mine\n");
+    git(c.tree, "reset", "-q", "--hard", own);
+    await expectStays(c, `its commit ${own.slice(0, 12)} is not on GitHub`);
+  });
+  test("a merge that was rebased away", async () => {
+    const c = setup();
+    git(c.tree, "checkout", "-q", "-b", "side");
+    c.write("side.txt", "side\n");
+    git(c.tree, "add", "side.txt");
+    git(c.tree, "commit", "-q", "-m", "side");
+    git(c.tree, "push", "-q", "origin", "side");
+    git(c.tree, "checkout", "-q", c.branch);
+    git(c.tree, "merge", "-q", "--no-ff", "-m", "both", "side");
+    const both = git(c.tree, "rev-parse", "HEAD");
+    git(c.tree, "reset", "-q", "--hard", "main");
+    await expectStays(c, `its commit ${both.slice(0, 12)} is not on GitHub`);
+  });
   test("a commit only this machine's bookmark of GitHub has", async () => {
     const c = setup();
-    git(c.repo, "push", "-q", "-f", "origin", `${git(c.repo, "commit-tree", "main^{tree}", "-m", "other")}:refs/heads/main`);
+    git(c.repo, "push", "-q", "-f", "origin", `${git(c.repo, "commit-tree", "main:old", "-m", "other")}:refs/heads/main`);
     git(c.repo, "update-ref", "refs/remotes/origin/main", "main");
     await expectStays(c, /is not on GitHub$/);
   });
@@ -349,6 +487,8 @@ describe("a run's own copy stays", () => {
     const stuck = path.join(c.tree, "node_modules/p");
     const head = git(c.tree, "rev-parse", "HEAD");
     fs.chmodSync(stuck, 0o555);
+    // As if the setup had left it so: a package folder changed after it keeps the copy.
+    markAgain(c);
     try {
       const r = await remove(c);
       expect(r).toMatchObject({ removed: false, partly: true });

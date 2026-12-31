@@ -222,8 +222,11 @@ export interface MirrorForPrepareOptions {
  * The home mirror step of readyHostHome: ship this laptop's instruction
  * files and agent config to the host, stamp-gated. A refused or failed
  * initial mirror throws (the session must not start on a host whose agent
- * config is missing or stale); the outcome is also reported through the
- * caller's progress log. Returns a one-line summary.
+ * config is missing or half written); the outcome is also reported through the
+ * caller's progress log. A host that takes its settings from another of the
+ * person's machines, or whose pushes were paused, keeps what it has, as its
+ * logins do: nothing is written there and the session starts. Returns a
+ * one-line summary.
  */
 export async function mirrorForPrepare(
   host: RemoteHost,
@@ -243,6 +246,7 @@ export async function mirrorForPrepare(
     const hostEditsOnly = !r.pushed && !!r.result && !r.result.refused && !r.result.errors.length && r.result.host_edited.length > 0;
     if (r.skipped === "takes no home") line = `no instruction files or agent settings copied: ${r.reason}`;
     else if (r.skipped === "in step") line = `config mirror in step (${(r.hash ?? "").slice(0, 8)})`;
+    else if (r.reason === "other_device") line = `agent settings kept as they are on ${cloudId}: another machine of yours set them, so this one's were not sent`;
     else if (r.pushed || hostEditsOnly) {
       const extra = [
         r.result?.host_edited.length ? `${r.result.host_edited.length} host-edited kept (${r.result.host_edited.slice(0, 3).join(", ")}${r.result.host_edited.length > 3 ? ", …" : ""})` : "",
@@ -252,7 +256,6 @@ export async function mirrorForPrepare(
       line = `mirrored ${r.changed} changed config file(s) (${(r.hash ?? "").slice(0, 8)})${extra ? ` — ${extra}` : ""}`;
     } else {
       const hint = r.reason === "unprovisioned" ? ` — cast hosts provision ${cloudId}`
-        : r.reason === "other_device" ? " — cast hosts sync --take-over to take it over"
         : r.reason === "other_home" ? " — the bundle was built for a different home directory than the host's"
         : r.reason?.startsWith("host cast older") ? ` ${cloudId}` : "";
       throw new Error(`${r.reason ?? "incomplete mirror"}${hint}`);
@@ -296,7 +299,7 @@ export interface AgentLoginsSources {
   userId: string;
   deviceId: string;
   env?: NodeJS.ProcessEnv;
-  /** What is gone on the laptop for good (remote/loginsGone.ts). */
+  /** What is gone on the laptop and goes from the host too (remote/loginsGone.ts). Without the daemon's word from the server only a confirmed sign-out counts: the daemon removes the rest. */
   gone?: ReadonlySet<string>;
 }
 
@@ -937,6 +940,9 @@ export type AcquiredRemoteWorkspace = RemoteWorkspace & { head: string; seed: Cl
  * `origin_main` seed (or none) pre-creates the branch from
  * `refs/remotes/origin/main` so the worktree's base is origin/main whatever
  * the root's HEAD is; `cast ws acquire` attaches to that branch.
+ *
+ * A host whose worktrees hold every dev server port still takes the session:
+ * the worktree is made with none, and the progress log says so.
  */
 export async function acquireRemoteWorkspace(
   host: RemoteHost,
@@ -957,23 +963,29 @@ export async function acquireRemoteWorkspace(
     const detail = lastErrorLine(result.stderr);
     return new Error(`cast ws acquire ${name} failed on the host (${result.signal ?? `exit ${result.status}`})${detail ? `: ${detail}` : ""}; workspace retained for inspection`);
   };
+  // The host refuses for want of a port before it makes anything, so the same command runs again without one.
+  const acquire = (command: string): RemoteWorkspace => {
+    let result = sshRun(command);
+    if (!result.error && result.status !== 0 && /no free port for workspace/.test(result.stderr ?? "")) {
+      opts.onProgress?.("every dev server port on the host is taken by its other worktrees: this one gets none");
+      result = sshRun(`${command} --no-ports`);
+    }
+    if (result.error || result.status !== 0) throw failed(result);
+    return parseAcquireOutput(name, result.stdout);
+  };
   let ws: RemoteWorkspace;
   let effective: CloudSeed;
   if (seed?.source === "checkout" && names) {
     effective = pushLaptopSeed(host, seedCwd, repoPath, name, seed);
     try {
-      const result = sshRun(`${HOST_PATH}; export CODECAST_CLOUD_WORKSPACE=1; cd ${shq(repoPath)} && cast ws acquire ${shq(name)} ${acquireArgs} --branch ${shq(names.primary)}${names.alt ? ` --alt-branch ${shq(names.alt)}` : ""} --start-point ${shq(effective.ref!)}`);
-      if (result.error || result.status !== 0) throw failed(result);
-      ws = parseAcquireOutput(name, result.stdout);
+      ws = acquire(`${HOST_PATH}; export CODECAST_CLOUD_WORKSPACE=1; cd ${shq(repoPath)} && cast ws acquire ${shq(name)} ${acquireArgs} --branch ${shq(names.primary)}${names.alt ? ` --alt-branch ${shq(names.alt)}` : ""} --start-point ${shq(effective.ref!)}`);
       finishSeededWorktree(host, ws.path, effective);
     } catch (err) {
       dropLaptopSeed(host, repoPath, name);
       throw err;
     }
   } else {
-    const result = sshRun(`${HOST_PATH}; export CODECAST_CLOUD_WORKSPACE=1; cd ${shq(repoPath)} && git branch --no-track ${shq(`codecast/${name}`)} refs/remotes/origin/main 2>/dev/null || true; cast ws acquire ${shq(name)} ${acquireArgs}`);
-    if (result.error || result.status !== 0) throw failed(result);
-    ws = parseAcquireOutput(name, result.stdout);
+    ws = acquire(`${HOST_PATH}; export CODECAST_CLOUD_WORKSPACE=1; cd ${shq(repoPath)} && git branch --no-track ${shq(`codecast/${name}`)} refs/remotes/origin/main 2>/dev/null || true; cast ws acquire ${shq(name)} ${acquireArgs}`);
     effective = seed ?? { source: "origin_main", base: originMainHead(host, repoPath) };
   }
   await mirrorProjectContext(host, seedCwd, ws.path, opts.onProgress ?? (() => {}));

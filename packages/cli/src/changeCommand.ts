@@ -8,11 +8,12 @@ import { c, fmt } from "./colors.js";
 import { commandGroup } from "./commandGroupLookup.js";
 import { formatRelativeTime } from "./formatter.js";
 import type { FlowDeps } from "./flowCommand.js";
+import { poolWorkspace } from "./flowFind.js";
 import type { GroupDeps } from "./commandGroupTypes.js";
 import { workspaceArgs } from "./resolveWorkspace.js";
 import { stdinText } from "./sendBody.js";
 
-type Deps = Pick<FlowDeps, "cliPost" | "callingSession" | "readWorkspace" | "realCwd">;
+type Deps = FlowDeps;
 const NOTE_KINDS: ChangeNoteKind[] = ["note", "progress", "blocker", "review"];
 const TONE: Record<ChangeTone, string> = { yellow: c.yellow, blue: c.blue, orange: c.yellow, red: c.red, green: c.green, muted: c.dim, dim: c.dim };
 
@@ -116,7 +117,7 @@ export function registerChangeCommand(program: Command, group: GroupDeps): void 
     .option("--json", "Output as JSON (an array of change rows)")
     .action(verb(async (o: { task?: string; repo?: string; mine?: boolean; all?: boolean; team?: string; limit: number; json?: boolean }) => {
       const rows: CodeChangeRow[] = await post("list", {
-        ...(o.task ? { task: o.task } : workspaceArgs(await deps.readWorkspace(o.team))),
+        ...(o.task ? { task: o.task } : workspaceArgs((await poolWorkspace(deps, o.team)).ws)),
         ...(o.repo ? { repository: o.repo } : {}), ...(o.mine ? { mine: true } : {}), ...(o.all || o.task ? {} : { open: true }), limit: o.limit,
       });
       if (o.json) return json(rows);
@@ -194,9 +195,10 @@ export function registerChangeCommand(program: Command, group: GroupDeps): void 
   // Platform staff's, for every team at once, so help does not list it (CH15).
   change.command("switch <which> <state>", { hidden: true })
     .description("Platform staff: record changes (minting), or have Land refuse a head no review covers (enforce), on or off")
-    .action(verb(async (which: string, state: string) => {
+    .option("--repo <owner/name>", "Record changes in this repository alone (repeat it for more)", (r: string, all: string[] = []) => [...all, r])
+    .action(verb(async (which: string, state: string, o: { repo?: string[] }) => {
       if (!["minting", "enforce"].includes(which) || !["on", "off"].includes(state)) throw new Error("Say which and how: cast change switch minting|enforce on|off");
-      const r = await post("switch", { which, on: state === "on" });
-      ok(`${r.which} is ${r.on ? "on" : "off"}`);
+      const r = await post("switch", { which, on: state === "on", ...(o.repo ? { repositories: o.repo } : {}) });
+      ok(`${r.which} is ${r.on ? "on" : "off"}${r.repositories ? ` for ${r.repositories.join(", ")}` : ""}`);
     }));
 }

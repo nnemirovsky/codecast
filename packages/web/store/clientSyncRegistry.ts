@@ -381,7 +381,7 @@ export const CLIENT_SYNC_REGISTRY = {
   // `in_queue` marks the viewer's own, which the queue surfaces read.
   sessionDecisions: {
     writtenBy: ["sessionDecisions"],
-    feeds: ["sessionDecisions.listForUser", "sessionDecisions.listOpenForLines", "decisionTeamList.listForTeam", "decisionTeamList.listAnsweredPage", "decisionTeamList.searchAnswered"],
+    feeds: ["sessionDecisions.listForUser", "sessionDecisions.listOpenForLines", "decisionTeamList.listForTeam", "decisionTeamList.listAnsweredPage", "decisionTeamList.searchAnswered", "reviewNotes.planReviewState"],
     // The Team feed's stamp survives the queue feed's push of the same row, so the row stays in the Team view.
     // `reask_at` is this window's mark that it asked the decision's run again (store reaskDecision): the server never
     // sends it, so a push keeps it and it holds no lock waiting for an echo; a refused re-ask clears it.
@@ -908,7 +908,7 @@ export const CLIENT_SYNC_REGISTRY = {
     localFirst: true,
     // A project's new source paints a stub keyed by its client_key; the server row carrying it supersedes it.
     sync: { altKey: "client_key" },
-    feeds: ["agentTasks.webList"],
+    feeds: ["agentTasks.webList", "triggerFeed.webListChanged"],
   },
   // The roster's blind spot, filled: triggers armed under ANOTHER account (a
   // remote daemon's bot login) that drive a conversation the viewer can see.

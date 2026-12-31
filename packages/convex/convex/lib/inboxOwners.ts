@@ -19,7 +19,7 @@ import { accessStampFor, authorizedFor } from "./accessKeys";
 import { buildLadder, workspaceAdmins } from "./roleLadder";
 import { checkConversationAccess } from "../privacy";
 import { internal } from "../_generated/api";
-import { finishedChild, liftsAskingSession, waitReachedPeople, workspaceFeatureEnabled } from "@codecast/shared/contracts";
+import { finishedChild, HISTORY_IMPORT_INBOX_MS, liftsAskingSession, shouldShowInInbox, waitReachedPeople, workspaceFeatureEnabled } from "@codecast/shared/contracts";
 import { deadParentAt, humanStarterUser, ownersModelOn, sessionOwnerFactsOf } from "../sessionOwners";
 
 export type InboxOwnerFields = { owners_model: true; implicit_owner: string | null; owner_session_id: string | null };
@@ -288,4 +288,84 @@ export async function rehandWait(ctx: { db: any; scheduler?: any }, conv: any): 
     for (const k of stale) conv[k] = undefined;
   }
   if (ctx.scheduler) await ctx.scheduler.runAfter(0, internal.notifications.checkNeedsInput, { conversation_id: conv._id });
+}
+
+// The scan's recent window (conversations scanInboxConversations): which unfiled
+// rows may take a seat, the person's own rows read apart from the agents', and
+// the cut once non-members have left.
+
+/** The filter every recent read applies: live or completed, and not a stale
+ *  history import (isStaleHistoryImport, as the replica's inWorkingSet reads it). */
+export const recentEligible = (now: number) => (q: any) => q.and(
+  q.or(q.eq(q.field("status"), "active"), q.eq(q.field("status"), "completed")),
+  q.or(q.neq(q.field("history_import"), true), q.gte(q.field("updated_at"), now - HISTORY_IMPORT_INBOX_MS)),
+);
+
+/** A row that can be the person's own: listed at all, with no person owner and
+ *  no role that started it. One the viewer owns by an owner row has the owned
+ *  window, and one another person owns must take no seat here. */
+const ownRow = (now: number) => (q: any) => q.and(
+  recentEligible(now)(q),
+  q.or(q.eq(q.field("status"), "active"), q.gt(q.field("message_count"), 0)),
+  q.eq(q.field("owner_user_id"), undefined),
+  q.neq(q.field("role_started"), true),
+  q.eq(q.field("temporary_expired_at"), undefined),
+);
+
+/** The person's own unfiled rows. Under the owners model most of what runs on
+ *  a busy account is an agent's (a role's runs, a lead's workers), and those
+ *  rows leave the scan only after the shared recent window has given them its
+ *  seats: with 200 of them fresher, a session waiting on the person was in no
+ *  list at all. A workflow run's own log is never listed either, and a machine
+ *  that deploys and tests all day writes hundreds. Here the index leaves both
+ *  out, so none of them can take a seat. Two ranges: rows that never had a
+ *  parent, by activity, and top-level rows released from theirs, by release.
+ *  Rows off the model are all the runner's, whatever their role or parent, so
+ *  the shared window serves those, and one whose parent died unreleased. */
+export async function ownPlainRows(ctx: { db: any }, userId: Id<"users">, isSubagent: false | undefined, at: { now: number; cutoff: number; take: number }): Promise<any[]> {
+  const [plain, released] = await Promise.all([
+    ctx.db
+      .query("conversations")
+      .withIndex("by_user_own_unlogged_updated", (q: any) => q
+        .eq("user_id", userId)
+        .eq("is_subagent", isSubagent)
+        .eq("org_role_id", undefined)
+        .eq("parent_conversation_id", undefined)
+        .eq("is_workflow_primary", undefined)
+        .eq("inbox_killed_at", undefined)
+        .eq("inbox_pinned_at", undefined)
+        .eq("inbox_dismissed_at", undefined)
+        .eq("inbox_stashed_at", undefined)
+        .eq("inbox_snoozed_until", undefined)
+        .gte("updated_at", at.cutoff))
+      .order("desc")
+      .filter(ownRow(at.now))
+      .take(at.take),
+    ctx.db
+      .query("conversations")
+      .withIndex("by_user_subagent_released", (q: any) => q.eq("user_id", userId).eq("is_subagent", isSubagent).gte("parent_released_at", at.cutoff))
+      .order("desc")
+      .filter((q: any) => q.and(
+        ownRow(at.now)(q),
+        q.gte(q.field("updated_at"), at.cutoff),
+        q.eq(q.field("org_role_id"), undefined),
+        q.eq(q.field("inbox_killed_at"), undefined),
+        q.eq(q.field("inbox_pinned_at"), undefined),
+        q.eq(q.field("inbox_dismissed_at"), undefined),
+        q.eq(q.field("inbox_stashed_at"), undefined),
+        q.eq(q.field("inbox_snoozed_until"), undefined),
+      ))
+      .take(at.take),
+  ]);
+  return [...plain, ...released];
+}
+
+/** The two recent reads together can hold more than the window: the ids past
+ *  its newest `cap` members, as the shared selection cuts it. `kept` names the
+ *  rows that hold a seat of another kind. */
+export function recentPastCap(read: any[], byId: ReadonlyMap<string, any>, cap: number, kept: (id: string) => boolean): string[] {
+  return [...new Set(read.map((c) => String(c._id)))]
+    .filter((id) => byId.has(id) && shouldShowInInbox(byId.get(id)) && !kept(id))
+    .sort((a, b) => byId.get(b).updated_at - byId.get(a).updated_at)
+    .slice(cap);
 }

@@ -237,7 +237,8 @@ Union's `cr-N` objects are asks, and the interface calls them requests; a
 CH6 to CH14 state twenty numbered rules. The code cites them by number, and
 `changeRules.test.ts` holds them against every start and what follows it. They
 rest on three choices: a run has its change from its creation or never has one,
-a change never moves (its branch and its readers are written once), and no
+a change never moves (its branch and its readers are written once; rule 4 has
+the one exception), and no
 switch decides which rules judge a row.
 
 **Rule 4. A branch is one change's**, whatever workspace that change is in, from
@@ -246,6 +247,15 @@ cleared or moved. After a landing the name is free for a new change; after a
 Drop it is never used again. A fork's branch is `owner:branch`, and the default
 branch is nobody's. A run on a fork's branch may say its bare name, and the change
 keeps the full one (`onBranch`).
+
+It has one exception. A machine may have to keep an old worktree that holds the
+change's branch, and then no run can start there. While the change's current run
+is still at its start, with no pull request on the branch, that run moves the
+change to a new branch at the same commit (`moveRunBranch` in `lib/runChange.ts`,
+asked by the CLI's `startPlacedChange`). The new branch may not be another
+change's, and the old one is free again. No review has run yet, so no approval is
+carried over, and rule 8 holds: a run lands only its own change, from the change's
+branch, at the commit its review approved.
 
 `holderOf(repository, branch)` in `lib/changeGate.ts` is the one place that says
 whose a branch is: the open change on it that a run or a pull request started
@@ -313,7 +323,8 @@ Uncommitted edits, unnamed branches and a checkout nobody has shipped stay
 derived rows on the board with no id.
 
 **Rule 1. The switch.** `change_minting` decides one thing: whether a new change
-record may be made, `cast change create` included. A record that exists is found
+record may be made, `cast change create` included, in every repository or in the
+ones it names. A record that exists is found
 and finishes by these rules whatever the switch says later. Where no record
 exists, everything works as it did before changes.
 
@@ -388,8 +399,9 @@ whichever command filed it.
 **Rule 18. A carrier.** A flow that needs a task and has none gets one, made by
 the server with the run (`carrierFor`), in the change's workspace, titled `Run of
 chg-N`, linked to no session. `carrier_of` on the task names the change, and
-`task_id` on the change stays empty. It ends with its change. Lists and counts
-leave carriers out.
+`task_id` on the change stays empty. It ends with its change. It is `ephemeral`
+(task-graph.md TG9), so lists and counts leave it out, it is ready for nobody, and it
+is quiet but for a card that waits on a person.
 
 **Rule 19. A task that has changes closes by one function, `settleTask`.** Nothing
 may hold it: no started change that is neither landed nor dropped (one whose pull
@@ -874,9 +886,13 @@ workspace of the task the person named, else the session's, else the folder's
 rule. Reading is one equality on that key, for the owner as for anyone. Its runs,
 notes, findings, cards and signals carry the same key; a card is also read by the
 people it asks. A run's log is private when the change is, and what its station
-sessions said is as private as the session that started it: the change shows how each
-station ended and not its words. A link to something private is an id that names nothing,
-so the page can say that there is one.
+sessions said is as private as the session that started it, or as the task's own
+sessions, whether or not the run has a change (`createRunCore` in
+`workflow_runs.ts` locks the log as it is made, and every station copies it): the
+change shows how each station ended and not its words. A run started on the web in a
+person's own session logs there: that session stays as its person has it, and the
+stations copy it. A link to something private is an id that names nothing, so the
+page can say that there is one.
 
 `canReadChange` is the only place a change's workspace is compared to show it. So:
 
@@ -937,7 +953,7 @@ Each stage starts when its entry holds and can be undone by the means named.
 | 1. Server | The tables, the rules and the new arguments, with minting off. Every run works as before changes. | `changeRules.test.ts` and the older run, approval and task suites pass | `deploy.sh` |
 | 2. Clients | Web and phone read changes, the page, the list, `/edition`. | stage 1 live | revert the web commit; republish the phone update |
 | 3. CLI | The release that knows changes. It gets none yet and ships as before. `CHANGE_MIN_CLI` is set to it. | stage 2 live | the previous CLI release |
-| 4. Minting | `change_minting` on. | every device that ran a flow in the last 14 days reports `CHANGE_MIN_CLI` or newer, and Union's own flow files ask again when a Ship does not cover the commit | `change_minting` off: no record is made, and the ones already made finish by the rules |
+| 4. Minting | `change_minting` on, a repository at a time: codecast's own first. | every device that ran a flow on that repository in the last 14 days reports `CHANGE_MIN_CLI` or newer, and Union's own flow files ask again when a Ship does not cover the commit | `change_minting` off: no record is made, and the ones already made finish by the rules |
 | 5. Enforcement | `change_enforce` on: Land refuses a head no review covers. Then the switch is deleted. | a week in which every `would refuse` line was right | `change_enforce` off |
 
 - A machine left behind at stage 4 ships as before, with no `chg-N`. If its branch
@@ -951,6 +967,7 @@ Each stage starts when its entry holds and can be undone by the means named.
 
 Platform staff turn a switch with `cast change switch minting on` (or `enforce`,
 or `off`), which holds for every team from the next start on, with no deploy.
+`--repo owner/name` records changes in that repository alone.
 
 ## CH16. Names
 
@@ -1028,7 +1045,8 @@ the author session), `user_id`, `kind`
 | `notifications` | `entity_type` accepts `"change"`, with the short id as `entity_id` | |
 
 **Switches** (`system_config` keys, `"on"` or `"off"`, off when absent):
-`change_minting` and `change_enforce` (CH15). The CLI floor is
+`change_minting`, which may name repositories instead (`owner/name,owner/name`),
+and `change_enforce` (CH15). The CLI floor is
 `CHANGE_MIN_CLI` in `packages/shared/contracts/codeChange.ts`: the first release
 that knows changes, 1.1.857.
 

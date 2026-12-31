@@ -145,3 +145,42 @@ test("a kept page sits in a document of ours with the served address as base, an
   const page = new JSDOM(frame.getAttribute("srcdoc")!).window.document;
   expect([page.baseURI, page.title, page.documentElement.lang, page.body.className, page.compatMode]).toEqual([src, "T", "en", "b", "CSS1Compat"]);
 });
+
+test("a kept page's Google Fonts never hold back its first paint; its other styles still do", () => {
+  const google = "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap";
+  const doc = keptDocument(`<!doctype html><html><head><style>@import url("${google}");@import url(https://x.test/a.css);b{color:red}</style><link href="${google}" rel="stylesheet"><link rel="stylesheet" href="b.css"><link rel="preconnect" href="https://fonts.googleapis.com"></head><body><p>@import url("${google}");</p></body></html>`, "https://a.codecast.sh/cli/a/x?r=v1");
+  const page = new JSDOM(new JSDOM(doc).window.document.querySelector("iframe")!.getAttribute("srcdoc")!).window.document;
+  const sheets = [...page.querySelectorAll<HTMLLinkElement>("link[rel=stylesheet]")].map((l) => [l.getAttribute("href"), l.media]);
+  expect(sheets).toEqual([[google, "print"], [google, "print"], ["b.css", ""]]);
+  expect(page.querySelector("style")!.textContent).toBe("@import url(https://x.test/a.css);b{color:red}");
+  expect(page.querySelector("p")!.textContent).toContain("@import");
+  expect(page.querySelector("link[rel=preconnect]")!.hasAttribute("media")).toBe(false);
+});
+
+test("only the page's own markup is touched: scripts, attributes, comments, icon sheets and pages that ask for a face stay as they are", () => {
+  const google = "https://fonts.googleapis.com/css2?family=Inter&display=swap";
+  const drawn = (inside: string) => {
+    const doc = keptDocument(`<!doctype html><html><head></head><body>${inside}</body></html>`, "https://a.codecast.sh/cli/a/x?r=v1");
+    return new JSDOM(doc).window.document.querySelector("iframe")!.getAttribute("srcdoc")!;
+  };
+  for (const inside of [
+    `<script>w.document.write('<link rel="stylesheet" href="${google}">')</script>`,
+    `<script>w.document.write("<link rel='stylesheet' href='${google}'>")</script>`,
+    `<script>const css = '<style>@import url("${google}");</style>'</script>`,
+    `<iframe srcdoc="<link rel='stylesheet' href='${google}'><p>inner</p>"></iframe>`,
+    `<div data-html="<link rel='stylesheet' href='${google}'>">x</div>`,
+    `<!-- <link rel="stylesheet" href="${google}"> -->`,
+    `<textarea><link rel="stylesheet" href="${google}"></textarea>`,
+    `<link rel="stylesheet" href="https://fonts.googleapis.com/icon?family=Material+Icons">`,
+    `<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined">`,
+    `<link rel="stylesheet" href="${google}"><script>document.fonts.load("16px Inter").then(draw)</script>`,
+    `<meta http-equiv="Content-Security-Policy" content="script-src 'self'"><link rel="stylesheet" href="${google}">`,
+  ]) {
+    expect(drawn(inside)).toContain(`<body>${inside}</body>`);
+    expect(drawn(inside)).not.toContain('media="print"');
+  }
+  // One that waits for its fonts is told when the late sheets are in (checked in Chrome: jsdom has no document.fonts).
+  expect(drawn(`<link rel="stylesheet" href="${google}"><script>document.fonts.ready.then(draw)</script>`)).toMatch(/defineProperty\(F,"ready"[\s\S]*media="print"/);
+  // A quote inside an unquoted value or the text does not hide the link after it.
+  expect(drawn(`<p title=it's>it's</p><link rel="stylesheet" href="${google}">`)).toContain('media="print"');
+});

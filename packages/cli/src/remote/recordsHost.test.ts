@@ -636,11 +636,12 @@ describe("the daemon's login rounds", () => {
     writeHosts([awake, asleep]);
     const theirs = path.join(there, ".codecast", "provider-keys.json");
     let up = [awake, asleep], keys: string | null = KEYS;
-    const lines: string[] = [];
-    const r = new LoginRounds({ hosts: async () => up.map(toRemoteHost), readKeys: () => keys, keysGone: () => true, revive: async () => 0, log: (l) => lines.push(l) });
+    const lines: string[] = [], cleared: string[] = [];
+    const r = new LoginRounds({ hosts: async () => up.map(toRemoteHost), readKeys: () => keys, keysGone: () => true, revive: async () => 0, cleared: (h) => cleared.push(h.address), log: (l) => lines.push(l) });
     const tick = () => r.keys("tick", { onlyIfChanged: true });
     await tick();
     dialed();
+    expect(cleared).toEqual([]);
     for (const none of [null, "{}\n"]) {
       keys = none;
       up = [awake];
@@ -655,6 +656,7 @@ describe("the daemon's login rounds", () => {
       expect(lines.at(-1)).toBe(`[REMOTE-KEYS] pushed provider keys to ${to(asleep)} (tick, cleared)`);
       await tick();
       expect(dialed()).toEqual([]);
+      expect(cleared.splice(0)).toEqual([awake, asleep].map((h) => toRemoteHost(h).address));
       keys = KEYS;
       await tick();
       expect(dialed()).toEqual([to(awake), to(asleep)].sort());
@@ -685,12 +687,12 @@ describe("the daemon's login rounds", () => {
     expect(daemon.match(/new LoginRounds\(\{ hosts: (\w+),/)?.[1]).toBe("reachableTransferHosts");
     expect(body("pushCredentialToRemoteHosts")).toContain("loginRounds.claude(reason, opts)");
     expect(body("pushProviderKeysToRemoteHosts")).toContain("loginRounds.keys(reason, opts)");
-    // The agent logins: its hosts, grouped, each with the line on why it only gets renewals, then its copy.
+    // The agent logins: its hosts, grouped, each with the line on why it only gets renewals, then a last look at what goes, then its copy.
     const agents = body("pushAgentAuthToRemoteHosts");
     expect(agents.match(/\w*Hosts\(/g)).toEqual(["pushAgentAuthToRemoteHosts(", "reachableTransferHosts("]);
     expect(agents).toContain("of agentAuthPushGroups(reachable, remoteHome)");
     expect(agents).toContain("const hosts = planAgentAuthPush(members, hash, lastPushedAgentAuthHashByHost, opts);\n");
-    expect(agents).toMatch(/for \(const host of hosts\) \{\s+const key = agentAuthHostKey\(host\);\s+loginRounds\.renewalsOnly\(host\);\s+const sent = await bundleToSend\(host, bundle\);\s+const res = await copyAgentAuthToRemoteAsync\(host, sent\);/);
+    expect(agents).toMatch(/for \(const host of hosts\) \{\s+const key = agentAuthHostKey\(host\);\s+loginRounds\.renewalsOnly\(host\);\s+(?:\/\/[^\n]*\s+)?const reserved = await bundleToSend\(host, bundle\);\s+const sent = stillGoing\(reserved, loginWatch\.look\(\)\);\s+const res = await copyAgentAuthToRemoteAsync\(host, sent\);/);
     // No host is skipped before its copy: the one `continue` follows a failed one.
     expect(agents.match(/\bcontinue\b/g)).toHaveLength(1);
     expect(agents.indexOf("continue")).toBeGreaterThan(agents.indexOf("if (!res.pushed)"));

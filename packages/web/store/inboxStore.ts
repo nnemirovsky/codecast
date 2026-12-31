@@ -395,10 +395,12 @@ import { DEFAULT_SETTINGS_SECTION, type SettingsSectionId } from "../lib/setting
 import { activeWorkspaceKey } from "../lib/workspaceScope";
 import type { AgentChainSpec, AgentDefinitionSpec } from "@codecast/shared/contracts";
 import type { PendingComment } from "../lib/quoteFormat";
-import { isRecordedQuote, mirrorQuoteBatch, refileComments, type QuoteDraftWire } from "../lib/quoteDraftWire";
+import { isMirroredQuote, isRecordedQuote, mirrorQuoteBatch, type QuoteDraftWire } from "../lib/quoteDraftWire";
+import { withPlanRound, writeBody, type PlanReviewActions, type PlanReviewMark } from "../lib/planReviewNotes";
 import type { Comment as CommentRow } from "../lib/commentThread";
 import { pushInboxViewHistory, sameInboxView, type InboxViewSnapshot } from "../lib/inboxViewHistory";
 import { recordVisitInDraft, type RecentVisit } from "./recentVisitsList";
+import { DISK_WAIT_MS, lateDiskKeys, lateDiskList, takeLateDiskMarks, type DiskWait } from "./lateDisk";
 import { sessionFocusKind, type SessionFocusKind } from "../lib/inboxRouting";
 // Team chat lives in its own slice: four delta-synced collections plus the
 // optimistic writers over them. Spread into the config below, and its state
@@ -431,6 +433,7 @@ import { createLiveArtifactsSlice, type LiveArtifactsSliceActions } from "./live
 import { createMeetingBotsSlice, type MeetingBotsSliceActions } from "./meetingBotsSlice";
 import { createHuddleSlice, type HuddleClientUI, type HuddleSliceActions } from "./huddleSlice";
 import { createSessionOwnersSlice, type SessionOwnersSliceActions } from "./sessionOwnersSlice";
+import { createPlanReviewSlice } from "./planReviewSlice";
 import { workingSetRowOf } from "./workingSetRow";
 import { createSessionTagSlice, type SessionTagSliceActions } from "./sessionTagSlice";
 import { adoptDecisionDraft } from "./decisionAnswering";
@@ -1657,7 +1660,7 @@ export type DecisionHop = { role_id: string; recommendation?: number; note?: str
 // `agent_tab`: the recorded route (convex lib/answerRoute.ts).
 export type DecisionParty = { kind: "user" | "role" | "policy"; id: string; via?: string; agent_tab?: boolean };
 
-export type SessionDecisionItem = {
+export type SessionDecisionItem = PlanReviewMark & {
   _id: string;
   short_id?: string;
   conversation_id: string;
@@ -6519,7 +6522,7 @@ function dropGuestKnock(draft: any, guestId: string): void {
 // RegisteredCollectionSlots: every collection in CLIENT_SYNC_REGISTRY gets a
 // typed `Record<string, any>` slot here by registration alone; the explicit
 // fields below narrow the ones with a real row type.
-interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSliceActions, ProjectUpdatesSliceActions, RepoIconsSliceActions, ProjectRepoLinksSliceActions, VoiceSettingsSliceActions, VoiceSettingsSliceState, PhoneSettingsSliceActions, PhoneSettingsSliceState, ModelSettingsSliceActions, LineWorkflowSliceActions, LineSliceActions, PrioritiesSliceActions, CodeChangesSliceActions, TrialSliceActions, ExpectationsSliceActions, ClosedDocsSliceActions, OpsSliceActions, McpSliceActions, LiveArtifactsSliceActions, MeetingBotsSliceActions, HuddleSliceActions, AgentConnectionsSliceActions, SessionOwnersSliceActions, SessionTagSliceActions, ClaudeProfileSliceActions, AgentProfileSliceActions, ShareLinkSliceActions, ComposeSliceState, Omit<RegisteredCollectionSlots, keyof ChatSliceState | keyof OrgSliceState> {
+interface InboxStoreState extends ChatSliceState, OrgSliceState, PlanReviewActions, InitiativeSliceActions, ProjectUpdatesSliceActions, RepoIconsSliceActions, ProjectRepoLinksSliceActions, VoiceSettingsSliceActions, VoiceSettingsSliceState, PhoneSettingsSliceActions, PhoneSettingsSliceState, ModelSettingsSliceActions, LineWorkflowSliceActions, LineSliceActions, PrioritiesSliceActions, CodeChangesSliceActions, TrialSliceActions, ExpectationsSliceActions, ClosedDocsSliceActions, OpsSliceActions, McpSliceActions, LiveArtifactsSliceActions, MeetingBotsSliceActions, HuddleSliceActions, AgentConnectionsSliceActions, SessionOwnersSliceActions, SessionTagSliceActions, ClaudeProfileSliceActions, AgentProfileSliceActions, ShareLinkSliceActions, ComposeSliceState, Omit<RegisteredCollectionSlots, keyof ChatSliceState | keyof OrgSliceState> {
   sessions: Record<string, InboxSession>;
   pending: Record<string, PendingEntry>;
   currentSessionId: string | null;
@@ -6731,8 +6734,6 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSlice
   commitReviewComment: (conversationId: string, id: string, body: string) => void;
   /** `sent`: the item rides a message that stamps its record, so the record stays. */
   removeReviewComment: (conversationId: string, id: string, sent?: boolean) => void;
-  /** Re-file the comments of one message key under another, in one write: each keeps its id, so an editor open on one carries on. */
-  moveReviewComments: (conversationId: string, from: string, to: string) => void;
   applyReviewVerdict: (conversationId: string, item: PendingComment) => void;
   clearReviewVerdict: (conversationId: string, id: string) => void;
   /** `sent`: ids riding a message that stamps their records, which stay. */
@@ -7346,6 +7347,8 @@ interface InboxStoreState extends ChatSliceState, OrgSliceState, InitiativeSlice
   setDeviceReservation: (deviceId: string, purpose: string) => void;
   /** Settings > Machines' "Accept direct links" (peer-transport.md); the server home is devices.direct_links_off. */
   setDeviceDirectLinks: (deviceId: string, enabled: boolean) => void;
+  /** Remove a login that is gone from this computer from the machines now, or keep it there (Settings > Machines); `since` names the time it went. */
+  answerLeavingLogin: (deviceId: string, login: string, since: number, says: import("@codecast/shared/contracts").LoginAnswerSays) => void;
   setDeviceAppearance: (deviceId: string, change: { display_name?: string; icon?: string; icon_color?: string }, ownerUserId?: string) => void;
   /** Put one of the viewer's accounts in exactly these teams' pools (empty
    *  takes it back): Settings > Claude Accounts' pool pill. Server home is
@@ -10692,7 +10695,7 @@ const inboxStoreConfig = (set: any, get: any) => ({
   // Each one then hands what it touched to the quote record once the write
   // commits (mirrorQuoteBatch: nothing unless the person turned it on).
   addReviewComment: sync(function (this: Draft, conversationId: string, comment: PendingComment) {
-    (this.reviewComments[conversationId] ??= []).push(comment);
+    (this.reviewComments[conversationId] ??= []).push(withPlanRound(this, conversationId, comment));
     afterCommit(() => mirrorQuoteBatch(get(), conversationId, [comment.id]));
   }),
   // Set a comment's note (may be empty → stays a bare quote). This is what the
@@ -10700,7 +10703,7 @@ const inboxStoreConfig = (set: any, get: any) => ({
   commitReviewComment: sync(function (this: Draft, conversationId: string, id: string, body: string) {
     const c = this.reviewComments[conversationId]?.find((c) => c.id === id);
     if (!c || c.body === body) return;
-    c.body = body;
+    writeBody(conversationId, c, body);
     afterCommit(() => mirrorQuoteBatch(get(), conversationId, [id]));
   }),
   // A typed verdict on a block: lands on the block's existing quote when it
@@ -10725,7 +10728,7 @@ const inboxStoreConfig = (set: any, get: any) => ({
     const list = this.reviewComments[conversationId] ?? [];
     const removed = list.find((c) => c.id === id);
     if (!removed) return;
-    if (!sent && isRecordedQuote(conversationId, removed)) afterCommit(() => mirrorQuoteBatch(get(), conversationId, [], [id]));
+    if (!sent && isMirroredQuote(get(), conversationId, removed)) afterCommit(() => mirrorQuoteBatch(get(), conversationId, [], [id]));
     const next = list.filter((c) => c.id !== id);
     if (next.length) this.reviewComments[conversationId] = next;
     else delete this.reviewComments[conversationId];
@@ -10740,10 +10743,6 @@ const inboxStoreConfig = (set: any, get: any) => ({
       this.reviewActiveBlock = 0;
       this.reviewEditingId = null;
     }
-  }),
-  moveReviewComments: sync(function (this: Draft, conversationId: string, from: string, to: string) {
-    const ids = refileComments(this.reviewComments[conversationId], from, to);
-    if (ids.length) afterCommit(() => mirrorQuoteBatch(get(), conversationId, ids));
   }),
   clearReviewComments: sync(function (this: Draft, conversationId: string, sent?: string[]) {
     const list = this.reviewComments[conversationId];
@@ -10948,6 +10947,10 @@ const inboxStoreConfig = (set: any, get: any) => ({
   setDeviceDirectLinks: action(function (this: Draft, deviceId: string, enabled: boolean) {
     const row = this.machineRoster.find((d) => d.device_id === deviceId) as any;
     if (row) row.direct_links_off = enabled ? undefined : true;
+  }),
+  answerLeavingLogin: action(function (this: Draft, deviceId: string, login: string, since: number, says: import("@codecast/shared/contracts").LoginAnswerSays) {
+    const row = this.machineRoster.find((d) => d.device_id === deviceId) as any;
+    if (row) row.login_answers = [...(row.login_answers ?? []).filter((a: { login: string }) => a.login !== login), { login, since, says, at: Date.now() }];
   }),
   // Settings > Devices' name and icon paint the machine's row: the roster's
   // for the viewer's own machines, the agent box list's for a box they admin.
@@ -16837,6 +16840,7 @@ const inboxStoreConfig = (set: any, get: any) => ({
   ...createAgentConnectionsSlice(),
   // Session owners under the session_owners model (store/sessionOwnersSlice.ts).
   ...createSessionOwnersSlice(),
+  ...createPlanReviewSlice(get),
   ...createSessionTagSlice(),
   ...createClaudeProfileSlice(),
   ...createAgentProfileSlice(),
@@ -16937,7 +16941,9 @@ function answerDecisionDraft(draft: Draft, decisionId: string, answer: DecisionA
   const row = draft.sessionDecisions[decisionId];
   // Open (pending, or still with its readers, whose people the page lets answer: takesAnswerFrom), or an answer on
   // record a person is changing (answerOpenToChange): the new pick is one more message, naming the answer it replaces.
-  if (!row || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
+  // A plan review's card is answered by answerPlanReview alone (it names the round and carries the notes): a pick or words from any
+  // other screen would tell the agent "approved" with neither. Only a dismissal is the card's own.
+  if (!row || (row.plan_review && !("dismiss" in answer)) || (row.status !== "pending" && row.status !== "checking" && ("dismiss" in answer || !answerOpenToChange(row))) || (!("dismiss" in answer) && leavesFieldsOut(row, answer))) return;
   const replaced = row.status === "answered" ? decisionAnswerLabel(row, { answer_index: row.answer_index, answer_text: row.answer_text, answer_json: row.answer_json }) : undefined;
   // A typed answer still waiting for its pause must not write the draft back.
   cancelDraftWrite(decisionDraftKey(decisionId));
@@ -17493,7 +17499,7 @@ function writeHydrationCosts(costs: Record<string, number>): void {
 }
 
 // -- IndexedDB cache: wire patch-driven writes + hydrate on load --
-async function hydrateInboxCacheFromIDB(bindOutbox: boolean): Promise<boolean> {
+async function hydrateInboxCacheFromIDB(bindOutbox: boolean, wait: DiskWait): Promise<boolean> {
   if (!PERSISTENCE_AVAILABLE) return false;
   // A clear during this hydration (an account boundary) moves the epoch; from
   // then on every step here is a no-op and the store stays as the clear left it.
@@ -17528,12 +17534,14 @@ async function hydrateInboxCacheFromIDB(bindOutbox: boolean): Promise<boolean> {
   // store. The full critical set still loads below, after splash can hide.
   // Desktop IndexedDB has no sync read; loadPaintCacheSync returns null.
   const paintCached = loadPaintCacheSync();
+  // Settled as the disk answers: whether the app opened without it (lateDisk).
+  let late = false;
 
     const apply = (source: Record<string, any> | null, pick: string[]) => {
       if (!source || superseded()) return;
       const state = useInboxStore.getState();
       const updates: Record<string, any> = {};
-      for (const key of pick) {
+      for (const key of late ? lateDiskKeys(pick, state) : pick) {
         const val = source[key];
         if (val == null) continue;
         const cur = (state as any)[key];
@@ -17603,7 +17611,8 @@ async function hydrateInboxCacheFromIDB(bindOutbox: boolean): Promise<boolean> {
           updates[key] = merged;
           continue;
         }
-        const merge = hydrateMergeValue(key, val, cur);
+        const joined = late ? lateDiskList(key, val, cur) : null;
+        const merge = joined ? { apply: true, value: joined } : hydrateMergeValue(key, val, cur);
         if (merge.apply) updates[key] = merge.value;
       }
       if (updates.pendingMessages) updates.queuedMessages = queuedMessagesFromPending(updates.pendingMessages);
@@ -17630,6 +17639,8 @@ async function hydrateInboxCacheFromIDB(bindOutbox: boolean): Promise<boolean> {
 
     const cached = withoutSharedArrangement(await loadCache(HYDRATION_CRITICAL_READ_KEYS));
     if (superseded()) return false;
+    late = wait.early;
+    if (late && cached) wait.marks = cached.syncMeta ?? {};
 
     // Strip stale large fields from cached conversations (git_diff, git_diff_staged, available_skills)
     if (cached?.conversations && typeof cached.conversations === "object") {
@@ -17703,7 +17714,8 @@ async function hydrateInboxCacheFromIDB(bindOutbox: boolean): Promise<boolean> {
     if (ownId && !st.lastFocusedConversationId) {
       useInboxStore.setState({ lastFocusedConversationId: ownId });
     }
-    if (!st.currentSessionId) {
+    // A window that opened before its disk answered is in use by now: nothing takes its view.
+    if (!st.currentSessionId && !late) {
       // A fresh open onto the feed home goes to the new-session page
       // (DashboardLayout opens it) rather than back to the last conversation.
       // Decided from the address the window opened on: by now the tab shell
@@ -17825,10 +17837,21 @@ export function whenCacheHydrated(): Promise<void> {
 
 function bootPersistence(bindOutbox = true): void {
   if (PERSISTENCE_AVAILABLE) {
-    cacheHydration = hydrateInboxCacheFromIDB(bindOutbox).then(() => {}, (error) => {
+    const wait: DiskWait = { early: false };
+    const epoch = hydrationEpoch;
+    const timer = setTimeout(() => {
+      if (epoch !== hydrationEpoch || useInboxStore.getState().clientStateInitialized) return;
+      wait.early = true;
+      console.warn("[store] the disk cache has not answered; opening on live data");
+      useInboxStore.setState({ clientStateInitialized: true });
+    }, DISK_WAIT_MS);
+    cacheHydration = hydrateInboxCacheFromIDB(bindOutbox, wait).then(() => {}, (error) => {
       console.error("[store] IDB hydration failed; continuing with live-only state", error);
       setHydrating(false);
       useInboxStore.setState({ clientStateInitialized: true, draftsHydrated: true });
+    }).then(() => {
+      clearTimeout(timer);
+      if (epoch === hydrationEpoch) takeLateDiskMarks(wait, useInboxStore);
     });
   } else {
     useInboxStore.setState({ clientStateInitialized: true, draftsHydrated: true });

@@ -16153,7 +16153,7 @@ withMessageEventOptions(trigger.command("add"))
   .option("--device <name>", "Machine whose daemon runs this trigger (device id prefix, label or hostname, e.g. studio). Default: this machine. Runs wait while it is offline, and happen in that machine's copy of this folder unless --project-path names one")
   .option("--agent <type>", `Agent: ${Object.keys(LOCAL_AGENT_CLIENTS).join(", ")} (default: claude, or the --as definition's)`)
   .option("--account <name>", "Run on this saved Claude account (cast accounts ls), claude only. A machine that no longer has it fails the run on the trigger's log. A run never starts on another account")
-  .option("--profile <id>", "Run under this Claude provider profile, claude only. Same rule as --account: a profile the machine lacks fails the run")
+  .option("--profile <id>", "Run under this profile: a Claude provider profile for a claude run, an OpenCode profile (cast opencode profile list) for an opencode run. Same rule as --account: a profile the machine lacks fails the run. A codex run cannot take one yet")
   .option("--as <definition>", "Spawned runs launch as this agent definition (cast agent ls): model, effort, tools and prompt")
   .option("--model <model>", "Model for spawned runs (claude: fable, opus, sonnet, haiku; codex: a model id). Default: the agent's saved default. Ignored by runs that inject into a session.")
   .option("--max-runtime <duration>", "Max runtime (default: 10m)")
@@ -16396,7 +16396,7 @@ Examples:
           project_path: projectPath,
           agent_type: agentType,
           cc_account: options.account || undefined,
-          claude_profile: options.profile || undefined,
+          profile: options.profile || undefined, // which kind it is follows the agent the trigger runs
           model: options.model,
           agent_definition: options.as || undefined,
           // Bind the task to one machine: only that device's scheduler
@@ -16764,7 +16764,7 @@ withMessageEventOptions(trigger.command("update"))
   .option("--device <name>", "Move the trigger to another machine of yours (device id prefix, label or hostname): its daemon runs it from the next firing, in that machine's copy of the folder, with the same id and history")
   .option("--agent <type>", `Agent: ${Object.keys(LOCAL_AGENT_CLIENTS).join(", ")} (default: claude, or the --as definition's)`)
   .option("--account <name>", "Run on this saved Claude account (claude only); \"\" removes the pin. A run already started keeps the pin it began with")
-  .option("--profile <id>", "Run under this Claude provider profile (claude only); \"\" removes the pin. A run already started keeps the pin it began with")
+  .option("--profile <id>", "Run under this profile, of the agent the trigger runs after this edit (claude: a provider profile, opencode: an OpenCode profile); \"\" removes the pin. A run already started keeps the pin it began with")
   .option("--model <model>", "Model for spawned runs (claude: fable, opus, sonnet, haiku; codex: a model id); 'default' clears the pin")
   .option("--max-runtime <duration>", "Max runtime (e.g., 10m)")
   .option("--watch", "Keep a recurring precheck running under heavy load and alert the owner when more than three intervals overdue.")
@@ -16845,10 +16845,10 @@ withMessageEventOptions(trigger.command("update"))
     else if (options.mode !== undefined) body.mode = options.mode;
     if ((options.projectPath ?? options.project) !== undefined) body.project_path = options.projectPath ?? options.project;
     // The same check as `cast trigger add`, so an edit cannot save what an add would refuse.
-    const agentType = await (await import("./triggerAgentCli.js")).triggerAgentOrExit({ ...options, safe: body.mode === "propose" });
+    const agentType = await (await import("./triggerAgentCli.js")).triggerAgentOrExit({ ...options, safe: body.mode === "propose", update: true });
     if (options.agent !== undefined) body.agent_type = agentType ?? options.agent;
     if (options.account !== undefined) body.cc_account = options.account;
-    if (options.profile !== undefined) body.claude_profile = options.profile;
+    if (options.profile !== undefined) body.profile = options.profile; // which kind it is follows the agent the trigger runs
     if (options.model !== undefined) body.model = options.model;
     if (options.maxRuntime !== undefined) body.max_runtime_ms = parseDurationFlag("--max-runtime", options.maxRuntime);
     if (options.watch !== undefined) body.watch = options.watch;
@@ -20231,6 +20231,17 @@ plan.command("pointer").argument("<plan_id>", "Plan short ID").argument("<label>
   }).description("(alias for: plan comment --ref)");
 
 plan
+  .command("review")
+  .description("Put a plan file from one of this session's folders up for review, then end your turn: the answer (approved, or the notes with file:line, and any comment on the whole plan) wakes you. An approval carries the notes written with it. --check: is the file the approved text?")
+  .argument("<file>", "A file inside the session's folder")
+  .option("--check", "Exit 0 only when the file is exactly the text a person approved")
+  .option("--json", "Print the server's answer as JSON")
+  .action(async (file: string, options: { check?: boolean; json?: boolean }) => {
+    const { runPlanReview } = await import("./planReviewCommand.js");
+    process.exit(await runPlanReview({ post: cliPost, sessionId: detectCurrentSessionId(), cwd: getRealCwd(), say: (line) => console.log(line) }, file, options));
+  });
+
+plan
   .command("activate")
   .description("Activate a plan (draft -> active)")
   .argument("<plan_id>", "Plan short ID")
@@ -22532,22 +22543,30 @@ workflow
     // A run placed here from another machine (cast flow run --device, workflow/placedChange.ts): its change comes by
     // origin, and its worktree and change.json are made in this machine's checkout before the runner reads them.
     if (!resume && run.placed_change) {
-      const { preparePlacedChange, runNameHere } = await import("./workflow/placedChange.js");
-      const { lineRunDir } = await import("./workflow/runNames.js");
+      const { startPlacedChange } = await import("./workflow/placedChange.js");
       // Bounded like `cast flow run`'s: a worktree acquire that never returns stops with what it was doing (ct-112040).
       const { acquireWithin } = await import("./flowAcquire.js");
       const castRun = (args: string[], cwd: string) => acquireWithin(args, cwd);
       // Said before the work: a start that then goes silent moves to another machine, and this one hears it here.
-      const bound = await cliPost("/cli/workflow-runs/progress", { run_id: runId, runner_device: deviceId(), binds: true, current_node_id: "start" }).catch(() => null);
+      const bound = await cliPost("/cli/workflow-runs/progress", { run_id: runId, runner_device: deviceId(), binds: true, current_node_id: "start" }, { throwOnError: true }).catch(() => null);
       if (bound?.ended) { console.error(`Run ${runId}: ${bound.ended.reason}.`); process.exit(1); }
       try {
         const { runHandsVia } = await import("./lineTrialBranch.js");
         const hands = runHandsVia((route, body) => cliPost(route, body, { throwOnError: true }));
         // No task: this run is the task's live one. The checkout is the caller, so only run trees are ever released here.
         const { claimRunBranchVia } = await import("./workflow/runBranch.js");
-        run.placed_change.worktree = await runNameHere(projectPath, run.placed_change.worktree, run.placed_change.branch, castRun);
         const claim = (branch: string) => claimRunBranchVia(projectPath, run.placed_change.worktree, branch, { rewrites: false, cwd: projectPath }, (route, body) => cliPost(route, body));
-        const change = await preparePlacedChange(projectPath, lineRunDir(projectPath, run.placed_change.worktree), run.placed_change, castRun, runId, { ref: run.change_short_id ?? run.task_short_id ?? undefined, hands, claim });
+        const move = async (branch: string) => {
+          const moved = await cliPost("/cli/workflow-runs/move-branch", { run_id: runId, runner_device: deviceId(), branch }, { throwOnError: true });
+          if (!moved?.ok) throw new Error(moved?.error ?? "the server did not answer");
+          run.branch = branch;
+        };
+        const { reportingAlive } = await import("./workflow/launchAlive.js");
+        const change = await reportingAlive(
+          // Thrown, for reportingAlive to pass over: cliPost otherwise ends this process on an error answer.
+          () => cliPost("/cli/workflow-runs/preparing", { run_id: runId, runner_device: deviceId() }, { throwOnError: true }),
+          () => startPlacedChange(projectPath, run.placed_change, castRun, runId, { ref: run.change_short_id ?? run.task_short_id ?? undefined, hands, claim, move }),
+        );
         console.log(`On ${change.branch} at ${change.tip.slice(0, 10)}, fetched from origin into worktree ${change.worktree}`);
       } catch (err) {
         const why = err instanceof Error ? err.message : String(err);

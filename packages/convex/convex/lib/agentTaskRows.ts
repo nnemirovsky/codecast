@@ -7,6 +7,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { internal } from "../_generated/api";
 import { armedTriggerKindFor, liveTasksOf, type ArmedTriggerKind } from "../dormancy";
 import { runParentOf, triggerPrecheckErrored } from "@codecast/shared/contracts";
+import { TRIGGER_PROFILE_FIELDS } from "@codecast/shared/contracts/triggerAgent";
 import { hostedHomeStamp } from "../assistant/routines";
 import { makePermanent } from "./accessKeys";
 import { withTriggerWakeBatch } from "./parkedWake";
@@ -54,6 +55,24 @@ export async function followArmedTrigger(ctx: TaskCtx, conversationId: Id<"conve
   await ctx.db.patch(conversationId, { armed_trigger_kind: after });
 }
 
+// How long word of a departure stays readable: past any window still open on an old cursor.
+const DEPARTURE_KEPT_MS = 30 * 24 * 3_600_000;
+
+/** Leave word that a trigger is no longer this account's, for its windows that watch only changes (triggerFeed.webListChanged). */
+async function noteDeparture(ctx: TaskCtx, userId: Id<"users">, taskId: Id<"agent_tasks">): Promise<void> {
+  await ctx.db.insert("agent_task_departures", { user_id: userId, task_id: taskId, departed_at: Date.now() });
+}
+
+/** Delete a trigger's row. Its history and its home's armed marker are the
+ *  caller's. Old departures go here and not where one is noted: a hand-over
+ *  is a plain edit, and an edit deletes nothing (deleteActions.guard). */
+export async function deleteTaskRow(ctx: TaskCtx, task: Doc<"agent_tasks">): Promise<void> {
+  await ctx.db.delete(task._id);
+  await noteDeparture(ctx, task.user_id, task._id);
+  const old = await ctx.db.query("agent_task_departures").withIndex("by_user_departed", (q: any) => q.eq("user_id", task.user_id).lt("departed_at", Date.now() - DEPARTURE_KEPT_MS)).take(20);
+  for (const d of old) await ctx.db.delete(d._id);
+}
+
 // Patch a trigger and keep its home's armed_trigger_kind in step, and its new
 // home's when the patch moves it.
 export async function patchTask(ctx: TaskCtx, task: Doc<"agent_tasks">, patch: Record<string, any>, refreshHomes?: Set<Id<"conversations">>) {
@@ -77,7 +96,7 @@ export async function patchTask(ctx: TaskCtx, task: Doc<"agent_tasks">, patch: R
   const newHome = moved.originating_conversation_id;
   const after = armedTriggerKindFor([moved]);
   const ends = triggerSpent(moved.status) && !triggerSpent(stored.status);
-  await ctx.db.patch(task._id, patch);
+  await ctx.db.patch(task._id, { ...patch, touched_at: Date.now() });
   if (refreshHomes) {
     if (home) refreshHomes.add(home);
     if (newHome) refreshHomes.add(newHome);
@@ -89,6 +108,7 @@ export async function patchTask(ctx: TaskCtx, task: Doc<"agent_tasks">, patch: R
     if (home) await followArmedTrigger(ctx, home, before, "none");
     if (newHome) await followArmedTrigger(ctx, newHome, "none", after);
   }
+  if (patch.user_id && String(patch.user_id) !== String(stored.user_id)) await noteDeparture(ctx, stored.user_id, task._id);
   // A run session the schedule now names as its last: the schedule's link must never dangle (a temporary session is made permanent).
   if (patch.last_run_conversation_id) await makePermanent(ctx, patch.last_run_conversation_id, triggerSpent(next.status) ? "task" : "schedule");
   await followShepherdTrigger(ctx, task, next.status);
@@ -242,9 +262,17 @@ export function beganWithThisRun(
  *  a revived pane, limit recovery. `cc_pin_fixed` tells the account rules (resumePinFor, the switch and the model
  *  room moves) that this pin is a choice about who pays and is never moved to an account with room. */
 export function runPinsOf(
-  task: Pick<Doc<"agent_tasks">, "cc_account" | "claude_profile" | "originating_conversation_id">,
-  conv: Pick<Doc<"conversations">, "cc_account" | "claude_profile" | "cc_pin_fixed" | "cc_account_auto">,
+  task: Pick<Doc<"agent_tasks">, "cc_account" | "claude_profile" | "codex_profile" | "opencode_profile" | "originating_conversation_id">,
+  conv: Pick<Doc<"conversations">, "cc_account" | "claude_profile" | "codex_profile" | "opencode_profile" | "cc_pin_fixed" | "cc_account_auto">,
 ): Record<string, unknown> {
+  // A Codex or OpenCode run is no Claude account's: its profile goes on the row unless the row already has one, which
+  // is the one the run launched under and keeps whatever a later edit of the trigger says. cc_pin_fixed is false: no
+  // Claude account rule holds the run, and a reader who is not the trigger's owner is told no profile name (pinKeptFrom).
+  if (!task.originating_conversation_id && !task.claude_profile && !task.cc_account) {
+    const pinned = (["codex_profile", "opencode_profile"] as const).filter((f) => task[f]);
+    if (!pinned.length || conv.cc_pin_fixed !== undefined) return {};
+    return { ...Object.fromEntries(pinned.filter((f) => !conv[f]).map((f) => [f, task[f]])), cc_pin_fixed: false };
+  }
   // The pin a run started with is the pin it keeps: a later edit of the trigger, or taking its pin away, changes the
   // next run and leaves this one on what it was launched under.
   if (conv.cc_pin_fixed !== undefined || task.originating_conversation_id || (!task.cc_account && !task.claude_profile)) return {};
@@ -260,7 +288,7 @@ export function runPinsOf(
  *  agent, account, profile or definition drops the parked session (the patch says so, in every path that edits them), and
  *  a claim whose trigger moved some other way (the definition's own client) drops it in parkedRunKept. */
 export function parkedRunDroppedBy(task: Pick<Doc<"agent_tasks">, "parked_run_session_uuid" | "agent_type">, patch: Record<string, unknown>, changed: readonly string[]): { parked_run_session_uuid?: undefined } {
-  const moved = changed.some((k) => (k === "agent_type" ? ((patch.agent_type as string | undefined) ?? "claude") !== (task.agent_type ?? "claude") : ["cc_account", "claude_profile", "agent_definition"].includes(k)));
+  const moved = changed.some((k) => (k === "agent_type" ? ((patch.agent_type as string | undefined) ?? "claude") !== (task.agent_type ?? "claude") : ["cc_account", ...TRIGGER_PROFILE_FIELDS, "agent_definition"].includes(k)));
   return task.parked_run_session_uuid && moved ? { parked_run_session_uuid: undefined } : {};
 }
 

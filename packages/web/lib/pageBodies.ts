@@ -9,6 +9,7 @@
 // same away from their address (PAGE_KEEPS_META); any other is remembered as
 // an empty body, and framed where it is served.
 
+import { mendDecisionKit } from "../../shared/render/pageTheme";
 import { PAGE_KEEPS_META } from "../../shared/contracts/pageEdge";
 import { forgetConfirmed, isPageConfirmed, keepableVersion, whenPagesClose } from "./pageConfirmed";
 import { canvasPageUrl, pageFrameSrc } from "./publishedPageUrls";
@@ -30,6 +31,44 @@ const attr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
  *  codecast itself. A frame around it can only narrow this. */
 export const KEPT_PAGE_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads allow-pointer-lock";
 
+// One piece of a page's markup at a time: a comment, an element whose content is text (a script, a style), or a tag
+// with its quoted attributes. What a script string or an attribute holds is never taken for the page's own markup.
+const ATTRS = `(?:[^>=]|=(?!\\s*["'])|=\\s*"[^"]*"|=\\s*'[^']*')*`;
+const MARKUP = new RegExp(`<!--[\\s\\S]*?(?:-->|$)|<(script|style|textarea|title|noscript|iframe|xmp|noembed|noframes)\\b${ATTRS}>[\\s\\S]*?(?:</\\1\\s*>|$)|<[a-z]${ATTRS}>`, "gi");
+// Text faces only: an icon sheet also holds the class that turns a name into its icon.
+const FONTS = `https://fonts\\.googleapis\\.com/(?!icon)(?![^"')\\s>]*Material)`;
+const FONT_IMPORT = new RegExp(`@import\\s+(?:url\\(\\s*)?(["']?)(${FONTS}[^"')\\s]+)\\1\\s*\\)?\\s*;`, "gi");
+const FONT_LINK = new RegExp(`^<link\\b(?=[^>]*\\bstylesheet\\b)(?=[^>]*${FONTS})(?![^>]*\\b(?:media|onload)\\s*=)`, "i");
+// Applied once it is here: a print sheet never holds back the first paint.
+const LATER = `media="print" onload="this.media='all'"`;
+// document.fonts.ready also waits for the late sheets, so a page that measures or draws text by it still has its faces.
+const FONTS_READY = `<script>(function(){var F=document.fonts,P=window.FontFaceSet&&Object.getOwnPropertyDescriptor(FontFaceSet.prototype,"ready");if(!F||!P)return;var late=new Promise(function(ok){document.addEventListener("DOMContentLoaded",function(){Promise.all([].map.call(document.querySelectorAll('link[media="print"][href^="https://fonts.googleapis.com/"]'),function(l){return new Promise(function(d){l.addEventListener("load",d);l.addEventListener("error",d)})})).then(ok)})}).then(function(){document.body&&document.body.offsetWidth;return P.get.call(F)});Object.defineProperty(F,"ready",{configurable:true,get:function(){return late}})})()</script>`;
+// A page that asks for a face by name, or whose own policy may forbid the handler above, keeps its sheets as they are.
+const FONTS_STAY = /document\.fonts\.(?:load|check)|content-security-policy/i;
+
+/** A page's Google Fonts, loaded behind its first paint: the browser draws nothing until a stylesheet answers, which
+ *  is the one wait left in a page read from disk. */
+function fontsLater(body: string): { page: string; links: string } {
+  if (FONTS_STAY.test(body)) return { page: body, links: "" };
+  const sheets = new Set<string>();
+  const page = body.replace(MARKUP, (piece: string, element?: string) => {
+    if (element?.toLowerCase() === "style") {
+      return piece.replace(FONT_IMPORT, (_all, _quote, url: string) => {
+        sheets.add(url);
+        return "";
+      });
+    }
+    return element ? piece : piece.replace(FONT_LINK, `<link ${LATER}`);
+  });
+  if (page === body) return { page, links: "" };
+  return { page, links: FONTS_READY + [...sheets].map((url) => `<link rel="stylesheet" href="${attr(url)}" ${LATER}>`).join("") };
+}
+
+/** A kept page says this once its content is in place. Not every page reports a height, and its load event also
+ *  waits for the fonts. */
+export const PAGE_DRAWN_MESSAGE = "codecast:drawn";
+const DRAWN = `<script>addEventListener("DOMContentLoaded",function(){parent.postMessage({type:"${PAGE_DRAWN_MESSAGE}"},"*")})</script>`;
+
 // Ours, around the page: passes messages between it and the app, each only to the other.
 const RELAY = `addEventListener("message",function(e){var f=document.querySelector("iframe");if(!f)return;if(e.source===f.contentWindow)parent.postMessage(e.data,"*");else if(e.source===parent)f.contentWindow.postMessage(e.data,"*");});`;
 
@@ -43,7 +82,8 @@ export function keptDocument(body: string, src: string): string {
   const head = `<meta name="referrer" content="no-referrer"><base data-codecast-kept href="${attr(src)}">`;
   // First in the document, where no markup of the page's can swallow it; the parser opens the head for it.
   const doctype = /^(?:\s|<!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(body)?.[0] ?? "";
-  const page = doctype + head + body.slice(doctype.length);
+  const { page: rest, links } = fontsLater(mendDecisionKit(body.slice(doctype.length)));
+  const page = doctype + head + DRAWN + links + rest;
   return `<!doctype html><html><head><meta charset="utf-8">${head}<style>html,body{margin:0;height:100%;overflow:hidden;background:transparent}iframe{display:block;border:0;width:100%;height:100%}</style></head><body><script>${RELAY}</script><iframe sandbox="${KEPT_PAGE_SANDBOX}" referrerpolicy="no-referrer" srcdoc="${attr(page)}"></iframe></body></html>`;
 }
 

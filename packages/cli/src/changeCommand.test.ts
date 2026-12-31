@@ -27,7 +27,8 @@ async function change(args: string[], answer: (route: string, body: any) => any 
   const sent: Array<[string, any]> = [];
   const flow = {
     cliPost: async (route: string, body: any) => { sent.push([route.replace("/cli/", ""), body]); return answer(route, body); },
-    callingSession: () => "jx7mine", realCwd: () => "/", readWorkspace: async () => ({ kind: "team", teamId: "dir" }),
+    callingSession: () => "jx7mine", realCwd: () => "/", readWorkspace: async (team?: string) => ({ kind: "team", teamId: team ?? "active" }),
+    directoryWorkspace: async () => ({ ws: { kind: "team", teamId: "dir" }, ownsDefault: true, personal: false }),
   };
   const program = new Command("cast").exitOverride();
   registerChangeCommand(program, { flow } as any);
@@ -85,10 +86,11 @@ describe("one change in full", () => {
 });
 
 describe("the verbs", () => {
-  test("ls reads the workspace's open changes, or everything of one task", async () => {
+  test("ls reads this directory's workspace, never the team last picked in the app, or everything of one task", async () => {
     const mine = await change(["ls", "--mine", "--repo", "o/r"], () => []);
     expect(mine.sent).toEqual([["code-changes/list", { team_id: "dir", repository: "o/r", mine: true, open: true, limit: 30 }]]);
     expect(said).toEqual(["No open changes. Landed and closed ones: cast change ls --all"]);
+    expect((await change(["ls", "--team", "other"], () => [])).sent[0]![1]).toMatchObject({ team_id: "other" });
     expect((await change(["ls", "--task", "ct-9"], () => [])).sent[0]![1]).toEqual({ task: "ct-9", limit: 30 });
   });
 
@@ -135,6 +137,8 @@ describe("the verbs", () => {
   test("switch asks for one of the two by name, on or off", async () => {
     expect((await change(["switch", "minting", "on"], () => ({ which: "minting", on: true }))).sent).toEqual([["code-changes/switch", { which: "minting", on: true }]]);
     expect(said).toEqual(["ok minting is on"]);
+    expect((await change(["switch", "minting", "on", "--repo", "a/b", "--repo", "c/d"], () => ({ which: "minting", on: true, repositories: ["a/b", "c/d"] }))).sent[0]![1]).toEqual({ which: "minting", on: true, repositories: ["a/b", "c/d"] });
+    expect(said.at(-1)).toBe("ok minting is on for a/b, c/d");
     const none = await change(["switch", "minting", "maybe"]);
     expect([none.code, none.sent]).toEqual([1, []]);
   });
