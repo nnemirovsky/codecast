@@ -334,6 +334,7 @@ import type * as lib_activityDaily from "../lib/activityDaily.js";
 import type * as lib_activityPunchcard from "../lib/activityPunchcard.js";
 import type * as lib_actor from "../lib/actor.js";
 import type * as lib_adoptionRelease from "../lib/adoptionRelease.js";
+import type * as lib_agentBackend from "../lib/agentBackend.js";
 import type * as lib_agentOwnerWaits from "../lib/agentOwnerWaits.js";
 import type * as lib_agentPriority from "../lib/agentPriority.js";
 import type * as lib_agentTaskPins from "../lib/agentTaskPins.js";
@@ -1857,6 +1858,7 @@ declare const fullApi: ApiFromModules<{
   "lib/activityPunchcard": typeof lib_activityPunchcard;
   "lib/actor": typeof lib_actor;
   "lib/adoptionRelease": typeof lib_adoptionRelease;
+  "lib/agentBackend": typeof lib_agentBackend;
   "lib/agentOwnerWaits": typeof lib_agentOwnerWaits;
   "lib/agentPriority": typeof lib_agentPriority;
   "lib/agentTaskPins": typeof lib_agentTaskPins;

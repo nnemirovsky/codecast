@@ -1,3 +1,4 @@
+import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { asAgentBackends, noTerminalAgents } from "@codecast/shared/contracts";
@@ -21,3 +22,6 @@ export async function saveAgentBackend(ctx: MutationCtx, args: { agent: string; 
   await ctx.db.patch(userId, { agent_backends: { ...asAgentBackends(user?.agent_backends), [agent]: backend } as Record<string, "sdk" | "tmux"> });
   return { agent, backend };
 }
+
+/** What the daemon's heartbeat tells it about where new sessions start: Claude's own value, and every other agent's by id. */
+export const backendSettings = (user: Doc<"users"> | null) => ({ claude_backend: user?.claude_backend ?? null, agent_backends: asAgentBackends(user?.agent_backends) });

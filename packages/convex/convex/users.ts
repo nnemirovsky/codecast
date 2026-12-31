@@ -21,11 +21,11 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { getAllDeviceRoots, getDeviceLocalRoots } from "./lib/deviceRoots";
 import { enqueueStartSession, ownDevice } from "./lib/startQueue";
-import { saveAgentBackend } from "./lib/agentBackend";
+import { backendSettings, saveAgentBackend } from "./lib/agentBackend";
 import { DEVICE_ONLINE_MS } from "./deviceRouting";
 import { reissueStrandedCloudSpawns } from "./cloudPlacement";
 import { reissueWaitingMigrations, settleLateResume } from "./lib/migrationReissue";
-import { AGENT_MODEL_CONFIG, asAgentBackends, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
+import { AGENT_MODEL_CONFIG, fromConvexAgentType, LOCAL_AGENT_CLIENTS, isPinnableAgentId, pinnableAgentIds, findModelOption, CLOUD_SESSION_SOURCES, cloudSessionSyncSettings } from "@codecast/shared/contracts";
 import { applyModelPreferenceOp, validateClientModelPreference, validateModelPreferenceOp } from "@codecast/shared/contracts/modelPreferences";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { githubGrantedScopes } from "@codecast/shared/contracts/githubScopes";
@@ -741,10 +741,8 @@ export const daemonHeartbeat = mutation({
       // The global floor raised by the user's teams' floors (systemConfig.effectiveMinCliVersion).
       min_cli_version: highestFloor([minVersionConfig?.value, ...teams.map((t) => t?.min_cli_version)]) ?? undefined,
       agent_permission_modes: user?.agent_permission_modes ?? undefined,
-      // The backend new Claude sessions start on; null = the shipped default.
-      claude_backend: user?.claude_backend ?? null,
-      // The backend each other agent's new sessions start on, by agent id.
-      agent_backends: asAgentBackends(user?.agent_backends),
+      // The backend new sessions start on: Claude's (null = the shipped default) and, by agent id, each other agent's.
+      ...backendSettings(user),
       agent_default_params: user?.agent_default_params ?? undefined,
       // The user's codecast default model per client. The daemon mirrors the
       // claude one into ~/.claude/settings.json every beat, so the file (and
@@ -4007,7 +4005,6 @@ export const setClaudeBackend = mutation({
   },
 });
 
-// Settings → Agents "Sessions run in": one row per agent that can run without a terminal (lib/agentBackend.ts).
 export const setAgentBackend = mutation({
   args: { agent: v.string(), backend: v.union(v.literal("sdk"), v.literal("tmux")), api_token: v.optional(v.string()) },
   handler: async (ctx, args) => await saveAgentBackend(ctx, args),
