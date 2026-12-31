@@ -61,6 +61,8 @@ export interface FakeServe {
   failActive: number;
   /** While set, `GET /api/session/active` computes its answer at once and sends it only when this settles: a slow look. */
   holdActive: Promise<void> | null;
+  /** While set, `GET /api/session/:id/form` takes its answer at once and sends it only when this settles: a look that is slow after it asked about requests. */
+  holdForms: Promise<void> | null;
   /** The next reply to a form is refused with this message (the server's own validation: a count, a range, a pattern). */
   rejectFormReply: string | null;
   /** True: a prompt is taken but no run starts for it (a server slow to start one, or one that never does). */
@@ -91,7 +93,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
     port: 0, url: "", password: opts.password, pid: opts.pid ?? process.pid,
     stop: () => { state.dropStreams(); server.stop(true); },
     requests: [], sessions: new Map(), messages: [], permissions: new Map(), replies: [], running: new Set(),
-    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null,
+    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, holdForms: null,
     askForm(sessionID, f) {
       const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, ...(f.metadata ? { metadata: f.metadata } : {}) };
       state.forms.set(form.id, form);
@@ -209,7 +211,11 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         state.environmentUploads.push({ sessionID: sid, variables: { ...body.variables } });
         return new Response(null, { status: 204 });
       }
-      if (rest === "form" && method === "GET") return json({ data: [...state.forms.values()].filter((x) => x.sessionID === sid) });
+      if (rest === "form" && method === "GET") {
+        const answer = json({ data: [...state.forms.values()].filter((x) => x.sessionID === sid) });
+        if (state.holdForms) await state.holdForms;
+        return answer;
+      }
       const formRoute = /^form\/([^/]+)(\/reply)?$/.exec(rest);
       if (formRoute) {
         const form = state.forms.get(formRoute[1]);

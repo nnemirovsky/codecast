@@ -27,9 +27,11 @@ async function mount(user: Record<string, unknown>) {
   await React.act(async () => root.render(<SessionBackendSection rows={noTerminalRows(user)} />));
   const pressed = (agent: string) => [...w.document.querySelectorAll(`[data-backend-setting="${agent}"] button`)].find((b: any) => b.getAttribute("aria-pressed") === "true")?.textContent ?? null;
   const press = (agent: string, text: string) => React.act(async () => ([...w.document.querySelectorAll(`[data-backend-setting="${agent}"] button`)].find((b: any) => b.textContent.startsWith(text)) as HTMLElement).click());
+  const text = (agent: string) => w.document.querySelector(`[data-backend-setting="${agent}"]`)?.textContent ?? "";
+  const section = () => w.document.body.textContent ?? "";
   const rows = () => [...w.document.querySelectorAll("[data-backend-setting]")].map((el: any) => el.getAttribute("data-backend-setting"));
   const done = async () => { await React.act(async () => root.unmount()); restore(); };
-  return { pressed, press, rows, calls, done };
+  return { pressed, press, rows, text, section, calls, done };
 }
 
 test("keeps what a person already set for Claude, and shows OpenCode as a terminal until they choose", async () => {
@@ -54,5 +56,14 @@ test("a press writes that agent's value and nobody else's", async () => {
   try {
     await m.press("opencode", "No terminal");
     assert.deepEqual(m.calls, [["opencode", "sdk"]]);
+  } finally { await m.done(); }
+});
+
+test("only Claude's row says a running session switches from its menu: OpenCode's cannot yet", async () => {
+  const m = await mount({});
+  try {
+    assert.match(m.text("claude"), /A running session switches from its ⋮ menu/);
+    assert.doesNotMatch(m.text("opencode"), /switches/);
+    assert.doesNotMatch(m.section().replace(m.text("claude"), ""), /switches from its/);
   } finally { await m.done(); }
 });

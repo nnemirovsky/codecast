@@ -360,8 +360,9 @@ describe("the server going away", () => {
     const f = serve();
     const { session, events } = open(f);
     await session.ready;
+    await pollUntil(() => f.streams() === 1, "the stream");
     await session.sendMessage("m1", "go");
-    await pollUntil(() => session.status === "working", "working");
+    await pollUntil(() => (session as unknown as { running: boolean }).running, "the turn running, as the server's own event said");
     // The server answers its list of what is running with errors for a while, then recovers: still the same turn.
     const real = f.requests.length;
     f.failActive = 3;
@@ -528,6 +529,8 @@ describe("questions the server asks through forms", () => {
     await new Promise((r) => setTimeout(r, 400));
     expect(events.permissions).toEqual([]);
     expect(f.formCancels).toEqual([]);
+    // Not even asked after: "global" is no session, and no subagent of this one.
+    expect(f.requests.some((r) => r.path.startsWith("/api/session/global"))).toBe(false);
   });
 });
 
@@ -629,10 +632,12 @@ describe("what a look at the server is told, and when", () => {
     const { session, events } = open(f, [], { reconcileMs: 60_000 });
     await session.ready;
     await pollUntil(() => f.streams() === 1, "the stream");
+    await new Promise((r) => setTimeout(r, 300)); // the look the stream's opening made is over
     let release!: () => void;
     f.holdActive = new Promise<void>((r) => { release = r; });
+    const asked = f.requests.filter((r) => r.path === "/api/session/active").length;
     const look = session.reconcile();
-    await pollUntil(() => f.requests.some((r) => r.path === "/api/session/active"), "the look asking");
+    await pollUntil(() => f.requests.filter((r) => r.path === "/api/session/active").length === asked + 1, "the look asking");
     f.holdActive = null;
     // The look's answer says nothing is running. Then the turn starts, and the event arrives before the answer does.
     f.startTurn(SES);
@@ -648,16 +653,18 @@ describe("what a look at the server is told, and when", () => {
     const { session, events } = open(f, ["--auto"], { reconcileMs: 60_000 });
     await session.ready;
     await pollUntil(() => f.streams() === 1, "the stream");
+    await new Promise((r) => setTimeout(r, 300)); // the look the stream's opening made is over
+    // The look has already been told no request is waiting when its form list stalls.
     let release!: () => void;
-    f.holdActive = new Promise<void>((r) => { release = r; });
+    f.holdForms = new Promise<void>((r) => { release = r; });
+    const asked = f.requests.filter((r) => r.path === `/api/session/${SES}/form`).length;
     const look = session.reconcile();
-    await pollUntil(() => f.requests.some((r) => r.path === "/api/session/active"), "the look asking");
-    f.holdActive = null;
+    await pollUntil(() => f.requests.filter((r) => r.path === `/api/session/${SES}/form`).length === asked + 1, "the look at its forms");
+    f.holdForms = null;
     f.askPermission(SES, { action: "external_directory", resources: ["/etc"], metadata: { required: true } });
     await pollUntil(() => events.permissions.length === 1, "the card");
     release();
     await look;
-    // The look went on to list the requests after the hold: the card is there, and stays.
     expect(events.settled).toEqual([]);
     expect(session.pending).toHaveLength(1);
   });
@@ -746,8 +753,12 @@ describe("leaving the server comes before the host is told to go", () => {
     let asked = 0;
     const { session } = open(() => { asked++; return f; }, [], { leave: async () => { await new Promise((r) => setTimeout(r, 300)); }, reconcileMs: 20 });
     await session.ready;
+    // The connection was lost just before: anything that looks now would bring the server up again, and take a lease.
+    (session as unknown as { lose(): void }).lose();
     const stopping = session.stop();
     const during = asked;
+    // Anything that would reach the server while the session is leaving does not bring it up again, or take a lease on it.
+    await session.setModel("p/m").catch(() => {});
     await stopping;
     expect(asked).toBe(during);
   });
