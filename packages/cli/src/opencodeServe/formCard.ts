@@ -34,6 +34,10 @@ const KEEP_CLOSED = 300;
 /** What a closed card says when nothing said better. Each is in the daemon's list of results that are no person's answer (convex lib/askAnswer.ts), and short enough for the card's label. */
 export const CLOSED_NOBODY_WAITS = "The question is closed: nobody waits for it";
 export const CLOSED_SESSION_ENDED = "The question is closed: the session ended";
+export const CLOSED_ANSWER_LOST = "The question is closed: your answer was lost";
+export const CLOSED_NOT_ACCEPTED = "The question is closed: answer not accepted";
+/** What the person's own words are closed under: the prefix of every text above. */
+export const CLOSED_PREFIX = "The question is closed: ";
 
 export const formCardUuid = (formId: string): string => `opencode-form-${formId}`;
 
@@ -61,7 +65,7 @@ export class FormCards {
   private save(): void {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      atomicWriteFile(this.file, JSON.stringify({ open: this.ledger.open, closed: this.ledger.closed.slice(-KEEP_CLOSED), again: this.ledger.again }), { mode: 0o600 });
+      atomicWriteFile(this.file, JSON.stringify({ open: this.ledger.open, closed: this.ledger.closed, again: this.ledger.again }), { mode: 0o600 });
     } catch (err) {
       this.log(`[opencode-serve] could not write ${this.file}: ${(err as Error).message}`);
     }
@@ -93,8 +97,8 @@ export class FormCards {
           messageUuid: formCardUuid(callId),
           role: "assistant",
           content: "",
-          // The form's own time, so a card written again after a restart would be the same row at the same place.
-          timestamp: request.createdAt,
+          // A card written again is new now, and stands below what was said since. The first one has the form's own time.
+          timestamp: again ? Date.now() : request.createdAt,
           toolCalls: [{ id: callId, name: "AskUserQuestion", input: request.input }],
         }]);
       } catch (err) {
@@ -127,7 +131,7 @@ export class FormCards {
       }
       delete this.ledger.open[formId];
       delete this.ledger.again[formId];
-      this.ledger.closed.push(formId);
+      this.ledger.closed = [...this.ledger.closed, formId].slice(-KEEP_CLOSED);
       this.save();
     });
   }

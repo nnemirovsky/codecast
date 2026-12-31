@@ -13,7 +13,7 @@ import { until, fakeWorld } from "../claudeSdk/testing/harness.js";
 import { LateAnswerError } from "../lateAnswer.js";
 import { backends, makeBackend, worlds, useBackends } from "../test-helpers/sdkBackendWorld.js";
 import { OpencodeApi } from "./api.js";
-import { CLOSED_NOBODY_WAITS, CLOSED_SESSION_ENDED, FormCards, type CardLine } from "./formCard.js";
+import { CLOSED_ANSWER_LOST, CLOSED_NOBODY_WAITS, CLOSED_NOT_ACCEPTED, CLOSED_SESSION_ENDED, FormCards, type CardLine } from "./formCard.js";
 import { sentAs } from "./ledger.js";
 import { servePaths } from "./paths.js";
 import { ensureServer, releaseLease } from "./serverProcess.js";
@@ -205,21 +205,43 @@ describe("an answer that did not arrive", () => {
   const told = (errors: string[]) => ({ turnError: (_c: string, _s: string, e: { message: string }) => { errors.push(e.message); } });
   const PICKS = { keys: ["1", "Right", "1", "Right"] };
 
-  test("is not shown as given: the question stays open, the person is told, and answering again works", async () => {
+  test("is not shown as given: its card closes with what happened, a fresh card of its own opens, and an answer on that one is taken", async () => {
+    const errors: string[] = [];
+    const w = await world(wrote(), told(errors));
+    const { card, formId } = await open(w, "ask me [form]");
+    await w.set({ failFormReplies: 1 });
+    const before = Date.now();
+    expect(await w.backend.deliver("conv1", "a1", w.poll(formId, PICKS))).toBe("answered");
+    await until(() => errors.find((e) => e.includes("did not reach OpenCode")) ?? null, 30_000, "the person told");
+    const fresh = await until(() => cardsOf(w.post.lines)[1] ?? null, 30_000, "the fresh card");
+    const callId = fresh.toolCalls![0]!.id;
+    expect(callId).not.toBe(formId);
+    // The first card says no answer was given (not the picks), the form was not settled, and the fresh card is new now.
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: CLOSED_ANSWER_LOST }]);
+    expect(fresh.timestamp).toBeGreaterThanOrEqual(before);
+    expect(card.timestamp).toBeLessThan(before);
+    expect(await w.api.forms(w.sessionId)).toHaveLength(1);
+    expect((await w.told()).formReplies).toEqual([]);
+    // An answer to the second card is taken, and closes it with the picks.
+    expect(await w.backend.deliver("conv1", "a2", w.poll(callId, PICKS))).toBe("answered");
+    await until(() => resultsOf(w.post.lines).filter((r) => r.toolUseId === callId).length || null, 30_000, "the second card closed");
+    expect(resultsOf(w.post.lines).find((r) => r.toolUseId === callId)).toEqual({ toolUseId: callId, content: expect.stringContaining(`"Which runtime?"="Bun"`) });
+    const sent = (await w.told()).formReplies;
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.formID).toBe(formId);
+  }, T);
+
+  test("one the server does not accept, whose cancel then fails, closes its card with the reason and the form gets a fresh card", async () => {
     const errors: string[] = [];
     const w = await world(wrote(), told(errors));
     const { formId } = await open(w, "ask me [form]");
-    await w.set({ failFormReplies: 1 });
+    await w.set({ rejectFormReply: "too many", failFormCancels: 1 });
     expect(await w.backend.deliver("conv1", "a1", w.poll(formId, PICKS))).toBe("answered");
-    await until(() => errors.find((e) => e.includes("did not reach OpenCode")) ?? null, 30_000, "the person told");
-    expect(resultsOf(w.post.lines)).toEqual([]);
+    const fresh = await until(() => cardsOf(w.post.lines)[1] ?? null, 30_000, "the fresh card");
+    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: CLOSED_NOT_ACCEPTED }]);
+    expect(fresh.toolCalls![0]!.id).not.toBe(formId);
     expect(await w.api.forms(w.sessionId)).toHaveLength(1);
-    expect((await w.told()).formReplies).toEqual([]);
-    // Still on the card, and the same answer given again is taken.
-    expect(await w.backend.deliver("conv1", "a2", w.poll(formId, PICKS))).toBe("answered");
-    await until(() => resultsOf(w.post.lines).length || null, 30_000, "the card closed");
-    expect(resultsOf(w.post.lines)).toEqual([{ toolUseId: formId, content: expect.stringContaining(`"Which runtime?"="Bun"`) }]);
-    expect((await w.told()).formReplies).toHaveLength(1);
+    expect((await w.told()).formCancels).toEqual([]);
   }, T);
 
   test("one the server took whose own answer was lost is shown as given once the form is gone from its list", async () => {

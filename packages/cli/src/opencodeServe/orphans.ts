@@ -52,7 +52,10 @@ export async function settleOrphans(listed: { api: OpencodeApi; active: Set<stri
       return "wait";
     }
     if (now - since <= (opts.orphanMs ?? ORPHAN_WORK_MS)) return "wait";
-    opts.log?.(`[opencode-serve] ${paths.key}: ${works.length} run(s) worked ${Math.round((now - since) / 60_000)} min without a host: interrupted`);
+    const mins = Math.round((now - since) / 60_000);
+    opts.log?.(listed
+      ? `[opencode-serve] ${paths.key}: ${works.length} run(s) worked ${mins} min without a host: interrupted, and the server is stopped`
+      : `[opencode-serve] ${paths.key}: the server's runs could not be listed for ${mins} min and no host is left: nothing was interrupted, the server is stopped`);
   } else if (listed?.active.size) {
     opts.log?.(`[opencode-serve] ${paths.key}: ${listed.active.size} run(s) only waited on a person and no host is left: interrupted`);
   }

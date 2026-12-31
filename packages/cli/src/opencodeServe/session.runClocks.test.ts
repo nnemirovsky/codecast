@@ -139,4 +139,47 @@ describe("a session that could not be read just before a message was sent", () =
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ isError: false, subtype: "success" });
   });
+
+  /** A server whose session cannot be read just before the message is sent, and which does `during` while the message is being posted. */
+  const noBaseline = (during: () => void) => {
+    const armed = { failNext: false };
+    const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (armed.failNext && String(url).endsWith(`/api/session/${SES}`) && (init?.method ?? "GET") === "GET") { armed.failNext = false; throw new Error("no answer"); }
+      const r = await fetch(url, init);
+      if ((init?.method ?? "GET") === "POST" && String(url).endsWith("/prompt")) during();
+      return r;
+    }) as typeof fetch;
+    return { fetcher, armed };
+  };
+
+  test("a run the server does not list as active is not reported idle while it works", async () => {
+    const f = serve();
+    f.noTurn = true;
+    const flaky = noBaseline(() => {});
+    const { session, results } = open(f, { reconcileMs: 50, expectMs: 100, server: async () => ({ conn: { baseUrl: f.url, auth: basicAuth(PW), fetch: flaky.fetcher }, key: "machine" }) });
+    await session.ready;
+    flaky.armed.failNext = true;
+    await session.sendMessage("m1", "hello");
+    // The run begins after the post, no event says so, and the server does not list it as active: it is busy and has never been idle.
+    f.muted = true;
+    f.startTurn(SES);
+    f.running.delete(SES);
+    await wait(500); // several looks, and well past what is waited for a run to begin
+    expect(results).toEqual([]);
+    expect(session.status).toBe("working");
+  });
+
+  test("a run that began and ended before the post returned gives its result", async () => {
+    const f = serve();
+    f.noTurn = true;
+    f.muted = true;
+    const flaky = noBaseline(() => { f.startTurn(SES); f.endTurn(SES, "succeeded"); });
+    const { session, results } = open(f, { reconcileMs: 600_000, expectMs: 600_000, server: async () => ({ conn: { baseUrl: f.url, auth: basicAuth(PW), fetch: flaky.fetcher }, key: "machine" }) });
+    await session.ready;
+    flaky.armed.failNext = true;
+    await session.sendMessage("m1", "hello");
+    await session.reconcile();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ isError: false, subtype: "success" });
+  });
 });

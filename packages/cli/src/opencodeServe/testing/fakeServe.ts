@@ -67,8 +67,14 @@ export interface FakeServe {
   rejectFormReply: string | null;
   /** The next replies to a form are answered with a 503 and change nothing: an answer that did not arrive. */
   failFormReplies: number;
+  /** The next cancels of a form are answered with a 503 and change nothing. */
+  failFormCancels: number;
+  /** The next reads of a session's form list are answered with a 503: a server that cannot be asked whether a form stands. */
+  failFormList: number;
   /** The next replies to a form are taken (the form settles) and never answered: an answer that was taken and whose own answer was lost. */
   loseFormReplies: number;
+  /** While set, a reply to a form is looked at only once this settles, and a reply to a permission is answered only then (after its event went out): a reply on its way. */
+  holdReplies: Promise<void> | null;
   /** True: a prompt is taken but no run starts for it (a server slow to start one, or one that never does). */
   noTurn: boolean;
   /** While true no event reaches any stream: what a slow or dropped reader misses. */
@@ -108,7 +114,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
     port: 0, url: "", password: opts.password, pid: opts.pid ?? process.pid,
     stop: () => { state.dropStreams(); server.stop(true); },
     requests: [], sessions: new Map(), messages: [], permissions: new Map(), replies: [], running: new Set(),
-    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, failFormReplies: 0, loseFormReplies: 0, holdForms: null, holdSession: null,
+    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, failFormReplies: 0, loseFormReplies: 0, failFormCancels: 0, failFormList: 0, holdForms: null, holdReplies: null, holdSession: null,
     askForm(sessionID, f) {
       const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, metadata: f.metadata ?? { kind: "question" } };
       state.forms.set(form.id, form);
@@ -171,7 +177,9 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       if (p === "/test/state") return json({ formReplies: state.formReplies, formCancels: state.formCancels, replies: state.replies, prompts: state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/prompt")).length });
       // Not OpenCode's either: a test running the server in another process sets what it does (the in-process ones set the fields).
       if (p === "/test/set" && method === "POST") {
-        for (const k of ["muted", "failFormReplies", "loseFormReplies", "failActive"] as const) if (k in (body ?? {})) (state as unknown as Record<string, unknown>)[k] = body[k];
+        for (const k of ["muted", "failFormReplies", "loseFormReplies", "failActive", "failFormCancels", "failFormList", "rejectFormReply"] as const) if (k in (body ?? {})) (state as unknown as Record<string, unknown>)[k] = body[k];
+        // `holdRepliesMs`: a reply on its way for that long (a test in another process cannot hold a promise).
+        if (typeof body?.holdRepliesMs === "number") state.holdReplies = new Promise<void>((r) => setTimeout(r, body.holdRepliesMs));
         return json({});
       }
       if (p === "/api/command") return json({ location: { directory: "/" }, data: state.commands.map((name) => ({ name })) });
@@ -245,12 +253,14 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         return new Response(null, { status: 204 });
       }
       if (rest === "form" && method === "GET") {
+        if (state.failFormList > 0) { state.failFormList--; return err("ServiceUnavailable", 503); }
         const answer = json({ data: [...state.forms.values()].filter((x) => x.sessionID === sid) });
         if (state.holdForms) await state.holdForms;
         return answer;
       }
       const formRoute = /^form\/([^/]+)(\/reply)?$/.exec(rest);
       if (formRoute) {
+        if (formRoute[2] && method === "POST" && state.holdReplies) await state.holdReplies;
         const form = state.forms.get(formRoute[1]);
         if (!form || form.sessionID !== sid) return err("FormNotFoundError", 404, { formID: formRoute[1] });
         if (formRoute[2] && method === "POST") {
@@ -269,6 +279,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
           return new Response(null, { status: 204 });
         }
         if (!formRoute[2] && method === "DELETE") {
+          if (state.failFormCancels > 0) { state.failFormCancels--; return err("ServiceUnavailable", 503); }
           state.forms.delete(form.id);
           state.formCancels.push({ sessionID: sid, formID: form.id, message: u.searchParams.get("message") });
           state.publish("form.cancelled", { id: form.id, sessionID: sid });
@@ -283,6 +294,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         state.permissions.delete(reply[1]);
         state.replies.push({ sessionID: sid, requestID: reply[1], decision: body.decision });
         state.publish("permission.replied", { sessionID: sid, requestID: reply[1], reply: body.decision });
+        if (state.holdReplies) await state.holdReplies;
         return new Response(null, { status: 204 });
       }
       if ((rest === "model" || rest === "agent") && method === "POST") {

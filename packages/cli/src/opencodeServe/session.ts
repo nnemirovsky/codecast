@@ -16,54 +16,13 @@ import type { SdkActivity, SdkHostStatus, SdkImage, SdkInitInfo, SdkPermissionAn
 import type { ClaudeSdkSessionEvents } from "../claudeSdk/session.js";
 import type { SdkLaunchSpec } from "../claudeSdk/options.js";
 import { OpencodeApi, OpencodeApiError, OpencodeServerSlowError, OpencodeUnreachableError, type FormInfo, type PermissionRequest, type ServeConn, type SessionInfo } from "./api.js";
+import { CLOSED_ANSWER_LOST, CLOSED_NOT_ACCEPTED, CLOSED_PREFIX } from "./formCard.js";
 import { FORM_TOOL, planForm, type FormPlan } from "./forms.js";
 import { idTime, messageIdFor } from "./ledger.js";
 import { autoForMode, isRequired, parseModelKey, parseOpencodeArgs, permissionModeFor, unsupportedCommand } from "./selectors.js";
 
-/** The server did not say whether it took the message, and no other source does: the message was not sent again. */
-export class OpencodeSendUnknownError extends Error {
-  readonly unknown = true;
-  constructor(why: string) {
-    super(`unknown: it is not known whether OpenCode took the message (${why}); it is not sent again until that is known`);
-  }
-}
-
-/** A definite no: the message was not taken, and sending it again changes nothing. */
-export class OpencodeRefusedError extends Error {
-  readonly refused = true;
-  constructor(message: string) {
-    super(message);
-  }
-}
-
-export interface ServerAccess {
-  conn: ServeConn;
-  key: string;
-}
-
-export interface OpencodeSessionOptions {
-  log?: (line: string) => void;
-  /** Brings the profile's server up (or adopts it) and says how to reach it. Production: serverProcess.ensureServer. */
-  server: (o?: { look?: boolean }) => Promise<ServerAccess>;
-  /** The session leaves its server (production: releases the lease, which stops the server when it was the last). */
-  leave?: () => Promise<void>;
-  /** The OpenCode store, asked when the server cannot say: whether it holds this message. null = cannot be read. */
-  storeHas?: (sessionId: string, messageId: string) => Promise<boolean | null>;
-  /** The ledger's directory (tests). */
-  dir?: string;
-  /** Milliseconds between looks at what the event stream may have missed. */
-  reconcileMs?: number;
-  /** How long a send waits for the server's answer. */
-  sendTimeoutMs?: number;
-  /** The server's own commands, by name. Default: what the server lists for the session's folder. */
-  commands?: () => Promise<ReadonlySet<string>>;
-  /** The environment the session's shell commands run in: this session's, without the server's password. Uploaded before each message. */
-  environment?: () => Promise<Record<string, string>>;
-  /** How long a message the server took may go without any run starting before it is given up on. */
-  expectMs?: number;
-  /** How long a server that is alive and answers nothing but slowly is waited for, across looks, before it counts as lost. */
-  slowMs?: number;
-}
+export { OpencodeRefusedError, OpencodeSendUnknownError, type OpencodeSessionOptions, type ServerAccess } from "./sessionTypes.js";
+import { OpencodeRefusedError, OpencodeSendUnknownError, type OpencodeSessionOptions, type ServerAccess } from "./sessionTypes.js";
 
 interface Prompt {
   request: SdkPermissionRequest;
@@ -74,9 +33,17 @@ interface Prompt {
   form?: Extract<FormPlan, { kind: "ask" }>;
   /** What its card closes with once it is settled (the picks, the words): set only once the server took the answer. */
   said?: string;
-  /** What the answer on its way would close the card with. It counts as given only when the server says the form settled, or no longer lists it. */
-  sent?: string;
+  /**
+   * An answer of ours on its way: what it would close the card with, and the event it causes at the server. It counts as given
+   * only when the server says the form settled in that way (see `settled`), or no longer lists it.
+   */
+  inFlight?: { text: string; effect: Effect };
+  /** The answer's delivery failed and the server could not be asked whether the form stands: the next list read decides. */
+  unsure?: boolean;
 }
+
+/** What a server event or a look says happened to a prompt: a reply, a cancel, or only that it is gone. */
+type Effect = "replied" | "cancelled" | "gone";
 
 const formOf = (v: unknown): FormInfo | null => {
   const r = v as Partial<FormInfo> | null;
@@ -105,7 +72,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   private auto: boolean;
   private running = false;
   /** A message the server took, with no run seen for it yet: the session is working on it as far as anyone knows. */
-  private expecting: { since: number; busy: number | undefined } | null = null;
+  /** A message of ours was taken and no run is known yet: when a run counts as its (`since`), what the session ran last before it (`busy`), and when the wait began. */
+  private expecting: { since: number; busy: number | undefined; waitFrom: number } | null = null;
   /** When looks began to meet a server that is alive and slow, with no answer between; 0 when the last look was answered. */
   private slowSince = 0;
   /** Has a look read this session's lists of open questions from the server? Until then the host knows of none, and says so (a card is closed by a list that was read). */
@@ -311,7 +279,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
         break;
       case "permission.replied": {
         const id = typeof e.data.requestID === "string" ? e.data.requestID : undefined;
-        if (id) this.settled(id, "abort");
+        if (id) this.settled(id, "abort", "replied");
         break;
       }
       case "form.created": {
@@ -322,7 +290,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       case "form.replied":
       case "form.cancelled": {
         const id = typeof e.data.id === "string" ? e.data.id : undefined;
-        if (id) this.settled(id, e.type === "form.replied" ? "answer" : "abort");
+        if (id) this.settled(id, e.type === "form.replied" ? "answer" : "abort", e.type === "form.replied" ? "replied" : "cancelled");
         break;
       }
     }
@@ -406,7 +374,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       for (const f of forms.values()) if (!this.prompts.has(f.id) && !this.answering.has(f.id)) this.askedForm(f);
       for (const [id, p] of [...this.prompts]) {
         const still = p.form ? forms.has(id) : asking.has(id);
-        if (!still && !this.answering.has(id) && p.at <= started) this.settled(id, p.sent ? "answer" : "abort");
+        if (!still && !this.answering.has(id) && p.at <= started) this.settled(id, "abort", "gone");
+        else if (still && p.unsure && !this.answering.has(id)) this.renew(id, p, CLOSED_ANSWER_LOST);
       }
       // Only now, with what the lists hold asked about: a state that says the lists were read says what they held.
       if (!this._listed) {
@@ -433,11 +402,12 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       // A message was taken and nothing runs. If a run began after it, that run is over. If none did, the server may not have started
       // it yet: it is waited for, and given up on without a result once it is clear nothing will run.
       // A run began after the message if the session got busy again since it was sent (its own clock, not ours).
-      // With no baseline (the session could not be read before the send) only its idle time since then says a run came and went.
+      // With no baseline (the session could not be read before the send) a run that began or ended at or after the send is the message's.
       const before = this.expecting.busy;
-      const ran = before === undefined ? info?.idle !== undefined && info.idle > this.expecting.since : info?.busy !== undefined && info.busy > before;
+      const since = this.expecting.since;
+      const ran = before === undefined ? (info?.busy !== undefined && info.busy >= since) || (info?.idle !== undefined && info.idle >= since) : info?.busy !== undefined && info.busy > before;
       if (!ran) {
-        if (Date.now() - this.expecting.since > (this.opts.expectMs ?? EXPECT_MS)) this.idleAgain();
+        if (Date.now() - this.expecting.waitFrom > (this.opts.expectMs ?? EXPECT_MS)) this.idleAgain();
         return;
       }
     }
@@ -522,12 +492,19 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     this.open({ request, sessionID: f.sessionID, at: this.tick(), form: plan }, plan.input.questions[0]?.question ?? f.title);
   }
 
-  private settled(id: string, by: "answer" | "abort"): void {
+  /**
+   * The one place that decides who settled a prompt. `effect` is what the server did to it, when that is known. It is the
+   * person's answer when an answer of ours is in flight and the effect is the one it causes (or the prompt is only gone,
+   * which a lost reply leaves behind). Anything else is an abort: Stop, a cancel at the server, an answer from elsewhere,
+   * the end of the session. A card closes with the answer's text only for the first.
+   */
+  private settled(id: string, by: "answer" | "abort", effect?: Effect): void {
     const prompt = this.prompts.get(id);
-    const said = prompt?.said ?? prompt?.sent; // what an answer of ours in flight would close it with
-    if (!this.prompts.delete(id)) return;
-    if (prompt?.form) this.settledForms.add(id); // a look that began before it settled may still list it
-    this.emit("permission_settled", id, by, said);
+    if (!prompt) return;
+    const mine = !!prompt.inFlight && (effect === "gone" || effect === prompt.inFlight.effect);
+    this.prompts.delete(id);
+    if (prompt.form) this.settledForms.add(id); // a look that began before it settled may still list it
+    this.emit("permission_settled", id, mine ? "answer" : by, prompt.said ?? (mine ? prompt.inFlight!.text || undefined : undefined));
     if (!this.prompts.size && this.running) this.report({ status: "working" });
     this.settleStatus();
   }
@@ -557,10 +534,11 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     this.answering.add(requestId);
     if (prompt.form) return this.answerForm(requestId, prompt, prompt.form, answer);
     const decision = answer.behavior === "allow" ? (answer.updatedPermissions?.length ? "always" : "once") : "reject";
+    prompt.inFlight = { text: "", effect: "replied" };
     void (async () => {
       try {
         await (await this.live()).reply(prompt.sessionID, requestId, decision, answer.behavior === "deny" ? answer.message : undefined);
-        this.settled(requestId, "answer");
+        this.settled(requestId, "answer", "replied");
       } catch (err) {
         if (err instanceof OpencodeApiError && err.status === 404) this.settled(requestId, "abort"); // answered elsewhere, or the turn ended
         else {
@@ -578,29 +556,35 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
 
   /**
    * The person's answer to a form: the answer in the form's own types, or a cancel that carries their words. Once. The card
-   * says the picks were answered only when the server took them. An answer that did not arrive leaves the question open.
+   * says the picks were answered only when the server took them. An answer that did not arrive closes its card with
+   * what happened, and the form gets a fresh card if it still stands (`notTaken`).
    */
   private answerForm(id: string, prompt: Prompt, plan: NonNullable<Prompt["form"]>, answer: SdkPermissionAnswer): boolean {
     const outcome = plan.answer(answer);
-    const said = outcome.said ?? (outcome.kind === "cancel" ? `The question is closed: ${outcome.message}` : "");
-    prompt.sent = said;
+    const text = outcome.said ?? (outcome.kind === "cancel" ? `${CLOSED_PREFIX}${outcome.message}` : "");
+    prompt.inFlight = { text, effect: outcome.kind === "cancel" ? "cancelled" : "replied" };
     void (async () => {
       try {
         const api = await this.live();
-        const r: Awaited<ReturnType<OpencodeApi["formReply"]>> = outcome.kind === "cancel" ? { kind: await api.formCancel(prompt.sessionID, id, outcome.message) === "gone" ? "gone" : "replied" } : await api.formReply(prompt.sessionID, id, outcome.answer);
+        const r = await this.sendForm(api, prompt, outcome);
         if (r.kind === "gone") {
           // Settled before the answer got there: its picks are not shown as given, and the person is told, as for a late answer.
-          prompt.sent = undefined;
+          prompt.inFlight = undefined;
           this.tell(`The question "${prompt.request.title ?? "from OpenCode"}" was no longer open at OpenCode, so your answer was not used.`);
           return this.settled(id, "abort");
         }
-        prompt.said = said;
         if (r.kind === "invalid") {
-          prompt.said = "The question is closed: OpenCode did not accept the answer";
-          await api.formCancel(prompt.sessionID, id, `The answer was not accepted: ${r.message}`).catch(() => {});
+          // The form stays open with no answer the server accepts: it is cancelled, and the card says why.
+          prompt.inFlight = { text: CLOSED_NOT_ACCEPTED, effect: "cancelled" };
+          try {
+            await api.formCancel(prompt.sessionID, id, `The answer was not accepted: ${r.message}`);
+          } catch (err) {
+            return await this.notTaken(id, prompt, err, CLOSED_NOT_ACCEPTED, `OpenCode did not accept the answer to "${prompt.request.title ?? "its question"}" (${r.message}) and could not be told to cancel it.`);
+          }
           this.tell(`OpenCode did not accept the answer to "${prompt.request.title ?? "its question"}" (${r.message}). The question was cancelled and OpenCode was told why.`);
-        }
-        this.settled(id, "answer");
+          prompt.said = CLOSED_NOT_ACCEPTED;
+        } else prompt.said = text;
+        this.settled(id, "answer", "gone");
       } catch (err) {
         await this.notTaken(id, prompt, err);
       } finally {
@@ -610,15 +594,37 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     return true;
   }
 
-  /** An answer whose delivery failed. A reply whose own answer was lost is asked about first: a form the list no longer holds was taken. Otherwise the question stays open. */
-  private async notTaken(id: string, prompt: Prompt, err: unknown): Promise<void> {
+  /** Sends the person's answer to a form: the reply, or the cancel that carries their words. */
+  private async sendForm(api: OpencodeApi, prompt: Prompt, outcome: ReturnType<NonNullable<Prompt["form"]>["answer"]>): ReturnType<OpencodeApi["formReply"]> {
+    if (outcome.kind === "cancel") return { kind: (await api.formCancel(prompt.sessionID, prompt.request.requestId, outcome.message)) === "gone" ? "gone" : "replied" };
+    return api.formReply(prompt.sessionID, prompt.request.requestId, outcome.answer);
+  }
+
+  /**
+   * An answer whose delivery failed. The list is asked first: a form it no longer holds was taken after all. A form it still
+   * holds did not get the answer: its card closes with `why` and the form gets a fresh card, which can be answered. When the
+   * server cannot be asked, nothing is claimed either way: the next list read decides (see `look`).
+   */
+  private async notTaken(id: string, prompt: Prompt, err: unknown, why = CLOSED_ANSWER_LOST, lead = `Your answer to "${prompt.request.title ?? "the question"}" did not reach OpenCode.`): Promise<void> {
     this.log(`answer to form ${id} not delivered: ${(err as Error).message}`);
     if (err instanceof OpencodeUnreachableError) this.lose();
     let listed: boolean | null = null;
     try { listed = (await (await this.live()).forms(prompt.sessionID)).some((f) => f.id === id); } catch {}
-    if (listed === false) return this.settled(id, "answer");
-    if (listed) prompt.sent = undefined; // still there: not taken
-    this.tell(`Your answer to "${prompt.request.title ?? "the question"}" did not reach OpenCode. The question is still open: answer it again.`);
+    if (listed === false) return this.settled(id, "answer", "gone");
+    if (listed) {
+      this.tell(`${lead} The question has a new card: answer it there.`);
+      return this.renew(id, prompt, why);
+    }
+    prompt.unsure = true;
+    this.tell(`${lead} It could not be checked whether it arrived. The question stays as it is until OpenCode's list says more.`);
+  }
+
+  /** The form still stands and its answer is not taken: its card closes with `why`, and a fresh one (new ids) opens for the same form. It is not settled, so it can be asked about and answered again. */
+  private renew(id: string, prompt: Prompt, why: string): void {
+    prompt.inFlight = undefined;
+    prompt.unsure = false;
+    this.emit("permission_settled", id, "abort", why);
+    this.emit("permission", prompt.request);
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────
@@ -652,13 +658,14 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     // What the session's last run began at, before anything is sent: a run after that is this message's.
     const before = await api.getSession(this.sessionId).catch(() => null);
     const busy = before ? before.busy ?? -1 : undefined; // unknown stays unknown: never a number that any earlier run is later than
+    const postedAt = Date.now(); // taken before the post: a run that began or ended while the post was still on its way is the message's
     const outcome = await api.prompt(this.sessionId, { id, text, files }, this.opts.sendTimeoutMs);
-    if (outcome.kind === "accepted") return this.taken(id, busy);
+    if (outcome.kind === "accepted") return this.taken(id, busy, postedAt);
     if (outcome.kind === "refused") throw new OpencodeRefusedError(`OpenCode refused the message: ${outcome.message}`);
     // No answer. The same id is the same message, so the one thing to do is ask whether it got there.
     this.lose();
     const settled = await this.lookup(id);
-    if (settled === "found") return this.taken(id, busy);
+    if (settled === "found") return this.taken(id, busy, postedAt);
     throw new OpencodeSendUnknownError(settled === "absent" ? "the server answered the lookup but the send's own answer was lost" : outcome.why);
   }
 
@@ -688,18 +695,18 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   private async foundEarlier(id: string): Promise<string> {
     const info = await (await this.live()).getSession(this.sessionId).catch(() => null);
     const at = idTime(id);
-    return info?.busy !== undefined && at !== undefined && info.busy >= at ? id : this.taken(id, info ? info.busy ?? -1 : undefined);
+    return info?.busy !== undefined && at !== undefined && info.busy >= at ? id : this.taken(id, info ? info.busy ?? -1 : undefined, at ?? Date.now());
   }
 
-  private taken(id: string, busy: number | undefined): string {
-    this.turnStartedByUs(busy);
+  private taken(id: string, busy: number | undefined, since: number): string {
+    this.turnStartedByUs(busy, since);
     return id;
   }
 
   /** Our message is in: the session is working on it until the server's own events, or a later look, say otherwise. */
-  private turnStartedByUs(busy: number | undefined): void {
+  private turnStartedByUs(busy: number | undefined, since: number): void {
     if (!this.running) {
-      this.expecting ??= { since: Date.now(), busy };
+      this.expecting ??= { since, busy, waitFrom: Date.now() };
       this.runAt = this.tick();
       this.report({ status: "thinking" });
     }
