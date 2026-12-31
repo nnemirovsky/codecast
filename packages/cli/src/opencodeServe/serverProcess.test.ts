@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { acquireFileLock } from "../lockFile.js";
 import { isPidAlive } from "../pidAlive.js";
 import { processStartOf } from "../processStart.js";
-import { acquireLease, ensureServer, liveLeases, releaseLease, stopServer, sweepServers } from "./serverProcess.js";
+import { acquireLease, ensureServer, liveLeases, releaseLease, startDelayMs, stopServer, sweepServers, watchServers, serverPids } from "./serverProcess.js";
 import { servePaths, serveKey } from "./paths.js";
 import { OpencodeApi } from "./api.js";
 import { basicAuth, proveServer, readInfo, readPassword, readRecord, writeRecord } from "./serverRecord.js";
@@ -129,30 +129,75 @@ describe("adopting a server after a restart", () => {
     expect(isPidAlive(victim.pid!)).toBe(true);
   });
 
-  test("a server that is not ours on the recorded port is left alone, and a new one starts", async () => {
+  test("our own server whose password is refused is stopped before another starts, and a stranger on its port is left alone", async () => {
     const stranger = startFakeServe({ password: "someone-elses" });
     extra.push(stranger);
+    const ours = spawn("sleep", ["300"], { stdio: "ignore", detached: true });
+    victims.push(ours.pid!);
     const paths = servePaths("machine", dir);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(paths.password, "our-old-password");
-    // Our pid and start are real (this process), the port is the stranger's: the password does not open it.
-    writeRecord(paths, { key: "machine", pid: process.pid, start: processStartOf(process.pid)!, port: stranger.port, startedAt: 1, binary: "opencode" });
-    const proof = await proveServer(paths);
-    expect(proof).toEqual({ kind: "foreign", why: "refused the password" });
+    // The recorded process is the one we started (its start matches), the port is the stranger's: the password does not open it.
+    writeRecord(paths, { key: "machine", pid: ours.pid!, start: processStartOf(ours.pid!)!, port: stranger.port, startedAt: 1, binary: "opencode" });
+    expect(await proveServer(paths)).toEqual({ kind: "foreign", why: "refused the password" });
     const h = await ensure("machine");
     expect(h.record.port).not.toBe(stranger.port);
-    expect(isPidAlive(process.pid)).toBe(true);
+    expect(await dead(ours.pid!)).toBe(true);
     expect(stranger.requests.length).toBeGreaterThan(0);
+    expect((await readInfo(fetch, stranger.url, basicAuth("someone-elses"))).ok).toBe(true);
+  });
+
+  test("our own server whose password file is gone is stopped before another starts", async () => {
+    const first = await ensure("machine");
+    fs.rmSync(servePaths("machine", dir).password);
+    const second = await ensure("machine");
+    expect(second.record.pid).not.toBe(first.record.pid);
+    expect(await dead(first.record.pid)).toBe(true);
+  });
+
+  test("a live process whose start cannot be read keeps its record, and is not signalled", async () => {
+    const first = await ensure("machine");
+    expect(await stopServer("machine", { dir, startOf: () => null })).toBe("unreadable");
+    expect(readRecord(servePaths("machine", dir))).toEqual(first.record);
+    expect(isPidAlive(first.record.pid)).toBe(true);
   });
 
   test("an answer that names another pid is not ours", async () => {
     const stranger = startFakeServe({ password: "same-password", pid: 424242 });
     extra.push(stranger);
+    const ours = spawn("sleep", ["300"], { stdio: "ignore", detached: true });
+    victims.push(ours.pid!);
     const paths = servePaths("machine", dir);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(paths.password, "same-password");
-    writeRecord(paths, { key: "machine", pid: process.pid, start: processStartOf(process.pid)!, port: stranger.port, startedAt: 1, binary: "opencode" });
+    writeRecord(paths, { key: "machine", pid: ours.pid!, start: processStartOf(ours.pid!)!, port: stranger.port, startedAt: 1, binary: "opencode" });
     expect(await proveServer(paths)).toEqual({ kind: "foreign", why: "answers with another pid" });
+  });
+
+  test("a server that keeps dying is not started again at once, by any host", async () => {
+    const a = await ensure("machine");
+    process.kill(a.record.pid, "SIGKILL");
+    expect(await dead(a.record.pid)).toBe(true);
+    const b = await ensure("machine"); // the first death: started again at once
+    process.kill(b.record.pid, "SIGKILL");
+    expect(await dead(b.record.pid)).toBe(true);
+    // The second death: two seconds before the next start, the same for every host that asks.
+    await expect(ensure("machine")).rejects.toThrow("stopped 2 times in ten minutes");
+    await expect(ensure("machine")).rejects.toThrow("is not started again for");
+    expect(startDelayMs(1)).toBe(0);
+    expect(startDelayMs(2)).toBe(2000);
+    expect(startDelayMs(4)).toBe(8000);
+    expect(startDelayMs(20)).toBe(60_000);
+  });
+
+  test("a server stopped on purpose, over and over, is never held back", async () => {
+    for (let i = 0; i < 3; i++) {
+      const h = await ensureServer({ ...opts("machine"), lease: { id: `s${i}` } });
+      started.add(h.record.pid);
+      await releaseLease("machine", `s${i}`, { dir });
+    }
+    const last = await ensure("machine");
+    expect(isPidAlive(last.record.pid)).toBe(true);
   });
 
   test("our process that does not answer yet is waited for, never replaced by a second", async () => {
@@ -295,5 +340,61 @@ describe("sessions of one profile starting and leaving at once", () => {
     expect(c!.record.pid).toBe(a!.record.pid);
     expect(b!.auth).toBe(a!.auth);
     expect(isPidAlive(a!.record.pid)).toBe(true);
+  });
+});
+
+describe("a server nobody uses is found by the sweep that goes on running", () => {
+  const gone = async () => { const p = spawn("true", [], { stdio: "ignore" }); await new Promise((r) => p.on("exit", r)); return p.pid!; };
+
+  test("a host that was killed leaves a lease nobody releases, and a later tick stops the server", async () => {
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "killed-host" } });
+    started.add(h.record.pid);
+    // The host died without leaving: its lease names a pid that is gone.
+    acquireLease("machine", "killed-host", { dir, pid: await gone() });
+    const stop = watchServers({ dir, everyMs: 100 });
+    try {
+      expect(await dead(h.record.pid)).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+
+  test("a server held up by a turn that is still running is stopped by a later tick, once the turn is over", async () => {
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "s1" } });
+    started.add(h.record.pid);
+    const api = new OpencodeApi({ baseUrl: h.baseUrl, auth: h.auth });
+    const session = await api.createSession({ directory: dir });
+    await api.prompt(session.id, { id: "msg_t1", text: "go" });
+    // The last session leaves while the turn runs: the server stays.
+    expect(await releaseLease("machine", "s1", { dir })).toBe(false);
+    const stop = watchServers({ dir, everyMs: 100 });
+    try {
+      await new Promise((r) => setTimeout(r, 400));
+      expect(isPidAlive(h.record.pid)).toBe(true);
+      await api.interrupt(session.id);
+      expect(await dead(h.record.pid)).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+
+  test("costs a directory read when there is no server, and a server a live session holds is left alone", async () => {
+    const stopNone = watchServers({ dir: path.join(dir, "nothing-here"), everyMs: 50 });
+    await new Promise((r) => setTimeout(r, 150));
+    stopNone();
+    const h = await ensureServer({ ...opts("machine"), lease: { id: "live" } });
+    started.add(h.record.pid);
+    const stop = watchServers({ dir, everyMs: 100 });
+    await new Promise((r) => setTimeout(r, 400));
+    stop();
+    expect(isPidAlive(h.record.pid)).toBe(true);
+  });
+
+  test("the pids of the servers are the ones their records name", async () => {
+    const a = await ensureServer({ ...opts("machine"), lease: { id: "a" } });
+    const b = await ensureServer({ ...opts(serveKey("alpha")), lease: { id: "b" } });
+    started.add(a.record.pid); started.add(b.record.pid);
+    expect(serverPids(dir).sort()).toEqual([a.record.pid, b.record.pid].sort());
+    expect(serverPids(path.join(dir, "no-such"))).toEqual([]);
   });
 });

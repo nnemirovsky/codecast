@@ -7995,8 +7995,8 @@ async function executeRemoteCommand(
         // An OpenCode 2.x session without a terminal runs in its profile's server through a host (opencodeServe/start.ts):
         // a start the person did not ask for, or one that failed before any message, goes on in tmux below, and says why.
         if (agentType === "opencode" && conversationId && cwd && claudeSdkBackend) {
-          const sdkSession = await (await import("./opencodeServe/start.js")).tryStartOpencode({ backend: claudeSdkBackend, conversationId, cwd, binary, binaryArgs, env: stableEnvVars, profile: opencodeProfile ? { id: opencodeProfile.id, model: opencodeProfile.model } : undefined, requested: parsed.backend, config: activeConfig ?? config, told: (c, t) => showSdkStartRefusal(c, t), bind: bindSdkSession, log });
-          if (sdkSession) { result = JSON.stringify({ sdk_session: sdkSession, agent_type: agentType, project_path: cwd }); break; }
+          const started = await (await import("./opencodeServe/start.js")).tryStartOpencode({ backend: claudeSdkBackend, conversationId, cwd, binary, binaryArgs, env: stableEnvVars, worktree: worktreeResult, definition: requestedDefinition, hooks: { releaseClaims: () => turnClaims().releaseConversation(conversationId), touch: touchHostActivity }, profile: opencodeProfile ? { id: opencodeProfile.id, model: opencodeProfile.model } : undefined, requested: parsed.backend, config: activeConfig ?? config, told: (c, t) => showSdkStartRefusal(c, t), bind: bindSdkSession, log });
+          if (started) { result = JSON.stringify(started); break; }
         }
 
         if (!hasTmux()) {
@@ -33317,7 +33317,7 @@ async function main(): Promise<void> {
   void drainLoopTransfers();
   setInterval(() => void drainLoopTransfers(), 30_000).unref();
   sdkParking.startSdkSweeps();
-  void import("./opencodeServe/serverProcess.js").then((m) => m.sweepServers({ log })).catch(() => {}); // a server no live session uses
+  void import("./opencodeServe/serverProcess.js").then((m) => m.watchServers({ log })).catch(() => {}); // a server no live session uses, now and every minute
   const sdkReattached = claudeSdkBackend.reattachAll().then((convs) => {
     for (const conv of convs) {
       const sid = claudeSdkBackend?.sessionFor(conv);

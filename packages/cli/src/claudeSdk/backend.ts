@@ -24,7 +24,7 @@ import { claudeTooOld, plainStartTrouble, SdkStartError } from "./startFailure.j
 import { parsePollMessage } from "../pollMessage.js";
 import { UndeliverableMessageError } from "../terminalHold.js";
 import { answerSentAt, clearResumeFailures, noteResumeFailure, resumeFailureCause, resumeParkRemainingMs } from "../pendingPromptHold.js";
-import { descendantRows, snapshotProcessTableAsync } from "../processTable.js";
+import { snapshotProcessTableAsync } from "../processTable.js";
 import type { LivenessVerdict } from "@codecast/shared/contracts";
 import { SDK_QUESTION_HOLD_REASON } from "@codecast/shared/contracts/deliveryHold";
 
@@ -665,7 +665,8 @@ export class ClaudeSdkBackend {
       await waitGone(asked ? 10_000 : 25_000);
       // A host still there is killed with everything under it, because Claude, with its input closed,
       // waits on its background tasks for good, and a host started next would share its files.
-      if (await alive()) for (const p of [pid!, ...descendantRows(await snapshotProcessTableAsync({ timeout: 10_000 }), pid!).map((r) => r.pid)]) try { process.kill(p, "SIGKILL"); } catch {}
+      // Not a server that session started again for its profile (opencodeServe/killList.ts): the others share it.
+      if (await alive()) for (const p of [pid!, ...(await import("../opencodeServe/killList.js")).hostKillList(await snapshotProcessTableAsync({ timeout: 10_000 }), pid!, (await import("../opencodeServe/serverProcess.js")).serverPids())]) try { process.kill(p, "SIGKILL"); } catch {}
       await waitGone(2_000);
       // A host killed outright never unloaded its own job.
       if (hostState?.launchdLabel) stopLaunchdJob(hostState.launchdLabel);

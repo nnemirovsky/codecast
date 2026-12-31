@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
 import { runClaudeSdkHost } from "../claudeSdk/host.js";
 import { SdkHostClient } from "../claudeSdk/client.js";
 import { sdkHostPaths } from "../claudeSdk/paths.js";
@@ -27,7 +28,7 @@ afterEach(async () => {
 
 const T = 30_000;
 
-async function world(args: string[] = ["-m", "anthropic/claude-x"]) {
+async function world(args: string[] = ["-m", "anthropic/claude-x"], o: { missing?: boolean; releaseStart?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-host-"));
   const serveDir = path.join(dir, "serve");
   const fake = fakeOpencode();
@@ -36,15 +37,22 @@ async function world(args: string[] = ["-m", "anthropic/claude-x"]) {
   const savedDir = process.env.CODECAST_OPENCODE_SERVE_DIR;
   process.env.CODECAST_OPENCODE_SERVE_DIR = serveDir;
   // What the daemon does before it starts a host: the server, and the session on it.
-  const server = await ensureServer({ key: "machine", binary: fake.binary, cwd: dir, env, dir: serveDir, noLaunchd: true, lease: { id: "start" } });
+  // The daemon's start lease. With `releaseStart` it names a process that is gone, so only the host's own lease holds the server.
+  const gone = o.releaseStart ? spawn("true", [], { stdio: "ignore" }) : null;
+  if (gone) await new Promise((r) => gone.on("exit", r));
+  const server = await ensureServer({ key: "machine", binary: fake.binary, cwd: dir, env, dir: serveDir, noLaunchd: true, lease: { id: "start", ...(gone ? { pid: gone.pid } : {}) } });
   const created = await new OpencodeApi({ baseUrl: server.baseUrl, auth: server.auth }).createSession({ directory: dir });
-  const sessionId = created.id;
+  const sessionId = o.missing ? "ses_not_on_the_server" : created.id;
+
   const spec: SdkLaunchSpec = { agent: "opencode", conversationId: "conv1", sessionId, resume: true, cwd: dir, executable: fake.binary, args, env: {} };
   const hostDir = path.join(dir, "hosts");
   fs.mkdirSync(hostDir);
   const paths = sdkHostPaths(sessionId, hostDir);
   let exited = false;
-  const host = await runClaudeSdkHost({ spec, paths, env, log: () => {}, onExit: () => { exited = true; } });
+  // Whether the server was still there when the host was told to go: it must already have been left.
+  let serverAtExit: boolean | null = null;
+  const serverPid = readRecord(servePaths("machine", serveDir))!.pid;
+  const host = await runClaudeSdkHost({ spec, paths, env, log: () => {}, onExit: () => { serverAtExit = isPidAlive(serverPid); exited = true; } });
   const connect = async () => {
     const client = new SdkHostClient(sessionId, hostDir);
     const seen = { permissions: [] as SdkPermissionRequest[], results: [] as Array<{ subtype: string; isError: boolean; error: { kind: string; message: string } | null }> };
@@ -63,7 +71,7 @@ async function world(args: string[] = ["-m", "anthropic/claude-x"]) {
     if (savedDir === undefined) delete process.env.CODECAST_OPENCODE_SERVE_DIR; else process.env.CODECAST_OPENCODE_SERVE_DIR = savedDir;
   });
   const api = new OpencodeApi({ baseUrl: server.baseUrl, auth: server.auth });
-  return { host, connect, sessionId, serveDir, server, api, dir, exited: () => exited };
+  return { host, connect, sessionId, serveDir, server, api, dir, exited: () => exited, serverAtExit: () => serverAtExit, serverPid };
 }
 
 describe("an OpenCode host", () => {
@@ -116,7 +124,18 @@ describe("an OpenCode host", () => {
     const { client } = await w.connect();
     const reply = await client.send("m1", "/share");
     expect(reply).toMatchObject({ ok: false, data: { kind: "refused" } });
-    expect(reply.error).toContain("/share runs only in OpenCode's terminal");
+    expect(reply.error).toContain("/share does not work in a session without a terminal yet");
+  }, T);
+
+  test("a message that could not be sent at all is not tagged as a refusal: the daemon retries it", async () => {
+    const w = await world(undefined, { releaseStart: true });
+    await w.host.session.ready;
+    const { client } = await w.connect();
+    await w.host.session.stop();
+    const reply = await client.send("m1", "hello");
+    expect(reply.ok).toBe(false);
+    expect((reply.data as { kind?: string } | undefined)?.kind).toBeUndefined();
+    expect(reply.error).toContain("not sent");
   }, T);
 
   test("the same message sent twice reaches OpenCode once", async () => {
@@ -189,5 +208,33 @@ describe("an OpenCode host", () => {
     const session = opencodeHostSession(spec, { PATH: process.env.PATH, HOME: process.env.HOME }, () => {});
     await expect(session.ready).rejects.toThrow("OpenCode 2 or newer");
     expect(liveLeases("machine", { dir: w.serveDir })).not.toContain(created.id);
+  }, T);
+
+  test("the last session leaving stops the server before the host exits, not after", async () => {
+    const w = await world(undefined, { releaseStart: true });
+    await w.host.session.ready;
+    const { client } = await w.connect();
+    expect(isPidAlive(w.serverPid)).toBe(true);
+    expect((await client.stop()).ok).toBe(true);
+    await until(() => w.exited() || null, 20_000, "the host's exit");
+    expect(w.serverAtExit()).toBe(false);
+  }, T);
+
+  test("a host that failed to come up leaves the server before it exits too", async () => {
+    const w = await world(undefined, { missing: true, releaseStart: true });
+    await until(() => w.exited() || null, 30_000, "the host's exit");
+    expect(w.serverAtExit()).toBe(false);
+    expect(isPidAlive(w.serverPid)).toBe(false);
+  }, T);
+
+  test("a host that stops while another session still holds the server leaves it running", async () => {
+    const w = await world(undefined, { releaseStart: true });
+    await w.host.session.ready;
+    const { acquireLease } = await import("./serverProcess.js");
+    acquireLease("machine", "another-session", { dir: w.serveDir });
+    const { client } = await w.connect();
+    expect((await client.stop()).ok).toBe(true);
+    await until(() => w.exited() || null, 20_000, "the host's exit");
+    expect(w.serverAtExit()).toBe(true);
   }, T);
 });

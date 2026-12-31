@@ -28,6 +28,8 @@ export interface ServePaths {
   plist: string;
   /** One file per live host that has a session on the server. */
   leases: string;
+  /** When this key's server died, newest last: how soon a host may start another. */
+  deaths: string;
   /** Held while one process starts or stops this key's server. */
   lock: string;
   label: string;
@@ -45,6 +47,7 @@ export function servePaths(key: string, dir: string = serveDir()): ServePaths {
     log: path.join(dir, `${key}.log`),
     plist: path.join(dir, `${key}.plist`),
     leases: path.join(dir, `${key}.leases`),
+    deaths: path.join(dir, `${key}.deaths`),
     lock: path.join(dir, `${key}.lock`),
     label: `sh.codecast.opencode-serve.${key}`,
   };

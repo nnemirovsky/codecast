@@ -59,7 +59,11 @@ export type Proof =
   | { kind: "none" }
   /** The pid is alive but started after the record was written: another process holds it now. */
   | { kind: "reused" }
-  /** A process answers on the port that does not prove to be our server (wrong password, wrong pid, not OpenCode 2.x). */
+  /**
+   * The recorded process is alive, started when the record says (so it is the one codecast started), and what answers on
+   * its port does not prove to be it: the password is lost or refused, or another pid answers. Nobody can drive it, so it
+   * is codecast's to stop before another is started. Whatever else holds the port is never signalled.
+   */
   | { kind: "foreign"; why: string }
   /** Our process is alive and does not answer yet (starting, or a loaded machine): neither adopt nor replace it. */
   | { kind: "unreachable"; why: string };

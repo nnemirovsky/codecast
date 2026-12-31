@@ -18,7 +18,7 @@ import { atomicWriteFile } from "../atomicWrite.js";
 import { isPidAlive } from "../pidAlive.js";
 import { processStartOf } from "../processStart.js";
 import { parseListeningPort } from "../opencodeServer.js";
-import { spawn } from "../proc.js";
+import { spawnScoped } from "../memoryScope.js";
 import { readInfo, proveServer, readRecord, writeRecord, basicAuth, type Proof, type ProofDeps, type ServeRecord } from "./serverRecord.js";
 import { servePaths, type ServePaths } from "./paths.js";
 import { OpencodeApi } from "./api.js";
@@ -68,16 +68,24 @@ export async function ensureServer(opts: EnsureOptions): Promise<ServerHandle> {
   try {
     const deadline = Date.now() + (opts.startTimeoutMs ?? START_TIMEOUT_MS);
     for (;;) {
+      const recorded = readRecord(paths) !== null;
       const proof = await proveServer(paths, opts.proof);
       if (proof.kind === "ours") return leased(opts, handleOf(proof));
+      // A record whose process is gone is a server that died, not one that was stopped (stopping removes the record).
+      if (recorded && (proof.kind === "none" || proof.kind === "reused")) noteDeath(paths);
       if (proof.kind === "unreachable") {
         // Our own process, not answering yet: wait for it. Starting a second one beside it would split the sessions.
         if (Date.now() > deadline) throw new Error(`the OpenCode server for ${opts.key} is running but does not answer: ${proof.why}`);
         await sleep(500);
         continue;
       }
-      if (proof.kind === "foreign") opts.log?.(`[opencode-serve] ${opts.key}: the process on the recorded port is not ours (${proof.why}); starting a new server and leaving it alone`);
+      if (proof.kind === "foreign") {
+        // The process codecast started (its pid and start match the record) cannot be driven: it must not run beside the one started next.
+        opts.log?.(`[opencode-serve] ${opts.key}: our own server cannot be reached (${proof.why}); stopping it before starting another`);
+        await stopServer(opts.key, { dir: opts.dir, log: opts.log, ...opts.proof });
+      }
       dropFiles(paths);
+      waitOutDeaths(paths);
       return leased(opts, await startServer(opts, paths));
     }
   } finally {
@@ -116,7 +124,9 @@ async function startServer(opts: EnsureOptions, paths: ServePaths): Promise<Serv
   if (!viaLaunchd) {
     const fd = fs.openSync(paths.log, "a", 0o600);
     try {
-      const child = spawn(argv[0]!, argv.slice(1), { cwd: opts.cwd, detached: true, stdio: ["ignore", fd, fd], env: env as NodeJS.ProcessEnv });
+      // In a memory scope of its own, as every host is: a server a host starts is not part of that host's scope, and is
+      // never taken down with it (backend.ts keeps servers out of the list of what a stuck host's stop kills).
+      const child = spawnScoped("agent", argv[0]!, argv.slice(1), { cwd: opts.cwd, detached: true, stdio: ["ignore", fd, fd], env: env as NodeJS.ProcessEnv }, (message) => opts.log?.(`[opencode-serve] ${message}`));
       childPid = child.pid;
       child.unref();
       child.on("error", () => {});
@@ -129,6 +139,7 @@ async function startServer(opts: EnsureOptions, paths: ServePaths): Promise<Serv
     if (viaLaunchd) stopLaunchdJob(label);
     else if (childPid) try { process.kill(-childPid, "SIGKILL"); } catch { try { process.kill(childPid, "SIGKILL"); } catch {} }
     dropFiles(paths);
+    noteDeath(paths);
     let tail = "";
     try { tail = fs.readFileSync(paths.log, "utf-8").slice(logFrom).trim().split("\n").slice(-5).join("\n"); } catch {}
     throw new Error(`the OpenCode server did not start: ${why}${tail ? `\n${tail}` : ""}`);
@@ -153,6 +164,37 @@ async function startServer(opts: EnsureOptions, paths: ServePaths): Promise<Serv
     return { record, baseUrl: `http://127.0.0.1:${port}`, auth };
   }
   return fail(why);
+}
+
+// ── A server that keeps dying ───────────────────────────────────────────────
+
+const DEATH_WINDOW_MS = 10 * 60_000;
+
+function deathsOf(paths: ServePaths, now = Date.now()): number[] {
+  try {
+    const list = JSON.parse(fs.readFileSync(paths.deaths, "utf-8")) as unknown;
+    return Array.isArray(list) ? list.filter((t): t is number => typeof t === "number" && now - t < DEATH_WINDOW_MS) : [];
+  } catch {
+    return [];
+  }
+}
+
+function noteDeath(paths: ServePaths): void {
+  try { atomicWriteFile(paths.deaths, JSON.stringify([...deathsOf(paths), Date.now()]), { mode: 0o600 }); } catch {}
+}
+
+/** The wait before another start, after `n` deaths within ten minutes: none for the first, then 2 s doubling to a minute. */
+export const startDelayMs = (n: number): number => (n <= 1 ? 0 : Math.min(2000 * 2 ** (n - 2), 60_000));
+
+/**
+ * Every host that finds the server dead starts a new one, so one that dies at once would be started again every few
+ * seconds by all of them. The deaths are written down under the lock, and a start inside the wait they call for is
+ * refused with the time left: the sessions see "not available" and try again later, instead of fighting for a server that cannot stay up.
+ */
+function waitOutDeaths(paths: ServePaths): void {
+  const deaths = deathsOf(paths);
+  const left = (deaths[deaths.length - 1] ?? 0) + startDelayMs(deaths.length) - Date.now();
+  if (left > 0) throw new Error(`the OpenCode server stopped ${deaths.length} times in ten minutes, and is not started again for ${Math.ceil(left / 1000)} s`);
 }
 
 // ── Leases ───────────────────────────────────────────────────────────────────
@@ -197,7 +239,7 @@ export interface StopOptions extends ProofDeps {
 }
 
 /** Stop the key's server if it is provably ours (its pid and start match the record), whatever answers on its port. */
-export async function stopServer(key: string, opts: StopOptions = {}): Promise<"stopped" | "not ours" | "none"> {
+export async function stopServer(key: string, opts: StopOptions = {}): Promise<"stopped" | "not ours" | "none" | "unreadable"> {
   const paths = servePaths(key, opts.dir);
   const record = readRecord(paths);
   if (!record) { dropFiles(paths); return "none"; }
@@ -208,6 +250,8 @@ export async function stopServer(key: string, opts: StopOptions = {}): Promise<"
     if (record.launchdLabel) stopLaunchdJob(record.launchdLabel);
     return "none";
   }
+  // Alive, and when it started cannot be read: not known to be ours, not known to be a stranger. Its record stays.
+  if (start === null) return "unreadable";
   if (start !== record.start) { dropFiles(paths); return "not ours"; }
   try { process.kill(record.pid, "SIGTERM"); } catch {}
   const until = Date.now() + (opts.graceMs ?? 5000);
@@ -240,7 +284,7 @@ export async function releaseLease(key: string, id: string, opts: StopOptions = 
   }
 }
 
-/** Boot sweep: every server with no live lease is stopped, and records of servers that are gone are removed. */
+/** Every server with no live lease is stopped, and records of servers that are gone are removed. */
 export async function sweepServers(opts: StopOptions = {}): Promise<string[]> {
   const stopped: string[] = [];
   let names: string[] = [];
@@ -253,4 +297,30 @@ export async function sweepServers(opts: StopOptions = {}): Promise<string[]> {
     } catch {}
   }
   return stopped;
+}
+
+/**
+ * The sweep, kept up: once now and then every `everyMs`. A host that crashed or was killed leaves a lease nobody releases,
+ * and a server held up by a running turn is not stopped when its last session leaves, so only a later look stops it.
+ * Cheap when there is nothing to sweep: one directory read.
+ */
+export function watchServers(opts: StopOptions & { everyMs?: number } = {}): () => void {
+  const tick = () => { void sweepServers(opts).catch(() => {}); };
+  tick();
+  const timer = setInterval(tick, opts.everyMs ?? 60_000);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+/** The pids of every server this machine runs for sessions without a terminal, as their records name them. */
+export function serverPids(dir: string = servePaths("machine").dir): number[] {
+  const pids: number[] = [];
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const key = /^(.+)\.json$/.exec(name)?.[1];
+      const record = key ? readRecord(servePaths(key, dir)) : null;
+      if (record) pids.push(record.pid);
+    }
+  } catch {}
+  return pids;
 }
