@@ -3,7 +3,7 @@ import { useInboxStore } from "../../../store/inboxStore";
 import { useState } from "react";
 import { MessageSquareLock, Pin, Shield, SlidersHorizontal, SquareTerminal } from "lucide-react";
 import { SessionDmAccessSwitch } from "../../../components/settings/SessionDmAccess";
-import { AGENT_CLIENTS, CLAUDE_BACKEND_LABELS, DEFAULT_CLAUDE_BACKEND, asClaudeBackend, isHostedAgentType, type AgentClientId, type ClaudeBackend } from "@codecast/shared/contracts";
+import { AGENT_CLIENTS, CLAUDE_BACKEND_LABELS, isHostedAgentType, noTerminalRows, type AgentClientId, type ClaudeBackend } from "@codecast/shared/contracts";
 import { usePinnedAgentIds } from "../../../hooks/usePinnedAgents";
 import { NewSessionDefaultsSection } from "../../../components/settings/NewSessionDefaults";
 import { AgentTypeIcon } from "../../../components/AgentTypeIcon";
@@ -83,7 +83,7 @@ export default function AgentsPage() {
     <SettingsPanel>
       <NewSessionDefaultsSection />
       <PinnedAgentsSection />
-      <ClaudeBackendSection current={asClaudeBackend(user?.claude_backend) ?? DEFAULT_CLAUDE_BACKEND} />
+      <SessionBackendSection rows={noTerminalRows(user ?? {})} />
 
       <SettingsSection
         title="Permissions"
@@ -212,23 +212,25 @@ function PinnedAgentsSection() {
   );
 }
 
-const claudeBackendOptions: { value: ClaudeBackend; description: string }[] = [
-  { value: "sdk", description: "No terminal to watch; prompts and status come from Claude itself" },
-  { value: "tmux", description: "A terminal you can watch and attach to" },
-];
+const backendDescriptions: Record<string, Record<ClaudeBackend, string>> = {
+  claude: { sdk: "No terminal to watch; prompts and status come from Claude itself", tmux: "A terminal you can watch and attach to" },
+  opencode: { sdk: "No terminal to watch; OpenCode 2 runs it through its own server", tmux: "A terminal you can watch and attach to" },
+};
 
-/** Where new Claude sessions run. A running session switches from its ⋮ menu. */
-export function ClaudeBackendSection({ current }: { current: ClaudeBackend }) {
+/** Where new sessions run, one row for each agent that can run without a terminal. A running session switches from its ⋮ menu. */
+export function SessionBackendSection({ rows }: { rows: { agent: string; label: string; value: ClaudeBackend }[] }) {
   return (
-    <SettingsSection title="Claude sessions run in" icon={SquareTerminal} description="For new sessions. A running session switches from its ⋮ menu.">
-      <div className="px-4 py-3.5 sm:px-5" data-claude-backend-setting>
-        <SettingsOptionGroup
-          label="Claude sessions run in"
-          value={current}
-          onChange={(v) => useInboxStore.getState().setClaudeBackend(v as ClaudeBackend)}
-          options={claudeBackendOptions.map((o) => ({ value: o.value, label: CLAUDE_BACKEND_LABELS[o.value], description: o.description }))}
-        />
-      </div>
+    <SettingsSection title="Sessions run in" icon={SquareTerminal} description="For new sessions. A running session switches from its ⋮ menu.">
+      {rows.map((row) => (
+        <div key={row.agent} className="px-4 py-3.5 sm:px-5" data-backend-setting={row.agent}>
+          <SettingsOptionGroup
+            label={row.label}
+            value={row.value}
+            onChange={(v) => useInboxStore.getState().setAgentBackend(row.agent, v as ClaudeBackend)}
+            options={(["sdk", "tmux"] as const).map((value) => ({ value, label: CLAUDE_BACKEND_LABELS[value], description: backendDescriptions[row.agent]?.[value] ?? "" }))}
+          />
+        </div>
+      ))}
     </SettingsSection>
   );
 }

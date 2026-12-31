@@ -15,6 +15,7 @@ import {
   themeLabelOf,
 } from '@/components/settings/SettingsPages';
 import { voiceDetail } from '@/components/settings/VoicePage';
+import { agentsDetail } from '@/components/settings/AgentsPage';
 import { PhoneRow } from '@/components/settings/PhonePage';
 import { useInboxStore } from '@codecast/web/store/inboxStore';
 import { LANE_COPY, meterWords } from '@codecast/web/components/simple/lane';
@@ -102,6 +103,7 @@ export default function SettingsScreen() {
         />
         <NavRow icon="shield" label="Vault" detail={vaultAsks ? `${vaultAsks} requested` : undefined} onPress={() => open('vault')} />
         <PhoneRow source="settings" />
+        <NavRow icon="terminal" label="Agents" detail={agentsDetail(currentUser)} onPress={() => open('agents')} />
         <NavRow icon="microphone" label="Voice" detail={voiceDetail(currentUser)} onPress={() => open('voice')} />
         <NavRow icon="adjust" label="Appearance" detail={themeLabelOf(storeTheme).label} onPress={() => open('appearance')} />
         <NavRow

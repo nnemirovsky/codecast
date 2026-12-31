@@ -17,6 +17,7 @@ import { PlanPage } from '@/components/hosted/PlanPage';
 import { MailPage } from '@/components/hosted/MailPage';
 import { VaultPage } from './VaultPage';
 import { VoicePage } from './VoicePage';
+import { AgentsPage } from './AgentsPage';
 import { PhonePage, PhoneRow, PHONE_TITLE } from './PhonePage';
 import { useTeamRosterIdentity } from '@codecast/web/hooks/useTeamRoster';
 import { peopleOf } from '@codecast/shared/team/memberKind';
@@ -655,6 +656,7 @@ export const SETTINGS_PAGES: Record<string, { title: string; Page: ComponentType
   mail: { title: LANE_COPY.connections.mail, Page: MailPage },
   voice: { title: 'Voice', Page: VoicePage },
   phone: { title: PHONE_TITLE, Page: PhonePage },
+  agents: { title: 'Agents', Page: AgentsPage },
 } satisfies Record<MobileSettingsSection, { title: string; Page: ComponentType }>;
 
 const styles = themedStyles((Theme) => StyleSheet.create({
