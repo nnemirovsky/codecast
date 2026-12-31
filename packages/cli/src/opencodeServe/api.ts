@@ -241,7 +241,7 @@ export class OpencodeApi {
   /** Answer a form once. "gone" when the server no longer holds it, "invalid" (with the server's words) when it did not accept the answer. */
   async formReply(sessionId: string, formId: string, answer: Record<string, FormAnswerValue>): Promise<{ kind: "replied" } | { kind: "gone" } | { kind: "invalid"; message: string }> {
     try {
-      await this.call("POST", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}/reply`, { answer });
+      await this.call("POST", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}/reply`, { answer }, 15_000);
       return { kind: "replied" };
     } catch (err) {
       if (err instanceof OpencodeApiError && (err.status === 404 || err.status === 409)) return { kind: "gone" };
@@ -253,7 +253,7 @@ export class OpencodeApi {
   /** Cancel a form, telling its asker why. "gone" when it was settled already. */
   async formCancel(sessionId: string, formId: string, message: string): Promise<"cancelled" | "gone"> {
     try {
-      await this.call("DELETE", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}?message=${encodeURIComponent(message)}`);
+      await this.call("DELETE", `/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}?message=${encodeURIComponent(message)}`, undefined, 15_000);
       return "cancelled";
     } catch (err) {
       if (err instanceof OpencodeApiError && (err.status === 404 || err.status === 409)) return "gone";

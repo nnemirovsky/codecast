@@ -39,6 +39,9 @@ export interface ServePaths {
 
 const KEY_RE = /^(machine|p-[a-z0-9][a-z0-9._-]{0,40})$/;
 
+/** Is this the key of a server? A name in the folder that is not one (`<name>.json` of another kind of file) is nobody's server. */
+export const isServerKey = (key: string): boolean => KEY_RE.test(key);
+
 export function servePaths(key: string, dir: string = serveDir()): ServePaths {
   if (!KEY_RE.test(key)) throw new Error(`not an OpenCode server key: ${key}`);
   return {

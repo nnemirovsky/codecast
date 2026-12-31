@@ -1,6 +1,6 @@
 // What a look at the server may conclude, and how a session behaves at its edges: a run that begins while a look asks, a
-// host restarted mid-turn, a slow server, a stop before any run, a retry of a message long done. The server is the fake
-// 2.x one (testing/fakeServe.ts). Nothing here ran against a real OpenCode.
+// host restarted mid-turn, a slow server (and how long one is waited for), a stop before any run, a retry of a message long
+// done. The server is the fake 2.x one (testing/fakeServe.ts). Nothing here ran against a real OpenCode.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -19,7 +19,7 @@ let dir: string;
 const fakes: FakeServe[] = [];
 const sessions: OpencodeServeSession[] = [];
 
-beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-round2-")); });
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-looks-")); });
 afterEach(async () => {
   for (const s of sessions.splice(0)) await s.stop().catch(() => {});
   for (const f of fakes.splice(0)) f.stop();
@@ -215,5 +215,78 @@ describe("a form that cannot be shown", () => {
     const said = f.formCancels[0]!.message!;
     expect(said).toContain("Only a new session started in Terminal can answer it.");
     expect(said).not.toContain("OpenCode's terminal");
+  });
+});
+
+describe("a server that is alive and does not answer", () => {
+  const slowFor = (slowMs: number) => {
+    const f = serve();
+    let slow = false;
+    const asked: number[] = [];
+    const { session, events } = open(f, {
+      slowMs,
+      server: async () => {
+        asked.push(Date.now());
+        if (slow) throw new OpencodeServerSlowError("the OpenCode server for machine is running but does not answer: no answer (TimeoutError)");
+        return { conn: { baseUrl: f.url, auth: basicAuth(PW) }, key: "machine" };
+      },
+    });
+    const results = events.results;
+    return { f, session, results, setSlow: (v: boolean) => { slow = v; if (v) f.failActive = 1; } }; // one failed look lets the connection go, so the next asks for the server again
+  };
+
+  test("after its bound of only slow answers the turn is lost, and the person is told", async () => {
+    const { f, session, results, setSlow } = slowFor(500);
+    await session.ready;
+    f.startTurn(SES);
+    await pollUntil(() => session.status === "working", "working");
+    setSlow(true);
+    await pollUntil(() => results.length === 1, "the turn lost");
+    expect(results[0]).toMatchObject({ isError: true, error: { message: expect.stringContaining("OpenCode server stopped") } });
+  });
+
+  test("one answer starts the count again", async () => {
+    const { f, session, results, setSlow } = slowFor(2_500);
+    await session.ready;
+    f.startTurn(SES);
+    await pollUntil(() => session.status === "working", "working");
+    // Two stretches of slowness, each shorter than the bound, with an answer between them: together longer than the bound.
+    setSlow(true);
+    await wait(1_300);
+    setSlow(false);
+    f.failActive = 100; // its lists fail meanwhile: the server's proof is the only answer it gives
+    await wait(400);
+    setSlow(true);
+    await wait(1_300);
+    expect(results).toEqual([]);
+    expect(session.status).toBe("working");
+    // And an unbroken stretch past the bound does end it.
+    await pollUntil(() => results.length === 1, "the turn lost");
+  });
+});
+
+describe("a form settled while a look was asking about forms", () => {
+  test("is not asked about again from that look's older list", async () => {
+    const f = serve();
+    const { session } = open(f);
+    let shown = 0;
+    session.on("permission", () => { shown++; });
+    await session.ready;
+    await pollUntil(() => f.streams() > 0, "the event stream");
+    const form = f.askForm(SES, { title: "Questions", metadata: { kind: "question" }, fields: [{ key: "q0", title: "Runtime", description: "Which runtime?", type: "string", options: [{ value: "Bun", label: "Bun" }] }] });
+    await pollUntil(() => session.pending.length === 1, "the card");
+    // A look takes the list of forms (with the form on it) and is held before it reports.
+    let release!: () => void;
+    f.holdForms = new Promise<void>((r) => { release = r; });
+    const asked = f.requests.length;
+    await pollUntil(() => f.requests.slice(asked).some((r) => r.method === "GET" && r.path === `/api/session/${SES}/form`), "the look asking for forms");
+    // The person answers meanwhile, and the server settles the form.
+    expect(session.answer(form.id, { behavior: "allow", updatedInput: { answers: { "Which runtime?": "Bun" } } })).toBe(true);
+    await pollUntil(() => session.pending.length === 0, "the form settled");
+    f.holdForms = null;
+    release();
+    await wait(400);
+    expect(session.pending).toEqual([]);
+    expect(shown).toBe(1); // it was shown once, and not again from the older list
   });
 });

@@ -20,7 +20,7 @@ import { processStartOf } from "../processStart.js";
 import { parseListeningPort } from "../opencodeServer.js";
 import { spawnScoped } from "../memoryScope.js";
 import { readInfo, proveServer, readRecord, writeRecord, basicAuth, type Proof, type ProofDeps, type ServeRecord } from "./serverRecord.js";
-import { servePaths, type ServePaths } from "./paths.js";
+import { isServerKey, servePaths, type ServePaths } from "./paths.js";
 import { OpencodeApi, OpencodeServerSlowError } from "./api.js";
 
 export interface ServerHandle {
@@ -283,11 +283,14 @@ export async function releaseLease(key: string, id: string, opts: StopOptions = 
     // No session is left. A turn may still run (a host that died mid-turn), and one that only waits on a person never ends:
     // orphans.ts leaves a working one for a bounded time and interrupts the rest.
     const proof = await proveServer(paths, opts);
-    if (proof.kind === "ours") {
-      const api = new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch });
-      // A list that cannot be had is not an empty one: a turn may be running. It is judged as work nobody drives, under the same bound.
-      const active = await api.active().catch(() => null);
-      if ((await (await import("./orphans.js")).settleOrphans(api, paths, active, { log: opts.log, now: opts.now, orphanMs: opts.orphanMs })) === "wait") {
+    // Ours and too busy to answer is not an empty server: a turn may run in it. A list that cannot be had is the same. Both are work of unknown kind, under the bound.
+    if (proof.kind === "ours" || proof.kind === "unreachable") {
+      let listed: { api: OpencodeApi; active: Set<string> } | null = null;
+      if (proof.kind === "ours") {
+        const api = new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch });
+        listed = await api.active().then((active) => ({ api, active }), () => null);
+      }
+      if ((await (await import("./orphans.js")).settleOrphans(listed, paths, { log: opts.log, now: opts.now, orphanMs: opts.orphanMs })) === "wait") {
         opts.log?.(`[opencode-serve] the ${key} server has no session left but a turn is still running: not stopped`);
         return false;
       }
@@ -306,7 +309,7 @@ export async function sweepServers(opts: StopOptions = {}): Promise<string[]> {
   try { names = fs.readdirSync(opts.dir ?? servePaths("machine").dir); } catch { return stopped; }
   for (const name of names) {
     const key = /^(.+)\.json$/.exec(name)?.[1];
-    if (!key) continue;
+    if (!key || !isServerKey(key)) continue;
     try {
       if ((await releaseLease(key, "\0sweep", opts))) stopped.push(key);
     } catch {}
@@ -330,12 +333,15 @@ export function watchServers(opts: StopOptions & { everyMs?: number } = {}): () 
 /** The pids of every server this machine runs for sessions without a terminal, as their records name them. */
 export function serverPids(dir: string = servePaths("machine").dir): number[] {
   const pids: number[] = [];
-  try {
-    for (const name of fs.readdirSync(dir)) {
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { return pids; }
+  // One name that is no server's (a file of some other kind, a record that cannot be read) never ends the list.
+  for (const name of names) {
+    try {
       const key = /^(.+)\.json$/.exec(name)?.[1];
-      const record = key ? readRecord(servePaths(key, dir)) : null;
+      const record = key && isServerKey(key) ? readRecord(servePaths(key, dir)) : null;
       if (record) pids.push(record.pid);
-    }
-  } catch {}
+    } catch {}
+  }
   return pids;
 }

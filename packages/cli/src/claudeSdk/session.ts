@@ -83,6 +83,8 @@ export interface ClaudeSdkSessionEvents {
   result: [{ subtype: string; isError: boolean; text: string | null; error: SdkTurnError | null }];
   message: [SDKMessage];
   exit: [string];
+  /** OpenCode only: the host read its lists of open questions from the server for the first time. */
+  listed: [];
 }
 
 interface PendingPrompt {

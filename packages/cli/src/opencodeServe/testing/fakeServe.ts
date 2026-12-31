@@ -65,6 +65,10 @@ export interface FakeServe {
   holdForms: Promise<void> | null;
   /** The next reply to a form is refused with this message (the server's own validation: a count, a range, a pattern). */
   rejectFormReply: string | null;
+  /** The next replies to a form are answered with a 503 and change nothing: an answer that did not arrive. */
+  failFormReplies: number;
+  /** The next replies to a form are taken (the form settles) and never answered: an answer that was taken and whose own answer was lost. */
+  loseFormReplies: number;
   /** True: a prompt is taken but no run starts for it (a server slow to start one, or one that never does). */
   noTurn: boolean;
   /** While true no event reaches any stream: what a slow or dropped reader misses. */
@@ -104,7 +108,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
     port: 0, url: "", password: opts.password, pid: opts.pid ?? process.pid,
     stop: () => { state.dropStreams(); server.stop(true); },
     requests: [], sessions: new Map(), messages: [], permissions: new Map(), replies: [], running: new Set(),
-    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, holdForms: null, holdSession: null,
+    forms: new Map(), formReplies: [], formCancels: [], environments: new Map(), environmentUploads: [], commands: [], outcomes: new Map(), muted: false, failActive: 0, holdActive: null, noTurn: false, rejectFormReply: null, failFormReplies: 0, loseFormReplies: 0, holdForms: null, holdSession: null,
     askForm(sessionID, f) {
       const form: FakeForm = { id: nextId("frm"), sessionID, title: f.title ?? "Question", fields: f.fields, metadata: f.metadata ?? { kind: "question" } };
       state.forms.set(form.id, form);
@@ -165,6 +169,11 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
       }
       // Not OpenCode's: what a test running the server in another process reads of what it was asked.
       if (p === "/test/state") return json({ formReplies: state.formReplies, formCancels: state.formCancels, replies: state.replies, prompts: state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/prompt")).length });
+      // Not OpenCode's either: a test running the server in another process sets what it does (the in-process ones set the fields).
+      if (p === "/test/set" && method === "POST") {
+        for (const k of ["muted", "failFormReplies", "loseFormReplies", "failActive"] as const) if (k in (body ?? {})) (state as unknown as Record<string, unknown>)[k] = body[k];
+        return json({});
+      }
       if (p === "/api/command") return json({ location: { directory: "/" }, data: state.commands.map((name) => ({ name })) });
       if (p === "/api/form") return json({ location: { directory: "/" }, data: [...state.forms.values()] });
       if (p === "/api/session/active" && state.failActive > 0) { state.failActive--; return err("ServiceUnavailable", 503); }
@@ -245,6 +254,7 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
         const form = state.forms.get(formRoute[1]);
         if (!form || form.sessionID !== sid) return err("FormNotFoundError", 404, { formID: formRoute[1] });
         if (formRoute[2] && method === "POST") {
+          if (state.failFormReplies > 0) { state.failFormReplies--; return err("ServiceUnavailable", 503); }
           if (state.rejectFormReply) { const message = state.rejectFormReply; state.rejectFormReply = null; return err("FormInvalidAnswerError", 422, { message }); }
           const known = new Set(form.fields.map((f) => f.key));
           const bad = Object.keys(body?.answer ?? {}).find((k) => !known.has(k));
@@ -252,6 +262,10 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
           state.forms.delete(form.id);
           state.formReplies.push({ sessionID: sid, formID: form.id, answer: structuredClone(body.answer) });
           state.publish("form.replied", { id: form.id, sessionID: sid, answer: body.answer });
+          if (state.loseFormReplies > 0) {
+            state.loseFormReplies--;
+            await new Promise<never>((_, reject) => req.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+          }
           return new Response(null, { status: 204 });
         }
         if (!formRoute[2] && method === "DELETE") {

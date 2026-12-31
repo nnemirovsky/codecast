@@ -20,6 +20,7 @@ import { keepRecordText, keepSecondNames, keptDir, namesOnce } from "../workspac
 import { resumeLeavesSdkFolder } from "./resumeFolder.js";
 import { askAnswerFromPoll, AUTO_ALLOW_TOOLS, OWN_WORDS_PREFIX, planAnswerFromPoll, QUESTION_TOOLS } from "./pollAnswer.js";
 import type { CardLine, FormCards } from "../opencodeServe/formCard.js";
+import { dropSentLedger, killableUnder, loadFormCards, sentUnder, storeHolds } from "./opencodeParts.js";
 import type { SdkActivity, SdkImage, SdkPermissionAnswer, SdkPermissionRequest, SdkTurnError } from "./protocol.js";
 import { MINIMUM_CLAUDE_VERSION, versionAtLeast } from "./session.js";
 import { claudeTooOld, plainStartTrouble, SdkStartError } from "./startFailure.js";
@@ -188,7 +189,7 @@ export class ClaudeSdkBackend {
 
   /** The cards of OpenCode's forms, loaded with the first one; none without a way to write them. */
   private cards(): Promise<FormCards | null> {
-    return this.cardsOf ??= this.deps.post ? import("../opencodeServe/formCard.js").then((m) => new m.FormCards(this.deps.post!, this.deps.log)) : Promise.resolve(null);
+    return this.cardsOf ??= this.deps.post ? loadFormCards(this.deps.post, this.deps.log) : Promise.resolve(null);
   }
 
   /** Does this conversation run on the SDK backend? */
@@ -400,7 +401,11 @@ export class ClaudeSdkBackend {
     // A reattached host may hold prompts a previous daemon opened cards for; its state lists them.
     const replay = () => {
       for (const request of client.state?.pending ?? []) openPrompt(request);
-      if (opencode() && client.state) card((c) => c.retire(conversationId, new Set(client.state!.pending.map((p) => p.requestId))));
+      // The list as this state holds it, taken now: the card's own work runs a tick later, and a settle that follows in the same read is not this list's to act on.
+      if (opencode() && client.state?.listed) {
+        const open = new Set(client.state.pending.map((p) => p.requestId));
+        card((c) => c.retire(conversationId, open));
+      }
     };
     replay();
     client.on("state", replay);
@@ -512,7 +517,10 @@ export class ClaudeSdkBackend {
   async deliver(conversationId: string, messageId: string, text: string, uuid?: string, from: { machine?: boolean; lateResend?: boolean; forced?: boolean } = {}): Promise<"sent" | "answered" | "dropped"> {
     const client = await this.ensure(conversationId, { person: !from.machine || from.forced });
     if (!client) throw new Error(`no Claude SDK session for ${conversationId}`);
-    const poll = parsePollMessage(text);
+    const asked = parsePollMessage(text);
+    // An answer on the card an OpenCode form got a second time names that card's call: it answers the form.
+    const formId = asked?.tool_use_id && this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await this.cards())?.formOfCall(asked.tool_use_id) : undefined;
+    const poll = asked && formId ? { ...asked, tool_use_id: formId } : asked;
     const questions = (client.state?.pending ?? []).filter((p) => QUESTION_TOOLS.has(p.toolName));
     // Two can be open at once: the one the answer names, else the first.
     const question = questions.find((p) => p.toolUseId === poll?.tool_use_id) ?? questions[0];
@@ -553,10 +561,11 @@ export class ClaudeSdkBackend {
     const triedAt = sentAt[messageId];
     const sessionNow = this.bindings.get(conversationId)?.sessionId ?? client.sessionId;
     // What shows the send already arrived: the uuid Claude records the user line under, or the id OpenCode was sent it under.
-    const proof = this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await import("../opencodeServe/ledger.js")).sentAs(sessionNow, messageId) : uuid;
+    const agent = this.bindings.get(conversationId)?.spec.agent;
+    const proof = agent === "opencode" ? await sentUnder(sessionNow, messageId) : uuid;
     if (triedAt !== undefined && proof && await this.hasSent(conversationId, sessionNow, proof)) {
       this.setSentAt(conversationId, messageId, undefined);
-      this.deps.log(`[claude-sdk] msg ${messageId.slice(0, 8)} already reached Claude; not sending it again`);
+      this.deps.log(`[claude-sdk] msg ${messageId.slice(0, 8)} already reached ${agentName(agent)}; not sending it again`);
       return "sent";
     }
     if (triedAt === undefined) this.setSentAt(conversationId, messageId, Date.now());
@@ -572,7 +581,7 @@ export class ClaudeSdkBackend {
   /** Does the agent's record of the session hold the message sent under `proof`? OpenCode's is its server's store. */
   private async hasSent(conversationId: string, sessionId: string, proof: string): Promise<boolean> {
     const spec = this.bindings.get(conversationId)?.spec;
-    return spec?.agent === "opencode" ? (await (await import("../opencodeServe/hostSession.js")).hasOpencodeMessage(spec.opencodeProfile?.id, sessionId, proof)) === true : this.deps.transcriptHas(sessionId, proof);
+    return spec?.agent === "opencode" ? (await storeHolds(spec.opencodeProfile?.id, sessionId, proof)) === true : this.deps.transcriptHas(sessionId, proof);
   }
 
   private setSentAt(conversationId: string, messageId: string, at: number | undefined): void {
@@ -684,7 +693,7 @@ export class ClaudeSdkBackend {
       // A host still there is killed with everything under it, because Claude, with its input closed,
       // waits on its background tasks for good, and a host started next would share its files.
       // Not a server that session started again for its profile (opencodeServe/killList.ts): the others share it.
-      if (await alive()) for (const p of [pid!, ...(await import("../opencodeServe/killList.js")).hostKillList(await snapshotProcessTableAsync({ timeout: 10_000 }), pid!, (await import("../opencodeServe/serverProcess.js")).serverPids())]) try { process.kill(p, "SIGKILL"); } catch {}
+      if (await alive()) for (const p of [pid!, ...(await killableUnder(await snapshotProcessTableAsync({ timeout: 10_000 }), pid!))]) try { process.kill(p, "SIGKILL"); } catch {}
       await waitGone(2_000);
       // A host killed outright never unloaded its own job.
       if (hostState?.launchdLabel) stopLaunchdJob(hostState.launchdLabel);
@@ -705,7 +714,7 @@ export class ClaudeSdkBackend {
       if (state && await hostProcessAlive(state.pid, b.hostId, this.dir)) return false;
       cleanupDeadHost(b.hostId, this.dir, true);
       // Only a real end drops what a retry of a sent message is judged by: a start that failed leaves it, or the next try would send the message again under a new id.
-      if (ended && b.spec.agent === "opencode") void import("../opencodeServe/ledger.js").then((l) => l.dropLedger(b.sessionId)).catch(() => {});
+      if (ended && b.spec.agent === "opencode") void dropSentLedger(b.sessionId).catch(() => {});
       return true;
     };
     void sweep().then((done) => { if (!done) setTimeout(() => void sweep(), 5_000).unref?.(); });

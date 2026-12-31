@@ -1,4 +1,4 @@
-// What a look may conclude from the session's two clocks, how old a message id is, and how long a slow server is waited for.
+// What a look may conclude from the session's two clocks (busy and idle), and how old a message id is.
 // The server is the fake 2.x one (testing/fakeServe.ts). Nothing here ran against a real OpenCode.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
@@ -7,7 +7,6 @@ import * as path from "node:path";
 import { pollUntil } from "../test-helpers/pollUntil.js";
 import type { SdkTurnError } from "../claudeSdk/protocol.js";
 import type { SdkLaunchSpec } from "../claudeSdk/options.js";
-import { OpencodeServerSlowError } from "./api.js";
 import { idTime, opencodeId } from "./ledger.js";
 import { OpencodeServeSession, type OpencodeSessionOptions } from "./session.js";
 import { basicAuth } from "./serverRecord.js";
@@ -19,7 +18,7 @@ let dir: string;
 const fakes: FakeServe[] = [];
 const sessions: OpencodeServeSession[] = [];
 
-beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-round3-")); });
+beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-clocks-")); });
 afterEach(async () => {
   for (const s of sessions.splice(0)) await s.stop().catch(() => {});
   for (const f of fakes.splice(0)) f.stop();
@@ -106,47 +105,38 @@ describe("a look at a session that is busy and has not gone idle", () => {
   });
 });
 
-describe("a server that is alive and does not answer", () => {
-  const slowFor = (slowMs: number) => {
+describe("a session that could not be read just before a message was sent", () => {
+  test("has no baseline: an earlier run is not this message's, and only an idle time since the send says one came and went", async () => {
     const f = serve();
-    let slow = false;
-    const asked: number[] = [];
+    f.noTurn = true;
+    let failNext = false;
+    const flaky = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (failNext && String(url).endsWith(`/api/session/${SES}`) && (init?.method ?? "GET") === "GET") { failNext = false; throw new Error("no answer"); }
+      return fetch(url, init);
+    }) as typeof fetch;
     const { session, results } = open(f, {
-      slowMs,
-      server: async () => {
-        asked.push(Date.now());
-        if (slow) throw new OpencodeServerSlowError("the OpenCode server for machine is running but does not answer: no answer (TimeoutError)");
-        return { conn: { baseUrl: f.url, auth: basicAuth(PW) }, key: "machine" };
-      },
+      reconcileMs: 600_000, expectMs: 600_000,
+      server: async () => ({ conn: { baseUrl: f.url, auth: basicAuth(PW), fetch: flaky }, key: "machine" }),
     });
-    return { f, session, results, setSlow: (v: boolean) => { slow = v; if (v) f.failActive = 1; } }; // one failed look lets the connection go, so the next asks for the server again
-  };
-
-  test("after its bound of only slow answers the turn is lost, and the person is told", async () => {
-    const { f, session, results, setSlow } = slowFor(500);
     await session.ready;
+    // A run that began and ended before: its busy time is older than anything this message brings.
     f.startTurn(SES);
-    await pollUntil(() => session.status === "working", "working");
-    setSlow(true);
-    await pollUntil(() => results.length === 1, "the turn lost");
-    expect(results[0]).toMatchObject({ isError: true, error: { message: expect.stringContaining("OpenCode server stopped") } });
-  });
-
-  test("one answer starts the count again", async () => {
-    const { f, session, results, setSlow } = slowFor(2_500);
-    await session.ready;
-    f.startTurn(SES);
-    await pollUntil(() => session.status === "working", "working");
-    // Two stretches of slowness, each shorter than the bound, with an answer between them: together longer than the bound.
-    setSlow(true);
-    await wait(1_300);
-    setSlow(false);
-    await wait(400);
-    setSlow(true);
-    await wait(1_300);
+    f.endTurn(SES);
+    await wait(20);
+    failNext = true;
+    await session.sendMessage("m1", "hello");
+    expect(failNext).toBe(false);
+    // The look finds the session idle after an earlier run, nothing more: that run is not this message's.
+    await session.reconcile();
     expect(results).toEqual([]);
     expect(session.status).toBe("working");
-    // And an unbroken stretch past the bound does end it.
-    await pollUntil(() => results.length === 1, "the turn lost");
+    // A run that came and went after the send, with every event missed, is found by the idle time.
+    f.muted = true;
+    await wait(20);
+    f.startTurn(SES);
+    f.endTurn(SES);
+    await session.reconcile();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ isError: false, subtype: "success" });
   });
 });

@@ -55,12 +55,27 @@ const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim
 
 const cancel = (why: string): FormPlan => ({ kind: "cancel", why });
 
+// What reads as a secret is these words, and the expression below is built from them.
+const SECRET_WORDS = ["password", "passphrase", "passcode", "secrets?", "credentials?"];
+/** "<kind> key", with or without a separator. */
+const KEY_KINDS = ["api", "ssh", "private", "secret", "access"];
+/** "<kind> token": the kinds of token that are a credential. */
+const TOKEN_KINDS = ["access", "auth", "authentication", "api", "bearer", "personal[ _-]access", "oauth", "refresh", "secret", "github", "gitlab", "npm", "slack", "login", "session", "security", "jwt", "service", "deploy", "pat"];
+/** A token the person is asked to hand over. */
+const HAND_OVER = ["paste", "enter", "provide", "share", "send", "give", "type"];
+const alternatives = (words: string[]): string => `(?:${words.join("|")})`;
 /**
  * What reads as a field that collects a secret. OpenCode's own client matches the letters anywhere (elicitation.rs
  * CREDENTIAL), which cancels "Which tokenizer?" and "How many tokens should the summary be?". Whole words here, and a
  * token only when it is a credential: one with a word that makes it one before it, or one the person is asked to hand over.
  */
-const CREDENTIAL = /\b(?:password|passphrase|passcode|secrets?|credentials?|(?:api|ssh|private|secret|access)[ _-]?keys?)s?\b|\b(?:access|auth|authentication|api|bearer|personal[ _-]access|oauth|refresh|secret|github|gitlab|npm|slack|login|session|security|jwt|service|deploy|pat)[ _-]tokens?\b|\b(?:paste|enter|provide|share|send|give|type)\b[^.?!]{0,30}\btokens?\b|\b(?:your|my) tokens?\b|^\s*tokens?\W*$/i;
+const CREDENTIAL = new RegExp([
+  `\\b(?:${SECRET_WORDS.join("|")}|${alternatives(KEY_KINDS)}[ _-]?keys?)s?\\b`,
+  `\\b${alternatives(TOKEN_KINDS)}[ _-]tokens?\\b`,
+  `\\b${alternatives(HAND_OVER)}\\b[^.?!]{0,30}\\btokens?\\b`,
+  "\\b(?:your|my) tokens?\\b",
+  "^\\s*tokens?\\W*$",
+].join("|"), "i");
 /** A field named for one: `token`, `access_token`, `password`. */
 const CREDENTIAL_KEY = /(?:^|[_.-])(?:token|password|passwd|secret|passphrase|apikey)$/i;
 const looksSecret = (text: string): boolean => CREDENTIAL.test(text);
@@ -167,7 +182,7 @@ function answerOf(items: Item[], fixed: Record<string, FormAnswerValue>, a: SdkP
     // The person typed instead of picking. Those words are the answer to each question that has a place for words.
     const words = a.message.startsWith(OWN_WORDS_PREFIX) ? a.message.slice(OWN_WORDS_PREFIX.length).trim() : null;
     const given = words ? typedGiven(items, words) : null;
-    if (!words || !given) return { kind: "cancel", message: a.message, said: words ? `${OWN_WORDS_PREFIX}${words}` : a.message.startsWith("The user dismissed") ? "The user dismissed the question." : undefined };
+    if (!words || !given) return { kind: "cancel", message: a.message, said: words ? `${OWN_WORDS_PREFIX}${words}` : a.message.startsWith("The user dismissed") ? "The user dismissed the question." : a.message };
     const out = fromGiven(items, fixed, given);
     // Words no question had a place for are passed on to the asker, and the card says they were.
     return out.kind === "cancel" ? { ...out, message: a.message.startsWith(OWN_WORDS_PREFIX) ? `${a.message} (${out.message})` : out.message, said: `${OWN_WORDS_PREFIX}${words}` } : out;

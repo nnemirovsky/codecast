@@ -418,4 +418,15 @@ describe("a server nobody uses is found by the sweep that goes on running", () =
     expect(serverPids(dir).sort()).toEqual([a.record.pid, b.record.pid].sort());
     expect(serverPids(path.join(dir, "no-such"))).toEqual([]);
   });
+
+  test("a file of another kind among the records, even one listed before the server's, does not hide a server from the kill list", async () => {
+    const h = await ensure("machine");
+    // Names that end in .json and are no server's key: the cards ledger used to be one, and a name no key can have threw out of the whole loop.
+    for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(dir, `${i % 2 ? "Form" : "form"}-cards-${i}.json`), "{}");
+    fs.mkdirSync(path.join(dir, "cards"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "cards", "forms.json"), "{}");
+    expect(serverPids(dir)).toEqual([h.record.pid]);
+    // The sweep goes through the same names: it stops the one server nobody holds a lease on, and nothing else is touched.
+    expect(await sweepServers({ dir })).toEqual(["machine"]);
+  });
 });

@@ -79,6 +79,18 @@ describe("a run nobody drives", () => {
     expect(await dead(h.record.pid)).toBe(true);
   });
 
+  test("a server too busy to answer, with a turn in it, is work of unknown kind: kept for the bound, stopped after it", async () => {
+    const silent = (async () => { throw new Error("busy"); }) as unknown as typeof fetch;
+    const { h } = await orphaned("a long job");
+    expect(await releaseLease("machine", "host", { dir, fetch: silent })).toBe(false);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    expect(fs.existsSync(servePaths("machine", dir).orphaned)).toBe(true);
+    expect(await sweepServers({ dir, fetch: silent, now: Date.now() + ORPHAN_WORK_MS - 60_000 })).toEqual([]);
+    expect(isPidAlive(h.record.pid)).toBe(true);
+    expect(await sweepServers({ dir, fetch: silent, now: Date.now() + ORPHAN_WORK_MS + 60_000 })).toEqual(["machine"]);
+    expect(await dead(h.record.pid)).toBe(true);
+  });
+
   test("the bound is two hours", () => {
     expect(ORPHAN_WORK_MS).toBe(2 * 60 * 60_000);
   });

@@ -139,6 +139,7 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
     status: session.status,
     init: session.init,
     pending: session.pending,
+    ...("listed" in session && session.listed ? { listed: true } : {}),
     lastError: session.lastError,
     activity: session.activity,
     startedAt,
@@ -178,6 +179,7 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
     broadcast({ type: "permission", request });
     persist();
   });
+  session.on("listed", changed);
   session.on("permission_settled", (requestId, by, text) => {
     broadcast({ type: "permission_settled", requestId, by, ...(text ? { text } : {}) });
     persist();

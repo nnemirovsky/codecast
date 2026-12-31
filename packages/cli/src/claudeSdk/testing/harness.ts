@@ -52,15 +52,17 @@ export function fakeWorld(recordings: string[], extraEnv: Record<string, string>
   };
 }
 
-export function until<T>(fn: () => T | undefined | null | false, ms = 30_000, what = "condition"): Promise<T> {
+/** Waits for `fn` to answer something truthy. An async `fn` is waited for too: a promise is always truthy, so it must not be tested as the answer. */
+export function until<T>(fn: () => T | undefined | null | false | Promise<T | undefined | null | false>, ms = 30_000, what = "condition"): Promise<T> {
   const deadline = Date.now() + ms;
   return new Promise((resolve, reject) => {
-    const tick = () => {
-      const v = fn();
+    const tick = async () => {
+      let v: T | undefined | null | false;
+      try { v = await fn(); } catch (err) { return reject(err); }
       if (v) return resolve(v as T);
       if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${what}`));
       setTimeout(tick, 25);
     };
-    tick();
+    void tick();
   });
 }

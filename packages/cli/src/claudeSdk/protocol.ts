@@ -56,6 +56,8 @@ export interface SdkHostState {
   status: SdkHostStatus;
   init: SdkInitInfo | null;
   pending: SdkPermissionRequest[];
+  /** OpenCode only: `pending` was read from the server at least once. Before that it is empty because nothing was asked, not because nothing is open. */
+  listed?: boolean;
   /** The last turn's failure, if it ended on one (limit, billing, auth). Cleared by the next send. */
   lastError: SdkTurnError | null;
   /** The latest activity, replayed to a reconnecting daemon. */
