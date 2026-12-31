@@ -135,6 +135,7 @@ import { KEY_STORE, LoginWatch, stillGoing, type Heard } from "./remote/loginsGo
 import { AGENT_AUTH_WATCH_FILES, agentAuthHostKey, agentAuthPushGroups, agentAuthWatchDirs, assertNoLaptopPaths, bundleHash, collectAgentAuthBundle, describeBundle, laptopHome, planAgentAuthPush } from "./remote/agentAuth.js";
 import { primeGhToken } from "./remote/ghLogin.js";
 import { keptLoginNote } from "./remote/agentAuthOutcome.js";
+import { AutoWake } from "./cloud/autoWake.js";
 import { reachableCredentialHosts, dialRemoteHost, dialsWithoutWaking, hostForDevice, noteDialError, reachableRemoteHost, readHosts, sshReachable, toRemoteHost, type CloudHost } from "./browser/cloudHost.js";
 import {
   AGENT_BRIDGE_REFUSED_EXIT, AGENT_BRIDGE_TICK_MS, HOST_AGENT_SOCK, agentBridgeArgs, hostAgentSocket, hostAgentSocketEnv,
@@ -347,7 +348,7 @@ import { harnessRefreshDue, markHarnessRefreshed } from "./harnessRefreshStamp.j
 import { decideSourceRestart, type SourceRestartState } from "./sourceRestart.js";
 import { startShadowFsmonitorReaper } from "./shadowFsmonitorReap.js";
 import { blankStartRefusal, forgetRemakeFailure, isolatedResumeCwd, isolatedWorktree, remakeFailure } from "./isolatedStart.js";
-import { createWorktreeLegacy, type WorktreeResult } from "./worktreeLegacy.js";
+import { createWorktreeEitherRoute, type WorktreeResult } from "./worktreeLegacy.js";
 import { BUILD_ID_VALUE_RE, daemonBuildUnchanged } from "./daemonBuildGate.js";
 import { decideEscape, interruptKeysForClient, turnLooksActive } from "./escapeInterrupt.js";
 import { markSynced, markExamined, updateSyncRecord, getSyncRecord, findUnsyncedFilesAsync, endsMidLine, type SyncRecord } from "./syncLedger.js";
@@ -4432,35 +4433,6 @@ const REMOTE_CRED_CHANGE_TICK_MS = 60 * 1000;
  * at the next move anyway (refreshRemoteCredential runs at move time, and
  * provisioning pushes one too).
  */
-// One wake per device at a time, and one "no registry entry" line per device
-// rather than one per beat: the stamp stays set until the host's own beat
-// clears it, so every 30s beat would otherwise repeat the same story.
-const cloudWakeInFlight = new Set<string>();
-const cloudWakeUnknownLogged = new Set<string>();
-async function wakeCloudDevice(deviceId: string, label?: string): Promise<void> {
-  if (isRemoteDevice() || cloudWakeInFlight.has(deviceId)) return;
-  const host = hostForDevice(deviceId);
-  if (!host) {
-    if (!cloudWakeUnknownLogged.has(deviceId)) {
-      cloudWakeUnknownLogged.add(deviceId);
-      log(`[CLOUD] work is waiting for ${label ?? deviceId.slice(0, 8)} but this machine's host registry has no entry for it — another machine (or \`cast hosts wake\`) must boot it`);
-    }
-    return;
-  }
-  cloudWakeInFlight.add(deviceId);
-  try {
-    log(`[CLOUD] waking ${host.id} (${label ?? deviceId.slice(0, 8)}) — work is queued for it`);
-    // Through the host reports, like the web's Wake button: "wake running",
-    // then its outcome, reach the host's row, and the session waiting on this
-    // host shows each as it happens.
-    const res = await (await hostReports()).run(deviceId, "wake", ["cloud", "wake", host.id], 6 * 60 * 1000);
-    if (res.ok) log(`[CLOUD] ${host.id} is up: ${res.tail.split(" · ").pop()}`);
-    else log(`[CLOUD] wake of ${host.id} failed (exit ${res.code}): ${res.tail}`, "warn");
-  } finally {
-    cloudWakeInFlight.delete(deviceId);
-  }
-}
-
 /** Where this laptop's credentials are pushed: every reachable host but a CI machine (reachableCredentialHosts). */
 async function reachableTransferHosts(): Promise<RemoteHost[]> {
   return reachableCredentialHosts(listScalewayHosts());
@@ -4528,6 +4500,8 @@ async function hostReports(): Promise<import("./cloud/hostReports.js").HostRepor
   return hostReportsInstance;
 }
 const HOST_REPORT_INTERVAL_MS = 15 * 60_000;
+/** Starts the sleeping hosts the server lists as having work waiting (cloud/autoWake.ts). */
+const autoWake = new AutoWake({ isRemoteDevice, hostForDevice, hostReports, log });
 let hostReadinessReporter: import("./cloud/hostReadiness.js").HostReadinessReporter | null = null;
 // Loaded on the first heartbeat, off the daemon's boot graph (bench/bootGraph.guard.test.ts).
 let lineSlotsReporter: import("./lineSlots.js").LineSlotsReporter | null = null;
@@ -6144,7 +6118,7 @@ async function sendHeartbeat(): Promise<void> {
     // blocks this loop. Off the beat, fire-and-forget.
     if (Array.isArray(data.wake_devices) && data.wake_devices.length > 0) {
       for (const w of data.wake_devices as Array<{ device_id: string; label: string | null }>) {
-        void wakeCloudDevice(w.device_id, w.label ?? undefined);
+        void autoWake.wake(w.device_id, w.label ?? undefined);
       }
     }
     void ensureProfileStores("heartbeat");
@@ -10922,44 +10896,24 @@ async function stopWorktreePools(): Promise<void> {
  *   2. LEGACY: minimal git worktree + .wt-setup-files copy. Preserved
  *      verbatim for repos that haven't opted in.
  *
- * On any failure of the new path, we fall through to the legacy path so the
- * daemon never regresses below pre-integration capability.
+ * On a failure of the new path, we fall through to the legacy path so the
+ * daemon never regresses below pre-integration capability, except where the
+ * legacy copy would be wrong: a repository with [setup.starter], or whose
+ * unreadable manifest speaks of starters, never takes the legacy route,
+ * whatever failed (its copy knows nothing of starters).
  */
 async function createWorktree(
   repoRoot: string,
   name: string,
 ): Promise<WorktreeResult | { error: string }> {
-  const manifestPath = path.join(repoRoot, ".codecast/workspace.toml");
-  let newPathError: string | undefined;
-  if (fs.existsSync(manifestPath)) {
-    try {
-      // This repo creates worktrees, so it earns a warm pool. Registering here
-      // (not from a repo scan) is how the daemon learns which repos are worth
-      // pre-building for; acquireWorkspace below claims a warm slot when one is
-      // ready and records this create so the pool re-arms for a burst.
-      void registerWorktreePool(repoRoot).catch(() => {});
-      const ws = await import("./workspace/index.js");
-      const result = await ws.acquireWorkspace(repoRoot, name);
-      log(
-        `[WORKTREE] new-path: ${name} state=${result.workspace.state} detected=${result.workspace.manifest.detected ?? "none"}`,
-      );
-      if (result.workspace.state === "ready") {
-        return ws.toWorktreeResult(result.workspace);
-      }
-      // Broken contract — log details and fall through to legacy as safety net.
-      const failures = result.workspace.contract?.checks
-        .filter((c) => !c.ok)
-        .map((c) => `${c.name}${c.reason ? `: ${c.reason}` : ""}`)
-        .join("; ");
-      log(`[WORKTREE] new-path ${name} broken, falling back. failures: ${failures}`);
-    } catch (err) {
-      newPathError = (err as Error).message;
-      log(`[WORKTREE] new-path ${name} threw, falling back: ${newPathError}`);
-    }
-  }
-  const legacy = createWorktreeLegacy(repoRoot, name, log);
-  // The workspace's own error says why far better than the legacy retry's.
-  return "error" in legacy && newPathError ? { error: newPathError } : legacy;
+  return createWorktreeEitherRoute(repoRoot, name, {
+    log,
+    // This repo creates worktrees, so it earns a warm pool. Registering here
+    // (not from a repo scan) is how the daemon learns which repos are worth
+    // pre-building for; acquireWorkspace claims a warm slot when one is
+    // ready and records this create so the pool re-arms for a burst.
+    onManifest: () => void registerWorktreePool(repoRoot).catch(() => {}),
+  });
 }
 
 

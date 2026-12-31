@@ -12,9 +12,11 @@ import { ORG_SYNC_COLLECTIONS } from "./clientSyncRegistry.org";
 import { POOL_SYNC_COLLECTIONS } from "./clientSyncRegistry.pool";
 import { ANSWER_SYNC_COLLECTIONS } from "./clientSyncRegistry.answers";
 import { RECAP_SYNC_COLLECTIONS } from "./clientSyncRegistry.recap";
+import { PLAN_REVIEW_REPLICATION, PLAN_REVIEW_SYNC_COLLECTIONS } from "./clientSyncRegistry.planReview";
 import { MESSAGE_GIST_SYNC_COLLECTIONS } from "./clientSyncRegistry.messageGists";
 import { NARRATIVE_SYNC_COLLECTIONS } from "./clientSyncRegistry.narrative";
 import { CODE_CHANGE_REPLICATION, CODE_CHANGE_SYNC_COLLECTIONS } from "./clientSyncRegistry.codeChanges";
+import { TEMPORARY_REPLICATION, TEMPORARY_SYNC_COLLECTIONS } from "./clientSyncRegistry.temporary";
 import { SETTINGS_SYNC_SINGLETONS } from "./clientSyncRegistry.settings";
 import { DATA_SCOPE } from "./clientSyncRegistry.scope";
 import { thinPullRequestRow, thinTaskRow } from "../lib/detailRows";
@@ -364,10 +366,12 @@ export const CLIENT_SYNC_REGISTRY = {
   ...ORG_SYNC_COLLECTIONS,
   ...POOL_SYNC_COLLECTIONS,
   ...RECAP_SYNC_COLLECTIONS,
+  ...PLAN_REVIEW_SYNC_COLLECTIONS,
   ...ANSWER_SYNC_COLLECTIONS,
   ...MESSAGE_GIST_SYNC_COLLECTIONS,
   ...NARRATIVE_SYNC_COLLECTIONS,
   ...CODE_CHANGE_SYNC_COLLECTIONS,
+  ...TEMPORARY_SYNC_COLLECTIONS,
   ...SETTINGS_SYNC_SINGLETONS,
   // The decision queue (cast decide). Answering is local-first: the action
   // flips status on the draft and the resolution fields ride the generic
@@ -838,19 +842,6 @@ export const CLIENT_SYNC_REGISTRY = {
     localFirst: true,
   },
   ...CHAT_SYNC_COLLECTIONS,
-  // Per-session read marks (sessionReads.listMine): where the viewer's
-  // attention stopped in each conversation. Unread is DERIVED from the mark
-  // against the session's own updated_at (shared isSessionUnread), never
-  // stored, so an ack and a new turn cannot disagree. A delta overlay because
-  // the query carries a bounded window of the newest marks; altKey lets the
-  // server row supersede the `sessionread-<id>` stub the optimistic ack wrote.
-  sessionReads: {
-    persistence: { kind: "collection", key: "sessionReads" },
-    localFirst: true,
-    sync: { isDelta: true, altKey: "conversation_id" },
-    indexes: "_id, conversation_id",
-    feeds: ["sessionReads.listMine"],
-  },
   // How loudly the viewer hears each session they set one for
   // (sessionWatch.listMine): every message, needs input, or muted. Keyed
   // `sn:<conversation id>` on the server row and the optimistic one alike, so
@@ -896,7 +887,6 @@ export const CLIENT_SYNC_REGISTRY = {
   // ── Tier-2 collections: surfaces that used to render from a live query ──
   // Each is ONE entry. The Dexie table, the sync defaults, the {} at boot, the
   // typed store slot and the feed-leakage guard all derive from it.
-
   // Triggers (agent_tasks). A snapshot sync (absence = deleted) by default; the
   // web feeder (a recent tail) and the triggers page's history read pass
   // isDelta. localFirst: the pause/resume/run-now/
@@ -2318,7 +2308,6 @@ export const COLLECTION_LIVE_FIELDS: Record<string, ReadonlySet<string>> = Objec
     .map(([key, entry]) => [key, new Set(entry.persistence!.liveFields)])
 );
 
-
 // Boot-hydration apply lists, derived so a persisted key can never silently
 // skip hydration (the bug class of ct-34920 and the buckets label pop-in):
 // every persisted key lands in exactly one of critical / deferred / manual.
@@ -2636,6 +2625,7 @@ export const REPLICATION_CLASSIFICATION: Record<ClientSyncStoreKey, "shared" | "
   wallet: "shared",
   myVoiceprint: "shared",
   myPhone: "shared",
+  ...TEMPORARY_REPLICATION,
   orgTree: "shared",
   viewerRoles: "shared",
   orgHealth: "shared",
@@ -2652,6 +2642,7 @@ export const REPLICATION_CLASSIFICATION: Record<ClientSyncStoreKey, "shared" | "
   quoteDrafts: "shared",
   projectUpdates: "shared",
   ...REPO_ICON_REPLICATION,
+  ...PLAN_REVIEW_REPLICATION,
   ...TRACKER_REPLICATION,
   externalEvents: "shared",
   changeStories: "shared",
