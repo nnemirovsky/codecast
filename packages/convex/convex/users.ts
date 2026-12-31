@@ -4001,9 +4001,7 @@ export const setClaudeBackend = mutation({
     api_token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const userId = args.api_token ? await getAuthenticatedUserId(ctx, args.api_token) : await getAuthUserId(ctx);
-    if (!userId) throw new Error("Not authenticated");
-    await ctx.db.patch(userId, { claude_backend: args.backend });
+    await saveAgentBackend(ctx, { agent: "claude", ...args });
     return { claude_backend: args.backend };
   },
 });
