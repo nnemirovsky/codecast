@@ -61,7 +61,7 @@ describe("the result the daemon writes when it closes a card for an OpenCode que
   });
 
   test("a card closed with no one waiting says so in a short label, and reads as no answer", () => {
-    for (const closed of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) {
+    for (const closed of ["The question is closed: nobody waits for it", "The question is closed: the session ended", "The question is closed: your answer was lost", "The question is closed: answer not accepted"]) {
       expect(parsePollAnswers([runtime], closed)).toEqual({});
       expect(pollClosedLabel({ content: closed }, {})).toBe(closed);
     }

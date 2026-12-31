@@ -52,7 +52,7 @@ describe("a result the SDK backend writes when a message is no answer", () => {
   });
 
   test("the close the daemon writes for an OpenCode question nobody waits on is no answer either", async () => {
-    for (const text of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) {
+    for (const text of ["The question is closed: nobody waits for it", "The question is closed: the session ended", "The question is closed: your answer was lost", "The question is closed: answer not accepted"]) {
       const w = await world();
       const s = await working(w);
       await w.ask(s, MERGE + 30_000);
@@ -175,7 +175,7 @@ describe("the words the filter matches are the ones the CLI writes", () => {
     const backend = read("../../cli/src/claudeSdk/backend.ts");
     for (const t of ["The user replied in chat instead of answering", "The user answered in their own words instead of picking an option:", "The user dismissed the question"]) expect(backend).toContain(t);
     const card = read("../../cli/src/opencodeServe/formCard.ts");
-    for (const t of ["The question is closed: nobody waits for it", "The question is closed: the session ended"]) expect(card).toContain(t);
+    for (const t of ["The question is closed: nobody waits for it", "The question is closed: the session ended", "The question is closed: your answer was lost", "The question is closed: answer not accepted"]) expect(card).toContain(t);
     const daemon = read("../../cli/src/daemon.ts");
     for (const t of ["Timed out in the terminal", "Closed in the terminal", "Answered from the app"]) expect(daemon).toContain(t);
   });
