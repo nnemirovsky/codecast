@@ -15,6 +15,24 @@ export function serveRefusal(stdout: string | null): string | null {
   return major < 2 ? OPENCODE_1X_WHY : null;
 }
 
+/** The one major version whose routes this client speaks (read from OpenCode 2.5.1's protocol package). */
+export const SERVE_MAJOR = 2;
+
+/**
+ * A server we adopted keeps the version it started with until its last session leaves, while the OpenCode on disk may
+ * have been updated since. A call made for one major version is never sent to a server of another: same major means the
+ * same routes, anything else (or a server that did not say) leaves the session in the terminal, with the reason.
+ * `binaryStdout` is `opencode --version` and `serverVersion` is what the server itself reported at start.
+ */
+export function dialectRefusal(binaryStdout: string | null, serverVersion: string | undefined): string | null {
+  const binary = binaryStdout === null ? null : opencodeMajorVersion(binaryStdout);
+  if (binary !== null && binary !== SERVE_MAJOR) return `This Codecast runs OpenCode ${SERVE_MAJOR} without a terminal, and this OpenCode is version ${binary}, so the session runs in the terminal.`;
+  const server = serverVersion === undefined ? null : opencodeMajorVersion(serverVersion);
+  if (server === null) return "The OpenCode server this machine runs did not say which version it is, so the session runs in the terminal.";
+  if (server !== SERVE_MAJOR) return `The OpenCode server this machine runs is version ${server}, not ${SERVE_MAJOR}, so the session runs in the terminal.`;
+  return null;
+}
+
 // ── The terminal's launch argv, read for a server session ────────────────────
 
 export interface ParsedOpencodeArgs {
@@ -64,10 +82,14 @@ export function parseOpencodeArgs(args: string[]): ParsedOpencodeArgs {
  *   terminal launch                         server session
  *   --auto (codecast's default launch)      the host answers `once` to each request not marked required;
  *                                           a required one opens the usual card
- *   no --auto (autoApprove: false)          every request opens a card
+ *   (the terminal has no other launch:      buildLaunchArgs adds --auto to every OpenCode pane, and the pane's mode
+ *    set_permission_mode presses a Claude    cannot be changed from the app)
+ *    footer key and cannot move OpenCode's)
  *   mode "bypassPermissions" (the app)      as --auto
- *   mode "default" (the app)                as no --auto
- *   any other mode (plan, acceptEdits, ...) refused with the reason: OpenCode has no such mode
+ *   mode "default" (the app)                every request opens a card: the one place a server session can do what a
+ *                                           terminal one cannot, since the terminal cannot be switched off auto
+ *   any other mode (plan, acceptEdits, ...) refused with the reason: OpenCode has no such mode, as the terminal
+ *                                           cannot reach one either
  */
 export const PERMISSION_MODE_AUTO = "bypassPermissions";
 export const PERMISSION_MODE_ASK = "default";

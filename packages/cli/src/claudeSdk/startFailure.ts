@@ -8,8 +8,8 @@ const TROUBLES: Array<[RegExp, (agent: string) => string]> = [
   [/EACCES|permission denied|operation not permitted/i, (agent) => `this machine does not let ${agent} open a file it needs`],
 ];
 
-export function plainStartTrouble(raw: string, agent: "claude" | "grok" = "claude"): string {
-  const name = agent === "grok" ? "Grok" : "Claude";
+export function plainStartTrouble(raw: string, agent: "claude" | "grok" | "opencode" = "claude"): string {
+  const name = agent === "grok" ? "Grok" : agent === "opencode" ? "OpenCode" : "Claude";
   // A host that died before it listened leaves "connect ENOENT <its socket>", which says nothing of why.
   const said = raw.replace(/\bconnect E[A-Z]+ \S+/g, "");
   return TROUBLES.find(([pattern]) => pattern.test(said))?.[1](name) ?? `${name} stops while it is starting`;

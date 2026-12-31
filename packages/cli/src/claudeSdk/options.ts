@@ -15,8 +15,9 @@ export { SDK_SESSION_ENV };
 
 
 export interface SdkLaunchSpec {
-  /** Which agent the host drives: Claude through the Agent SDK (the default), or Grok over ACP (grokSession.ts). */
-  agent?: "claude" | "grok";
+  /** Which agent the host drives: Claude through the Agent SDK (the default), Grok over ACP (grokSession.ts), or
+   *  OpenCode 2.x through its profile's `opencode serve` (opencodeServe/session.ts). */
+  agent?: "claude" | "grok" | "opencode";
   /** The conversation this session belongs to, for the daemon's bookkeeping. */
   conversationId: string | null;
   /** The Claude session id: a fresh id to create, or the saved session to resume. */
@@ -33,6 +34,8 @@ export interface SdkLaunchSpec {
   /** The Claude provider profile the session runs under (claudeProfileLaunch.ts),
    *  resolved to its config dir at every launch. */
   claudeProfile?: { id: string; model?: string };
+  /** The OpenCode provider profile the session runs under (opencodeProfileLaunch.ts): its server, store and keys. */
+  opencodeProfile?: { id: string; model?: string };
   /** Legacy saved field. Hosts ignore it and resolve their wrapper at launch. */
   spawnPrefix?: string[];
 }

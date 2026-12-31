@@ -6415,11 +6415,12 @@ async function startGrokDirectSession(o: { conversationId: string; sessionId: st
 async function switchConversationBackend(conversationId: string, sessionIdHint: string | undefined, target: "sdk" | "tmux", interrupt: boolean, projectPath: string | undefined): Promise<{ result?: string; error?: string }> {
   const { readTranscriptCwd } = await import("./reconciliation.js");
   const sessionId = claudeSdkBackend?.sessionFor(conversationId) ?? buildReverseConversationCache(readConversationCache())[conversationId] ?? sessionIdHint;
+  if (claudeSdkBackend?.specFor(conversationId)?.agent === "opencode") return { error: "An OpenCode session cannot move between the terminal and No terminal yet" };
   if (!sessionId || !CLAUDE_UUID_RE.test(sessionId)) return { error: `No session for ${conversationId}` };
   if (target === "sdk" && !claudeSdkBackend) return { error: "This daemon has no direct backend; update codecast" };
   const transcript = newestSessionFile(sessionId) ?? findSessionFile(sessionId, { staleOk: true });
   // Which agent runs the session: the host's spec when it runs direct, else its transcript.
-  const agent: "claude" | "grok" = claudeSdkBackend?.specFor(conversationId)?.agent ?? (transcript?.agentType === "grok" ? "grok" : "claude");
+  const agent = (claudeSdkBackend?.specFor(conversationId)?.agent as "claude" | "grok" | undefined) ?? (transcript?.agentType === "grok" ? "grok" : "claude");
   if (transcript && transcript.agentType !== "claude" && transcript.agentType !== "grok") return { error: `A ${transcript.agentType} session has no direct backend` };
   const config = readConfig() ?? {};
   const binary = launchBinary(agent, { warn: log });
@@ -7991,6 +7992,13 @@ async function executeRemoteCommand(
           }
         }
 
+        // An OpenCode 2.x session without a terminal runs in its profile's server through a host (opencodeServe/start.ts):
+        // a start the person did not ask for, or one that failed before any message, goes on in tmux below, and says why.
+        if (agentType === "opencode" && conversationId && cwd && claudeSdkBackend) {
+          const sdkSession = await (await import("./opencodeServe/start.js")).tryStartOpencode({ backend: claudeSdkBackend, conversationId, cwd, binary, binaryArgs, env: stableEnvVars, profile: opencodeProfile ? { id: opencodeProfile.id, model: opencodeProfile.model } : undefined, requested: parsed.backend, config: activeConfig ?? config, told: (c, t) => showSdkStartRefusal(c, t), bind: bindSdkSession, log });
+          if (sdkSession) { result = JSON.stringify({ sdk_session: sdkSession, agent_type: agentType, project_path: cwd }); break; }
+        }
+
         if (!hasTmux()) {
           error = "tmux is not installed";
           break;
@@ -8938,7 +8946,7 @@ async function executeRemoteCommand(
         // reconstitution and blank-pane paths below would put it in two backends at once, or bind
         // the conversation to a session no process runs. Forks and agent switches go on below.
         if (conversationId && claudeSdkBackend && await claudeSdkBackend.ownsIn(conversationId, parsed.project_path, parsed.force_reconstitute === true) && !parsed.fork && !parsed.switch_agent && !parsed.parent_session_id
-          && (!parsed.agent_type || fromConvexAgentType(parsed.agent_type) === "claude")) {
+          && (!parsed.agent_type || ["claude", "opencode"].includes(fromConvexAgentType(parsed.agent_type)))) {
           try {
             const client = await claudeSdkBackend.ensure(conversationId, { userInitiated: true });
             const sdkSession = claudeSdkBackend.sessionFor(conversationId);
@@ -28351,7 +28359,7 @@ async function deliverMessageIntoSession(
     // settles this send by id (deliveryEchoLedger), never by its words. Grok
     // records no client id, so its echo pairs by the words, as from its pane.
     const uuid = deliveryRecordUuid(messageId, "codecast-sdk");
-    const grok = claudeSdkBackend.specFor(conversationId)?.agent === "grok";
+    const grok = (claudeSdkBackend.specFor(conversationId)?.agent ?? "claude") !== "claude";
     deliveryEchoLedger().expect({ messageId, conversationId, payload: content, ...(grok ? {} : { exactUuid: uuid }) });
     // A machine's message never answers the question the agent asked the person: held, not retried.
     const outcome = await claudeSdkBackend.deliver(conversationId, messageId, content, uuid, { machine: isMachineSent(messageId), lateResend: isLateResend(messageId), forced: isForcedPastDialog(messageId) }).catch((err) => {
@@ -33132,11 +33140,12 @@ async function main(): Promise<void> {
     // A Claude account pin is Claude's; a Grok host carries only its provider keys.
     shellPrefix: async (account, agent, pinBy, spec) => agent === "grok"
       ? providerKeySourcePrefix("grok", CONFIG_DIR)
+      : agent === "opencode" ? "" // its host builds the profile's own environment
       : `${((spec?.claudeProfile ? await claudeProfileLaunchFor(syncServiceRef, spec.conversationId ?? undefined, spec.claudeProfile) : null) ?? await launchAccountOf(spec?.conversationId ?? undefined, account, log, { pinBy })).prefix}${providerKeySourcePrefix("claude", CONFIG_DIR)}`,
     activity: (convId, sessionId, a, launchToken) => {
       const spec = claudeSdkBackend?.specFor(convId);
       const cwd = spec?.cwd;
-      const transcriptPath = spec?.agent === "grok"
+      const transcriptPath = spec?.agent && spec.agent !== "claude"
         ? findSessionFile(sessionId, { staleOk: true })?.path
         : claudeTranscriptFor(sessionId) ?? (cwd ? claudeTranscriptAt(localClaudeProjectDirName(cwd), sessionId) : undefined);
       hookStatusGate.deliver(sessionId, normalizeHookStatus({
@@ -33175,7 +33184,7 @@ async function main(): Promise<void> {
         permissionSettling.set(sessionId, (permissionSettling.get(sessionId) ?? 0) + 1);
         // The rule reads Claude's setting, so it decides Claude sessions only; a Grok
         // session on this backend keeps the mode its own launch flags chose.
-        const neverAsks = claudeSdkBackend?.specFor(convId)?.agent !== "grok"
+        const neverAsks = (claudeSdkBackend?.specFor(convId)?.agent ?? "claude") === "claude"
           && claudeNeverAsks(input.toolName, claudeSdkBackend?.permissionModeFor(convId), readConfig());
         const settled = await settleOrNeverAsk(syncService, convId, input.ruleRequest, neverAsks, log).finally(() => {
           const left = (permissionSettling.get(sessionId) ?? 1) - 1;
@@ -33259,11 +33268,13 @@ async function main(): Promise<void> {
     },
     mayResume: async (convId, sessionId, userInitiated) => !backendSwitchHeld(convId, sessionId) && resumeAllowed(sessionId, convId, userInitiated ? { userInitiated: true } : undefined),
     resumeCwd: async (convId, sessionId, cwd) => { const placed = await resolveResumeCwdOrRefuse({ recordedCwd: cwd, conversationId: convId }); return placed ? { cwd: placed } : { refused: await refuseResumeNoLocalCheckout(sessionId, convId, cwd, { stopped: true }) }; },
-    transcriptExists: (sessionId, cwd, agent) => agent === "grok" ? findSessionFile(sessionId, { staleOk: true })?.agentType === "grok"
+    transcriptExists: (sessionId, cwd, agent) => agent === "opencode" ? true // the server holds the session; a host that cannot find it says so
+      : agent === "grok" ? findSessionFile(sessionId, { staleOk: true })?.agentType === "grok"
       : !!(newestSessionFile(sessionId) ?? claudeTranscriptFor(sessionId)) || fs.existsSync(claudeTranscriptAt(localClaudeProjectDirName(cwd), sessionId)),
     placeTranscript: async (convId, sessionId, cwd, profile) => { placeTranscriptForResume(sessionId, cwd, profile ? await claudeProfileProjectsDir(syncService, convId) : undefined); },
     // Grok records no delivery uuid, so a resend after a host death is decided by the host's own message-id dedupe alone.
     transcriptHas: async (sessionId, uuid) => {
+      if (uuid.startsWith("msg_")) return (await (await import("./opencodeServe/hostSession.js")).hasOpencodeMessage(claudeSdkBackend?.specFor(claudeSdkBackend.conversationForSession(sessionId) ?? "")?.opencodeProfile?.id, sessionId, uuid)) === true;
       const file = claudeTranscriptFor(sessionId);
       if (!file) return false;
       try {
@@ -33306,6 +33317,7 @@ async function main(): Promise<void> {
   void drainLoopTransfers();
   setInterval(() => void drainLoopTransfers(), 30_000).unref();
   sdkParking.startSdkSweeps();
+  void import("./opencodeServe/serverProcess.js").then((m) => m.sweepServers({ log })).catch(() => {}); // a server no live session uses
   const sdkReattached = claudeSdkBackend.reattachAll().then((convs) => {
     for (const conv of convs) {
       const sid = claudeSdkBackend?.sessionFor(conv);

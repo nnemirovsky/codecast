@@ -21,6 +21,7 @@ import { parseListeningPort } from "../opencodeServer.js";
 import { spawn } from "../proc.js";
 import { readInfo, proveServer, readRecord, writeRecord, basicAuth, type Proof, type ProofDeps, type ServeRecord } from "./serverRecord.js";
 import { servePaths, type ServePaths } from "./paths.js";
+import { OpencodeApi } from "./api.js";
 
 export interface ServerHandle {
   record: ServeRecord;
@@ -226,6 +227,12 @@ export async function releaseLease(key: string, id: string, opts: StopOptions = 
   const release = await lockOf(paths);
   try {
     if (liveLeases(key, opts).length) return false;
+    // No session is left, but a turn may still run (a host that died mid-turn): that turn is not ended by a sweep.
+    const proof = await proveServer(paths, opts);
+    if (proof.kind === "ours" && (await new OpencodeApi({ baseUrl: `http://127.0.0.1:${proof.record.port}`, auth: proof.auth, fetch: opts.fetch }).active().catch(() => new Set<string>())).size > 0) {
+      opts.log?.(`[opencode-serve] the ${key} server has no session left but a turn is still running: not stopped`);
+      return false;
+    }
     await stopServer(key, opts);
     return true;
   } finally {

@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { defaultConfigDir } from "../config/configDir.js";
 
-const SESSION_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 export function sdkHostDir(root: string = process.env.CODECAST_CLAUDE_SDK_DIR || path.join(defaultConfigDir(), "claude-sdk")): string {
   return root;
@@ -22,7 +22,7 @@ export interface SdkHostPaths {
 }
 
 export function sdkHostPaths(sessionId: string, dir: string = sdkHostDir()): SdkHostPaths {
-  if (!SESSION_ID_RE.test(sessionId)) throw new Error(`not a Claude session id: ${sessionId}`);
+  if (!SESSION_ID_RE.test(sessionId)) throw new Error(`not a session id: ${sessionId}`);
   return {
     socket: path.join(dir, `${sessionId}.sock`),
     state: path.join(dir, `${sessionId}.json`),

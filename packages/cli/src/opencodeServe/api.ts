@@ -43,6 +43,8 @@ export interface PermissionRequest {
   resources: string[];
   save?: string[];
   metadata?: Record<string, unknown>;
+  /** The tool call that asked: its message and part. */
+  source?: { type: string; messageID?: string; id?: string };
   message?: string;
 }
 

@@ -23,6 +23,7 @@ import { listenPrivately } from "../privateSocket.js";
 import type { Options, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSdkSession, MINIMUM_CLAUDE_VERSION, versionAtLeast } from "./session.js";
 import { GrokAcpSession } from "./grokSession.js";
+import type { OpencodeServeSession } from "../opencodeServe/session.js";
 import { sdkQueryOptions, type SdkLaunchSpec } from "./options.js";
 import { sdkHostPaths, writeFileAtomic, type SdkHostPaths } from "./paths.js";
 import { encodeFrame, frameReader, type ClientFrame, type HostFrame, type SdkHostState } from "./protocol.js";
@@ -71,7 +72,7 @@ function socketAnswers(socket: string): Promise<boolean> {
 }
 
 /** The session a host drives, whichever agent runs in it. */
-export type HostSession = ClaudeSdkSession | GrokAcpSession;
+export type HostSession = ClaudeSdkSession | GrokAcpSession | OpencodeServeSession;
 
 export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: () => Promise<void>; session: HostSession }> {
   // Old registries can name a deleted checkout. The host resolves its own wrapper each time.
@@ -115,6 +116,7 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
   };
   const session: HostSession = spec.agent === "grok"
     ? new GrokAcpSession(spec, opts.env ?? process.env, { log, stderr })
+    : spec.agent === "opencode" ? (await import("../opencodeServe/hostSession.js")).opencodeHostSession(spec, opts.env ?? process.env, log)
     : await (async () => {
       const queryFn = opts.query ?? (await import("@anthropic-ai/claude-agent-sdk")).query;
       const options = sdkQueryOptions(spec, opts.env ?? process.env);
@@ -187,7 +189,7 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
   });
   session.on("init", (info) => {
     changed();
-    if (spec.agent !== "grok" && !tooOld && info.version && !versionAtLeast(info.version, MINIMUM_CLAUDE_VERSION)) {
+    if ((spec.agent ?? "claude") === "claude" && !tooOld && info.version && !versionAtLeast(info.version, MINIMUM_CLAUDE_VERSION)) {
       tooOld = true;
       log(`Claude Code ${info.version} is older than ${MINIMUM_CLAUDE_VERSION}; stopping`);
       broadcast({ type: "too_old", version: info.version, minimum: MINIMUM_CLAUDE_VERSION });
@@ -211,7 +213,8 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
           const seen = handledSends.get(frame.messageId);
           if (seen) return reply(frame.id, true, { data: { uuid: await seen, duplicate: true } });
           if (tooOld) return reply(frame.id, false, { error: "claude too old" });
-          const sent = session.ready.then(() => session.send(frame.text, frame.images, frame.uuid));
+          // OpenCode's send settles an answer that never came by asking the server, under the id this message already went out under.
+          const sent = session.ready.then(() => "sendMessage" in session ? session.sendMessage(frame.messageId, frame.text, frame.images) : session.send(frame.text, frame.images, frame.uuid));
           handledSends.set(frame.messageId, sent);
           sent.catch(() => handledSends.delete(frame.messageId));
           if (handledSends.size > 500) handledSends.delete(handledSends.keys().next().value!);
@@ -238,7 +241,9 @@ export async function runClaudeSdkHost(opts: RunHostOptions): Promise<{ stop: ()
           return;
       }
     } catch (err) {
-      reply((frame as { id?: string }).id, false, { error: (err as Error).message || String(err) });
+      // Which kind of no a send was (a definite refusal, or "not known whether it arrived") rides along, so the daemon retries only the second.
+      const kind = (err as { refused?: boolean; unknown?: boolean }).refused ? "refused" : (err as { unknown?: boolean }).unknown ? "unknown" : undefined;
+      reply((frame as { id?: string }).id, false, { error: (err as Error).message || String(err), ...(kind ? { data: { kind } } : {}) });
     }
   };
 

@@ -65,6 +65,8 @@ interface Prompt {
 
 const errorKind = (status: number | undefined): string => (status === 401 || status === 403 ? "authentication_failed" : status === 429 ? "rate_limit" : status === 402 ? "billing_error" : "error");
 
+const SERVER_STOPPED = "The OpenCode server stopped while this session was working. Send a message to carry on.";
+
 export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   readonly sessionId: string;
   private readonly opts: OpencodeSessionOptions;
@@ -87,6 +89,8 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   /** Sessions known to be this one's children (a subagent), whose requests are this session's to answer. */
   private readonly family = new Map<string, boolean>();
   private unreachableSince = 0;
+  /** Which server this host last spoke to (address and password), to tell a replaced one from the same. */
+  private servedBy: string | null = null;
   readonly ready: Promise<SdkInitInfo>;
 
   constructor(readonly spec: SdkLaunchSpec, opts: OpencodeSessionOptions) {
@@ -132,8 +136,15 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
   /** The server and a client for it: kept while it answers, asked for again after it stopped answering. */
   private async live(): Promise<OpencodeApi> {
     if (this.api && this.server) return this.api;
-    this.server = await this.opts.server();
-    this.api = new OpencodeApi(this.server.conn);
+    const server = await this.opts.server();
+    // Another server than the one this host last spoke to (the old one died and a new one was started for every session
+    // of the profile): a turn that ran on the old one is over, and the new one saying "nothing is running" must not read as a success.
+    const identity = `${server.conn.baseUrl}|${server.conn.auth}`;
+    const replaced = this.servedBy !== null && this.servedBy !== identity;
+    this.servedBy = identity;
+    this.server = server;
+    this.api = new OpencodeApi(server.conn);
+    if (replaced && this.running) this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: SERVER_STOPPED, at: Date.now() } });
     return this.api;
   }
 
@@ -286,7 +297,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
       this.unreachableSince ||= Date.now();
       // The server went away under a turn: that turn is over, whatever the events said, and the person is told.
       if (this.running) {
-        this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: "The OpenCode server stopped while this session was working. Send a message to carry on.", at: Date.now() } });
+        this.turnEnded({ subtype: "error", isError: true, error: { kind: "error", message: SERVER_STOPPED, at: Date.now() } });
       }
     }
   }
@@ -313,7 +324,7 @@ export class OpencodeServeSession extends EventEmitter<ClaudeSdkSessionEvents> {
     const request: SdkPermissionRequest = {
       requestId: p.id,
       toolName: p.action,
-      toolUseId: p.source && typeof (p as { source?: { id?: string } }).source?.id === "string" ? (p as { source: { id: string } }).source.id : p.id,
+      toolUseId: p.source?.id ?? p.id,
       input,
       ...(p.message ? { title: p.message } : {}),
       createdAt: Date.now(),

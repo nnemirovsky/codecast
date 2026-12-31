@@ -133,6 +133,12 @@ export function startFakeServe(opts: FakeServeOptions): FakeServe {
           state.messages.push(item);
           if (body?.resume !== false) state.startTurn(sid);
         }
+        // What the message says drives the fake (as fakeGrok's does): "[ask]" opens a permission request, "[end]" ends
+        // the turn, "[fail]" fails it, "[required]" asks for one a person must answer. Any other turn runs until interrupted.
+        if (body.text.includes("[ask]")) setTimeout(() => state.askPermission(sid, { action: "bash", resources: ["rm -rf build"] }), 5);
+        if (body.text.includes("[required]")) setTimeout(() => state.askPermission(sid, { action: "external_directory", resources: ["/etc"], metadata: { required: true } }), 5);
+        if (body.text.includes("[end]")) setTimeout(() => state.endTurn(sid), 20);
+        if (body.text.includes("[fail]")) setTimeout(() => { state.running.delete(sid); state.publish("session.execution.failed", { sessionID: sid, error: { type: "provider.auth", message: "bad key", status: 401 } }); }, 20);
         const answer = json({ data: { id, sessionID: sid, type: "user", time: { created: item.at }, payload: { text: item.text } } });
         if (state.loseNextAnswers > 0) {
           state.loseNextAnswers--;

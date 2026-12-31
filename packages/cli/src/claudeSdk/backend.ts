@@ -22,6 +22,7 @@ import type { SdkActivity, SdkImage, SdkPermissionAnswer, SdkPermissionRequest, 
 import { MINIMUM_CLAUDE_VERSION, versionAtLeast } from "./session.js";
 import { claudeTooOld, plainStartTrouble, SdkStartError } from "./startFailure.js";
 import { parsePollMessage } from "../pollMessage.js";
+import { UndeliverableMessageError } from "../terminalHold.js";
 import { answerSentAt, clearResumeFailures, noteResumeFailure, resumeFailureCause, resumeParkRemainingMs } from "../pendingPromptHold.js";
 import { descendantRows, snapshotProcessTableAsync } from "../processTable.js";
 import type { LivenessVerdict } from "@codecast/shared/contracts";
@@ -62,7 +63,7 @@ export interface ClaudeSdkBackendDeps {
   /** argv that runs cast itself (resolveCastInvocation). */
   castArgv: () => string[];
   /** The account and provider-key prefix a tmux launch line would start with. */
-  shellPrefix: (account: string | undefined, agent: "claude" | "grok", pinBy?: AccountPinBy, spec?: SdkLaunchSpec) => string | Promise<string>;
+  shellPrefix: (account: string | undefined, agent: NonNullable<SdkLaunchSpec["agent"]>, pinBy?: AccountPinBy, spec?: SdkLaunchSpec) => string | Promise<string>;
   /** What the status hook would have posted. */
   activity: (conversationId: string, sessionId: string, activity: SdkActivity, launchToken: string | undefined) => void;
   /**
@@ -97,7 +98,7 @@ export interface ClaudeSdkBackendDeps {
    */
   resumeCwd: (conversationId: string, sessionId: string, cwd: string) => Promise<{ cwd: string } | { refused: string }>;
   /** Has the agent written a transcript for this session? A session nobody typed into has none, and starts fresh. */
-  transcriptExists: (sessionId: string, cwd: string, agent: "claude" | "grok") => boolean;
+  transcriptExists: (sessionId: string, cwd: string, agent: NonNullable<SdkLaunchSpec["agent"]>) => boolean;
   /** Puts the newest of the session's transcripts where a Claude resumed in `cwd` reads it; throws when it would resume an older one. */
   placeTranscript: (conversationId: string, sessionId: string, cwd: string, claudeProfile?: SdkLaunchSpec["claudeProfile"]) => Promise<void>;
   /** Does the session's transcript already hold this prompt, written since `since` (ms)? Guards a resend of a message already sent. */
@@ -139,41 +140,10 @@ interface Live {
   heard: boolean;
 }
 
-/** Image tags the daemon writes into a message for each attachment it downloaded: `[Image /path]`. The path starts at the home folder, whose name may hold a space. */
-const IMAGE_TAG = /\[Image (\/[^\]\r\n]+)\]/g;
-const MEDIA_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+import { imagesFromTags, withFlags } from "./imageTags.js";
+export { imagesFromTags, withFlags };
 
-/**
- * An image the API takes inline: 5 MB once base64-encoded. A bigger one (a phone photo) or a type
- * it does not take (HEIC) rides its tag alone, as on tmux, and Claude's Read tool opens and resizes it.
- */
-const MAX_INLINE_IMAGE_BYTES = 3_500_000;
-
-/** The images a message's tags name, read for the SDK. The text keeps the tags, as the tmux paste does. */
-export function imagesFromTags(text: string, read: (p: string) => Buffer = (p) => fs.readFileSync(p)): SdkImage[] {
-  const out: SdkImage[] = [];
-  for (const m of text.matchAll(IMAGE_TAG)) {
-    const mediaType = MEDIA_TYPES[path.extname(m[1]).toLowerCase()];
-    if (!mediaType) continue;
-    try {
-      const bytes = read(m[1]);
-      if (bytes.length <= MAX_INLINE_IMAGE_BYTES) out.push({ mediaType, data: bytes.toString("base64") });
-    } catch {}
-  }
-  return out;
-}
-
-/** `args` with `flag`'s occurrences replaced by `replacement` (a flag and its value); unchanged when it is empty. */
-export function withFlags(args: string[], flag: string, replacement: string[]): string[] {
-  if (!replacement.length) return args;
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === flag) { i++; continue; }
-    if (args[i].startsWith(`${flag}=`)) continue;
-    out.push(args[i]);
-  }
-  return [...out, ...replacement];
-}
+const agentName = (agent: SdkLaunchSpec["agent"]): string => (agent === "grok" ? "Grok" : agent === "opencode" ? "OpenCode" : "Claude Code");
 
 /** Resolves true once the host's Claude answered initialize, false if the host stops or `ms` pass first. */
 function initialized(client: SdkHostClient, ms: number): Promise<boolean> {
@@ -318,14 +288,14 @@ export class ClaudeSdkBackend {
 
   /** The model and effort the transcript last ran replace the launch's (an empty answer keeps them). */
   private withResumeModelEffort(spec: SdkLaunchSpec): SdkLaunchSpec {
-    // Grok keeps its model and effort in the session it loads; only Claude's resume reads them back.
-    if (spec.agent === "grok") return spec;
+    // Grok and OpenCode keep their model and effort in the session they load; only Claude's resume reads them back.
+    if (spec.agent === "grok" || spec.agent === "opencode") return spec;
     const { model, effort } = this.deps.resumeModelEffort(spec.sessionId, spec.cwd, spec.claudeProfile);
     return { ...spec, args: withFlags(withFlags(spec.args, "--model", model), "--effort", effort) };
   }
 
   private async launch(conversationId: string, spec: SdkLaunchSpec, shellPrefix: string): Promise<SdkHostClient> {
-    if (spec.resume && spec.agent !== "grok") await this.deps.placeTranscript(conversationId, spec.sessionId, spec.cwd, spec.claudeProfile);
+    if (spec.resume && (spec.agent ?? "claude") === "claude") await this.deps.placeTranscript(conversationId, spec.sessionId, spec.cwd, spec.claudeProfile);
     const client = await launchSdkHost(spec, { memoryError: (message, agentAlive) => this.deps.memoryError?.(conversationId, message, agentAlive), castArgv: this.deps.castArgv(), shellPrefix, dir: this.dir, log: this.deps.log, noLaunchd: this.launchOpts.noLaunchd, startTimeoutMs: this.launchOpts.startTimeoutMs });
     this.adopt(conversationId, client);
     // Up means Claude answered initialize. A Claude that never does (a stuck MCP server, a login
@@ -334,7 +304,7 @@ export class ClaudeSdkBackend {
     const ready = await initialized(client, this.launchOpts.initTimeoutMs ?? 180_000);
     // The host reports its Claude before it stops an old one, and that report can be the last this client hears.
     const version = client.state?.init?.version ?? null;
-    if (spec.agent !== "grok" && (client.goneReason === "too_old" || (version && !versionAtLeast(version, MINIMUM_CLAUDE_VERSION)))) {
+    if ((spec.agent ?? "claude") === "claude" && (client.goneReason === "too_old" || (version && !versionAtLeast(version, MINIMUM_CLAUDE_VERSION)))) {
       this.refuseTooOld(conversationId, client, version, MINIMUM_CLAUDE_VERSION);
       await this.stopHost(conversationId);
       this.forget(conversationId);
@@ -344,7 +314,7 @@ export class ClaudeSdkBackend {
     if (!ready) {
       const reason = client.goneReason;
       await this.stopHost(conversationId);
-      throw new Error(`${spec.agent === "grok" ? "Grok" : "Claude Code"} did not finish starting in its host${reason ? `: ${reason}` : ""}`);
+      throw new Error(`${agentName(spec.agent)} did not finish starting in its host${reason ? `: ${reason}` : ""}`);
     }
     // The start's own boundary can be reported before this client connected; the snapshot holds it.
     const live = this.live.get(conversationId);
@@ -572,14 +542,21 @@ export class ClaudeSdkBackend {
     // Kept in the binding, so the guard outlives a daemon restart as well as a host death.
     const sentAt = { ...(this.bindings.get(conversationId)?.sentAt ?? {}) };
     const triedAt = sentAt[messageId];
-    if (triedAt !== undefined && uuid && await this.deps.transcriptHas(this.bindings.get(conversationId)?.sessionId ?? client.sessionId, uuid)) {
+    const sessionNow = this.bindings.get(conversationId)?.sessionId ?? client.sessionId;
+    // What shows the send already arrived: the uuid Claude records the user line under, or the id OpenCode was sent it under.
+    const proof = this.bindings.get(conversationId)?.spec.agent === "opencode" ? (await import("../opencodeServe/ledger.js")).sentAs(sessionNow, messageId) : uuid;
+    if (triedAt !== undefined && proof && await this.deps.transcriptHas(sessionNow, proof)) {
       this.setSentAt(conversationId, messageId, undefined);
       this.deps.log(`[claude-sdk] msg ${messageId.slice(0, 8)} already reached Claude; not sending it again`);
       return "sent";
     }
     if (triedAt === undefined) this.setSentAt(conversationId, messageId, Date.now());
     const r = await client.send(messageId, body, imagesFromTags(body), uuid);
-    if (!r.ok) throw new Error(`Claude SDK host refused the message: ${r.error}`);
+    if (!r.ok) {
+      // A definite no from the agent's own server is not retried; "unknown" is, under the same message id.
+      if ((r.data as { kind?: string } | undefined)?.kind === "refused") throw new UndeliverableMessageError(r.error ?? "the message was refused");
+      throw new Error(`${agentName(this.bindings.get(conversationId)?.spec.agent)} host refused the message: ${r.error}`);
+    }
     return "sent";
   }
 
