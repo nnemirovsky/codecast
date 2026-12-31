@@ -756,4 +756,7 @@ crons.interval("resume page clears", { minutes: 1 }, internal.pageClears.sweep, 
 // A landing of a code change that no event told of, and a task its changes finished (codeChangesSweep.ts).
 crons.interval("repair code changes", { hours: 24 }, internal.codeChangesSweep.repair, {});
 
+// A decision card stuck with its readers moves on: new readers, its asker, or the person it asks (cardRescue.ts).
+crons.interval("move stuck decision cards", { minutes: 10 }, internal.cardRescue.sweep, {});
+
 export default crons;

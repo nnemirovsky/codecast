@@ -400,7 +400,7 @@ import { withPlanRound, writeBody, type PlanReviewActions, type PlanReviewMark }
 import type { Comment as CommentRow } from "../lib/commentThread";
 import { pushInboxViewHistory, sameInboxView, type InboxViewSnapshot } from "../lib/inboxViewHistory";
 import { recordVisitInDraft, type RecentVisit } from "./recentVisitsList";
-import { DISK_WAIT_MS, lateDiskKeys, lateDiskList, takeLateDiskMarks, type DiskWait } from "./lateDisk";
+import { answerWithin, DISK_READ_MS, DISK_WAIT_MS, lateDiskKeys, lateDiskList, takeLateDiskMarks, type DiskWait } from "./lateDisk";
 import { sessionFocusKind, type SessionFocusKind } from "../lib/inboxRouting";
 // Team chat lives in its own slice: four delta-synced collections plus the
 // optimistic writers over them. Spread into the config below, and its state
@@ -1680,6 +1680,8 @@ export type SessionDecisionItem = PlanReviewMark & {
   reask_at?: number;
   /** In the viewer's queue but for the viewer having Closed the session that asked it (convex askerEnded): out of every queue, and the queue feed's row alone to prune. */
   asker_ended?: boolean;
+  /** A plan review's open card whose session cannot take the answer: ended, killed or gone (shared planSessionGone). Sent on every feed's row, unlike `asker_ended`, which counts a closed session too. */
+  asker_gone?: boolean;
   /** An Ask first read of a passkey secret: its Approve confirms with a passkey. */
   touch_id?: boolean;
   blocking: boolean;
@@ -1729,6 +1731,8 @@ export type SessionDecisionItem = PlanReviewMark & {
   asked_user_ids?: string[];
   /** Shown to its people without its readers' pass, and what they found (convex cardRescue.ts). */
   unpassed?: import("@codecast/shared/contracts/decisionChecking").Unpassed;
+  /** The time it is good until (`cast decide --until`); null when it has none. */
+  until?: import("@codecast/shared/contracts/decisionUntil").DecisionUntil | null;
   checks?: Array<{ angle: string; verdict: string; findings: string }>;
   hops?: DecisionHop[];
   answered_by?: DecisionParty;
@@ -17315,7 +17319,8 @@ if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
 // Tracks in-flight hydrations (not "ever hydrated") so evicted conversations
 // can be re-hydrated from IDB when the user switches back to them.
 // Resolves true once the conversation holds messages in memory (already there,
-// or restored from IndexedDB), false on a genuine cache miss or storage error.
+// or restored from IndexedDB), false on a genuine cache miss, a storage error or
+// a disk silent past DISK_READ_MS (its rows still land when they come).
 // Callers that would otherwise fetch from the network can await this and skip
 // the round-trip on a warm cache — the inbox cold-warm used to fire a
 // listMessages for every row it didn't hold in MEMORY, which on a relaunch was
@@ -17351,8 +17356,9 @@ export function ensureHydrated(convId: string): Promise<boolean> {
     // Never reinterpret a storage error as an authoritative empty conversation.
     return hasMessages;
   });
-  _idbHydrating.set(convId, p);
-  return p;
+  const answer = answerWithin(p, DISK_READ_MS, () => useInboxStore.getState().messages[convId]?.length > 0);
+  _idbHydrating.set(convId, answer);
+  return answer;
 }
 
 // Cache-as-floor hydration merge for id-keyed collections. IndexedDB rows are

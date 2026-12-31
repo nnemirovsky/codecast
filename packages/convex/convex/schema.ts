@@ -593,6 +593,9 @@ export default defineSchema({
     claimed_at: v.optional(v.number()),
     claimed_device: v.optional(v.string()),
   }).index("by_user_pending", ["user_id", "executed_at"])
+    // For getMyPendingCommands: one machine's commands, so a command for another machine does not re-run its query.
+    // Staged: rows here are never deleted, and the build must not hold a deploy. Its reader ships once it is built.
+    .index("by_user_pending_device", { fields: ["user_id", "executed_at", "target_device_id"], staged: true })
     .index("by_user_request", ["user_id", "request_id"]),
 
   teams: defineTable({
@@ -1319,6 +1322,8 @@ export default defineSchema({
     stop_record: v.optional(stopRecordValidator), // who ended the session, and when its machine said the process was gone (lib/seatKill.ts)
     // Set when a temporary session expired (lib/temporarySessions): access checks, isRunLog and the inbox projection hide the row until Keep clears it. A list that reads this table directly must test isExpiredTemporary itself.
     temporary_expired_at: v.optional(v.number()),
+    // Started without memory (lib/noMemory.ts): set once at creation, inherited by every child, never changed. It reads no other session and no agent finds it; who can see the session is untouched.
+    no_memory: v.optional(v.boolean()),
     named_outside: v.optional(v.string()), // what a doc, plan or task row wrote this session's id into: "doc", "plan" or "task" (nameOutside, lib/accessKeys)
     // A Close (web/phone): equal to the inbox_dismissed_at it stamped while the
     // row stays closed (shared isClosedSession). Never cleared: an un-hide clears
@@ -1834,7 +1839,7 @@ export default defineSchema({
     // `migrations:releaseFolderHeldSessions` sorts them by the org log.
     org_role_hold: v.optional(v.union(v.literal("bound"), v.literal("filed"))),
     // Under the session_owners team feature (shared contracts/sessionOwners):
-    // a role started it on its own (spawn.recordHandStart: a hand, a line
+    // a role started it on its own (lib/roleStart.recordHandStart: a hand, a line
     // run), so it has no implicit starter owner. Stamped on every team; read
     // only where the feature is on. `ownerMigrations:backfillRoleStarted`
     // stamps sessions from before the field.
@@ -5202,6 +5207,7 @@ export default defineSchema({
       v.literal("decision_waiting"),
       // A comment in the thread of a decision the recipient owns or takes part in (decisionThread.ts).
       v.literal("decision_comment"),
+      v.literal("decision_time_moved"),
       // Finding a team by work email (teamDiscovery.ts): someone asked to
       // join (to its admins), and an admin let them in (to them).
       v.literal("team_join_request"),
@@ -5661,6 +5667,14 @@ export default defineSchema({
     // inside the blocking tiers; unset counts as the middle.
     impact: v.optional(v.number()),
     impact_reason: v.optional(v.string()),
+    // The time it is good until and what happens without an answer (shared/contracts/decisionUntil.ts).
+    until: v.optional(v.object({
+      at: v.number(),
+      then: v.optional(v.string()),
+      moved_from: v.optional(v.number()),
+      sent: v.optional(v.object({ to: v.union(v.literal("asker"), v.literal("holder")), id: v.string(), at: v.number() })),
+      told: v.optional(v.object({ to: v.union(v.literal("asker"), v.literal("holder"), v.literal("role")), at: v.number() })),
+    })),
     // answered / dismissed are the human's verdicts; withdrawn is the agent taking its own question back
     // (`cast decide cancel`): the facts changed and there is nothing left to decide. checking: written by a session
     // and not yet read by its independent readers (lib/cardReaders.ts); nobody is asked until both pass the current

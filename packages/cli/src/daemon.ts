@@ -337,7 +337,7 @@ import { FolderNotReadableError } from "./knownValueMatcher.js";
 import { knownValueNames, refreshKnownVault, startKnownValueRedaction, trackKnownValueCwd, type VaultWait, vaultSettled, vaultWait, whenEnvFoldersRecalled, whenVaultSettled } from "./knownValueRedaction.js";
 import { VAULT_REFRESH_PATH, vaultRedactionSource } from "./secrets/redactionSource.js";
 import { agyEnvWords } from "./agyUpdates.js";
-import { CLOUD_ENV_VAR, agentEnvScrub, LAUNCH_TOKEN_VAR, ensureClaudeSettingsPersistence, launchTokenEnv, scrubAgentEnv, nameUser, cleanTmuxGlobalEnv, forcedUpdateRefusal } from "./agentEnv.js";
+import { CLOUD_ENV_VAR, agentEnvScrub, LAUNCH_TOKEN_VAR, ensureClaudeSettingsPersistence, launchTokenEnv, scrubAgentEnv, dropSessionNames, nameUser, cleanTmuxGlobalEnv, forcedUpdateRefusal } from "./agentEnv.js";
 import { handStartedAt, launchTokenLedger } from "./launchToken.js";
 import { waitForHandHost } from "./handHostGrace.js";
 export { AGENT_ENV_SCRUB, AGENT_SCRUBBED_ENV_VARS } from "./agentEnv.js";
@@ -543,8 +543,7 @@ import { classifyTranscriptTail, classifyTranscriptTailFor, isInterruptControlMe
 import { buildLaunchdKickstartCommand, buildLaunchdPlistReloadCommand, DAEMON_LAUNCHD_LABEL, isManagedByLaunchd, isManagedByLaunchdAsync, readLaunchdDaemonJob, readLaunchdDaemonJobAsync } from "./launchdDaemonJob.js";
 export { buildLaunchdKickstartCommand, buildLaunchdPlistReloadCommand, watchdogSupervisionAction };
 export { parseLaunchdPrintPid } from "./launchdDaemonJob.js";
-import { ensureKeepSessionsDropIn, supervisedBySystemdUnit } from "./systemdDaemonUnit.js";
-import { findSystemDaemonUnit } from "./systemdUnits.js";
+import { keepSessionsAtDaemonStart, supervisedBySystemdUnit } from "./systemdDaemonUnit.js";
 import { readTeamHostMarker, teamHostHeartbeat } from "./hosts/teamMarker.js";
 import { ensureMemberGit } from "./hosts/memberGit.js";
 import { type Config, getAgentArgs, isCloudMirrorEnabled, isOpencodeServerEnabled, opencodeServerPort } from "./config/types.js";
@@ -598,7 +597,7 @@ const execAsync = (cmd: string, opts?: any): Promise<{ stdout: string; stderr: s
 };
 
 // Drop inherited Claude session markers, and fill a missing USER, before SAFE_ENV is captured (see agentEnv.ts).
-nameUser(scrubAgentEnv(process.env));
+nameUser(dropSessionNames(scrubAgentEnv(process.env)));
 
 const SAFE_ENV = { ...process.env, PATH: ENRICHED_PATH };
 // Sessions the daemon creates are its own, never the work of the agent whose
@@ -16210,6 +16209,11 @@ export function sessionHasPendingAskUserQuestion(sessionId: string): boolean {
   try { return jsonlHasPendingAskUserQuestion(readFileTailSync(jsonlPath, 65536)); } catch { return false; }
 }
 
+/** Whether a transcript ends on a completed turn: no API error at its tail, and nothing left open. */
+export function tailTurnFinished(jsonlText: string): boolean {
+  return jsonlTailApiError(jsonlText) === null && classifyTranscriptTail(jsonlText, { skipLocalCommands: true }) === "idle";
+}
+
 // When the spend limit interrupts a turn mid-flight, the CLI writes its own
 // one-line limit banner (isApiErrorMessage) to the JSONL before parking on the
 // interstitial — that entry syncs through the watcher and already stamps the
@@ -16381,14 +16385,31 @@ async function checkForInteractivePrompt(
         // still re-emits instead of being swallowed by the re-emit guard.
         const bannerUuid = `limit-dialog-${sessionId}-${digest}-${Math.floor(now / 3_600_000)}`;
         if (lastEmittedSyntheticPrompt.get(sessionId) === bannerUuid) return "other";
-        pendingInteractivePrompts.set(sessionId, { timestamp: now, options: prompt.options, isConfirmation: !!prompt.isConfirmation, misnumbered: prompt.misnumbered });
         // If the CLI already wrote its own limit banner for this park (it does
         // when the limit cuts a turn mid-flight), that banner syncs via the
         // watcher and is the park signal — suppressing the card is the whole
         // job. Emitting here too would stack a duplicate banner card.
         const jsonlPath = findSessionJsonlPath(sessionId);
-        let cliBannerSynced = false;
-        try { cliBannerSynced = !!jsonlPath && jsonlTailEndsWithLimitBanner(readFileTailSync(jsonlPath, 65536)); } catch {}
+        let cliBannerSynced = false, turnFinished = false;
+        try {
+          const tail = jsonlPath ? readFileTailSync(jsonlPath, 65536) : "";
+          cliBannerSynced = jsonlTailEndsWithLimitBanner(tail);
+          turnFinished = !!tail && tailTurnFinished(tail);
+        } catch {}
+        // Claude Code also raises the dialog over a finished session, when it
+        // compacts in the background. Nothing there waits on the limit, and
+        // recovery declines to continue it (switchParkOf), so a banner would
+        // only move the whole machine to another account, again every hour
+        // (jx728q3w moved Worker 7 four times, 2026-12-31).
+        if (turnFinished) {
+          // Its own mark, and no pending entry: each heartbeat reads the
+          // transcript again, so a turn opened under the dialog still parks.
+          const seen = `${bannerUuid}-finished`;
+          if (lastEmittedSyntheticPrompt.get(sessionId) !== seen) log(`Limit dialog on ${sessionId.slice(0, 8)} (${prompt.isConfirmation ? "spend" : "usage"}): its turn is finished, so it is not a limit park`);
+          lastEmittedSyntheticPrompt.set(sessionId, seen);
+          return "other";
+        }
+        pendingInteractivePrompts.set(sessionId, { timestamp: now, options: prompt.options, isConfirmation: !!prompt.isConfirmation, misnumbered: prompt.misnumbered });
         if (cliBannerSynced) {
           lastEmittedSyntheticPrompt.set(sessionId, bannerUuid);
           log(`Limit dialog parked ${sessionId.slice(0, 8)} (${prompt.isConfirmation ? "spend" : "usage"}) — CLI banner already in JSONL, suppressed scraped card`);
@@ -22817,10 +22838,10 @@ async function reportGitStates(
   return dirtyByCwd;
 }
 
-/** One git value from a cwd, or undefined; never throws. */
-async function gitOut(cwd: string, args: string[]): Promise<string | undefined> {
+/** One git value from a cwd, or undefined; never throws, and never writes the checkout's index. */
+export async function gitOut(cwd: string, args: string[]): Promise<string | undefined> {
   try {
-    const { stdout } = await _execFileAsync("git", ["-C", cwd, ...args], { encoding: "utf-8", timeout: 15_000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await _execFileAsync("git", ["-C", cwd, ...args], { encoding: "utf-8", timeout: 15_000, maxBuffer: 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
     return stdout.trim() || undefined;
   } catch {
     return undefined;
@@ -25487,10 +25508,10 @@ let resourceCollectionInFlight = false;
 let machineStrain: MachineStrain | null = null;
 
 // What a switched session's transcript says it is owed. A turn it finished
-// (no API error at the tail, the last message a completed turn) is owed
-// nothing. A limit banner, a TUI-only limit dialog (which leaves the turn
-// open in the transcript) or a turn cut off mid-way is owed a continue. The
-// mark is the transcript's length: until it moves, it is the same park.
+// (tailTurnFinished) is owed nothing. A limit banner, a TUI-only limit dialog
+// (which leaves the turn open in the transcript) or a turn cut off mid-way is
+// owed a continue. The mark is the transcript's length: until it moves, it is
+// the same park.
 function switchParkOf(conversationId: string, sessionIdHint?: string): SwitchPark {
   const sessionId = sessionIdHint ?? buildReverseConversationCache(readConversationCache())[conversationId];
   if (!sessionId) return { owed: false, why: "no session on this machine" };
@@ -25505,7 +25526,7 @@ function switchParkOf(conversationId: string, sessionIdHint?: string): SwitchPar
   } catch {
     return { owed: false, why: "transcript unreadable" };
   }
-  if (jsonlTailApiError(tail) === null && classifyTranscriptTail(tail, { skipLocalCommands: true }) === "idle") return { owed: false, why: "turn finished" };
+  if (tailTurnFinished(tail)) return { owed: false, why: "turn finished" };
   return { owed: true, mark: `${transcript.path}:${size}` };
 }
 
@@ -31404,7 +31425,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  if (process.platform === "linux" && !findSystemDaemonUnit()) ensureKeepSessionsDropIn();
+  keepSessionsAtDaemonStart(log);
 
   // Publish the version before any slow boot work. The watchdog and CLI
   // can see our pid as soon as we acquire the lock.

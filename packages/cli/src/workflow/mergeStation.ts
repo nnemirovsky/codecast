@@ -224,13 +224,15 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
     ended.catch(() => {});
     const sleep = (ms: number) => Promise.race([ended, (args.landingCi?.sleep ?? Bun.sleep)(ms)]);
     const judge = (sha: string) => checkCi({ repository, sha, onto: first, runId: args.runId, at: args.cwd, exec, post: args.post, log, sleep });
-    train = await trainFor({ post: args.post, repository, exec, at: args.cwd, into, runId: args.runId, head, sleep, log }).catch(() => null);
+    const ask = { post: args.post, repository, exec, at: args.cwd, into, runId: args.runId, head, sleep, log };
+    train = await trainFor(ask).catch(() => null);
     if (stopped.aborted) return { verdict: "none", line: "the wait in line ended" };
     let found = await judge(train?.tip ?? head);
     if (train && !train.alone && found.verdict === "red" && !passed(await args.post("/cli/ci/show", { repository, sha: train.below }).catch(() => ({})), gate.name)) {
       log(`CI failed on ${short(train.tip)}, this change on top of the landings ahead of it, which CI has not passed; testing it by itself`);
-      train = null;
-      found = await judge(head);
+      // On main as it is now: where it started, a pass would not cover the commit it lands as, and its turn ran CI again.
+      train = await trainFor({ ...ask, byItself: true }).catch(() => null);
+      found = await judge(train?.tip ?? head);
     }
     if (train && !train.alone && found.verdict === "red") found = { ...found, line: `${found.line}\n\n${short(train.tip)} is this change (${short(head)}) on top of the landings ahead of it in line (${short(train.below)}), which CI passed without it.` };
     const on = stationRef();
@@ -656,10 +658,12 @@ async function mergeStation(args: MergeStationArgs, afterLease: Array<() => Prom
   } finally {
     await marks.release();
     if (!stray) { back ? keepPlaceIn(tokenFile, await lease.park()) : await lease.release(); }
+    // The lease is the next landing's now, which waits for this lock with it: what is left here is tidying up, of a tree
+    // with a lock of its own. On 2026-12-31 it took 5 minutes once, with the turn in the next landing's hands.
+    unlock();
     if (named) nameTop(exec, args.cwd, args.runId, null, log);
     offSignals();
     if (tree && !stray) await tree.release();
-    unlock();
   }
 }
 
