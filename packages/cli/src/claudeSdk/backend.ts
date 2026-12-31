@@ -12,7 +12,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { stopLaunchdJob } from "../launchdJob.js";
-import { attachSdkHost, cleanupDeadHost, hostProcessAlive, launchSdkHost, readHostState, type SdkHostClient } from "./client.js";
+import { attachSdkHost, cleanupDeadHost, hostProcessAlive, initialized, launchSdkHost, readHostState, type SdkHostClient } from "./client.js";
 import type { SdkLaunchSpec } from "./options.js";
 import { sdkHostDir, sdkHostPaths, writeFileAtomic } from "./paths.js";
 import { resumePin, type AccountPinBy } from "./resumePin.js";
@@ -141,26 +141,6 @@ import { imagesFromTags, withFlags } from "./imageTags.js";
 export { imagesFromTags, withFlags };
 
 const agentName = (agent: SdkLaunchSpec["agent"]): string => (agent === "grok" ? "Grok" : agent === "opencode" ? "OpenCode" : "Claude Code");
-
-/** Resolves true once the host's Claude answered initialize, false if the host stops or `ms` pass first. */
-function initialized(client: SdkHostClient, ms: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const settle = (v: boolean) => {
-      clearTimeout(timer);
-      client.off("state", check);
-      client.off("gone", check);
-      resolve(v);
-    };
-    const check = () => {
-      if (client.gone || client.state?.status === "stopped") settle(false);
-      else if (client.state?.init) settle(true);
-    };
-    const timer = setTimeout(() => settle(false), ms);
-    client.on("state", check);
-    client.on("gone", check);
-    check();
-  });
-}
 
 export class ClaudeSdkBackend {
   private readonly bindings = new Map<string, Binding>();

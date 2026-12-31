@@ -382,3 +382,23 @@ export function cleanupDeadHost(sessionId: string, dir?: string, withLog = false
   for (const f of [p.state, p.spec]) dropRecordFile(f, "claude-sdk");
   for (const f of [p.plist, p.socket, ...(withLog && mayDelete(p.log) ? [p.log] : [])]) fs.rmSync(f, { force: true });
 }
+
+/** Resolves true once the host's Claude answered initialize, false if the host stops or `ms` pass first. */
+export function initialized(client: SdkHostClient, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const settle = (v: boolean) => {
+      clearTimeout(timer);
+      client.off("state", check);
+      client.off("gone", check);
+      resolve(v);
+    };
+    const check = () => {
+      if (client.gone || client.state?.status === "stopped") settle(false);
+      else if (client.state?.init) settle(true);
+    };
+    const timer = setTimeout(() => settle(false), ms);
+    client.on("state", check);
+    client.on("gone", check);
+    check();
+  });
+}
