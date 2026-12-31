@@ -5,7 +5,7 @@
 import type { SdkLaunchSpec } from "../claudeSdk/options.js";
 import { agentSpawnPath } from "../agentSpawnPath.js";
 import { OpencodeServeSession } from "./session.js";
-import { serveKey } from "./paths.js";
+import { serveDir, serveKey } from "./paths.js";
 import { dialectRefusal, serveRefusal } from "./selectors.js";
 
 /**
@@ -43,9 +43,12 @@ export async function hasOpencodeMessage(profileId: string | undefined, sessionI
 export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv, log: (line: string) => void): OpencodeServeSession {
   const profileId = spec.opencodeProfile?.id;
   const key = serveKey(profileId);
+  // Where this host keeps its server's files, fixed when it starts: a host does not follow a variable that changes under it.
+  const dir = serveDir();
   let gated = false;
   return new OpencodeServeSession(spec, {
     log,
+    dir,
     server: async () => {
       const [{ ensureServer }, dialect] = await Promise.all([import("./serverProcess.js"), import("../opencodeServerDialect.js")]);
       const env = await serveEnvFor(profileId, base);
@@ -57,20 +60,20 @@ export function opencodeHostSession(spec: SdkLaunchSpec, base: NodeJS.ProcessEnv
         gated = true;
       }
       const handle = await ensureServer({
-        key, binary: spec.executable, cwd: spec.cwd, env, log, lease: { id: spec.sessionId },
+        key, binary: spec.executable, cwd: spec.cwd, env, log, dir, lease: { id: spec.sessionId },
         configContent: async (binary, e) => (await dialect.serveConfigContent(binary, e)).content,
       });
       // The server may have started before OpenCode was updated on disk and keeps its old version until its last session leaves.
       const mismatch = dialectRefusal(version, handle.record.version);
       if (mismatch) {
-        await (await import("./serverProcess.js")).releaseLease(key, spec.sessionId, { log });
+        await (await import("./serverProcess.js")).releaseLease(key, spec.sessionId, { log, dir });
         throw new Error(`${mismatch} This session cannot run until that changes.`);
       }
       return { conn: { baseUrl: handle.baseUrl, auth: handle.auth }, key };
     },
     leave: async () => {
       const { releaseLease } = await import("./serverProcess.js");
-      await releaseLease(key, spec.sessionId, { log });
+      await releaseLease(key, spec.sessionId, { log, dir });
     },
     storeHas: (sessionId, messageId) => hasOpencodeMessage(profileId, sessionId, messageId),
     environment: async () => (await import("./sessionEnv.js")).sessionEnvironment(await serveEnvFor(profileId, base), spec.env),

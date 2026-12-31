@@ -49,10 +49,10 @@ async function world(args: string[] = ["-m", "anthropic/claude-x"], o: { missing
   fs.mkdirSync(hostDir);
   const paths = sdkHostPaths(sessionId, hostDir);
   let exited = false;
-  // Whether the server was still there when the host was told to go: it must already have been left.
+  // Whether the server was still recorded when the host was told to go: stopping a server removes its record once the process is gone, so a host that left in time finds none.
   let serverAtExit: boolean | null = null;
   const serverPid = readRecord(servePaths("machine", serveDir))!.pid;
-  const host = await runClaudeSdkHost({ spec, paths, env, log: () => {}, onExit: () => { serverAtExit = isPidAlive(serverPid); exited = true; } });
+  const host = await runClaudeSdkHost({ spec, paths, env, log: () => {}, onExit: () => { serverAtExit = readRecord(servePaths("machine", serveDir)) !== null; exited = true; } });
   const connect = async () => {
     const client = new SdkHostClient(sessionId, hostDir);
     const seen = { permissions: [] as SdkPermissionRequest[], results: [] as Array<{ subtype: string; isError: boolean; error: { kind: string; message: string } | null }> };
@@ -224,7 +224,7 @@ describe("an OpenCode host", () => {
     const w = await world(undefined, { missing: true, releaseStart: true });
     await until(() => w.exited() || null, 30_000, "the host's exit");
     expect(w.serverAtExit()).toBe(false);
-    expect(isPidAlive(w.serverPid)).toBe(false);
+    await until(() => !isPidAlive(w.serverPid) || null, 10_000, "the server's process to be gone");
   }, T);
 
   test("a host that stops while another session still holds the server leaves it running", async () => {
